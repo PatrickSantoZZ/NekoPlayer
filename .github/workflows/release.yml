@@ -44,7 +44,7 @@ jobs:
 
       - name: Install cargo-about
         # Collects the licenses of the Rust crates inside NekoPlayer.exe and crosvm.exe.
-        run: cargo install cargo-about --locked
+        run: cargo install cargo-about --locked --features cli
 
       - name: Package
         shell: pwsh
