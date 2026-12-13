@@ -1,8 +1,8 @@
 # Builds NekoPlayer's Android engine: Google's crosvm at a fixed commit, plus
 # NekoPlayer's patches (engine\crosvm\patches), with gfxstream graphics.
 #
-# Needs: Git, Rust (rustup, stable toolchain) and Visual Studio Build Tools with
-# "Desktop development with C++". Downloads crosvm's source (about 100 MB) and
+# Needs: Git, Rust (rustup; installs the Rust version in $Toolchain) and Visual
+# Studio Build Tools with "Desktop development with C++". Downloads crosvm's source (about 100 MB) and
 # protoc (about 3 MB) the first time. Google's gfxstream renderer DLL is not
 # needed to build: crosvm links against its exported names
 # (gfxstream_backend.def); at run time it comes with the Android Emulator.
@@ -21,6 +21,10 @@ $ErrorActionPreference = "Stop"
 $Dist = [IO.Path]::GetFullPath($Dist)
 $WorkDir = [IO.Path]::GetFullPath($WorkDir)
 $Commit = ((Get-Content (Join-Path $PSScriptRoot "UPSTREAM")) -match "^commit=")[0].Split("=")[1].Trim()
+# The Rust version crosvm is built with. Rust 1.100 moved build scripts' output
+# folders one level deeper, and crosvm's prebuilts helper (r8Brain for audio)
+# then no longer finds its `deps` folder.
+$Toolchain = "1.99.1"
 $Features = "android-sparse,audio,balloon,gpu,net,slirp,stats,vulkan_display,pvclock,whpx,gfxstream,gfxstream_display,wifi"
 
 function Step($text) { Write-Host "==> $text" -ForegroundColor Cyan }
@@ -33,7 +37,7 @@ function Run($exe) {
 foreach ($tool in "git", "cargo", "rustup") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool not found in PATH" }
 }
-if (-not ((rustup toolchain list) -match "^stable")) { Run rustup toolchain install stable }
+if (-not ((rustup toolchain list) -match "^$([regex]::Escape($Toolchain))")) { Run rustup toolchain install $Toolchain --profile minimal }
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path $vswhere)) { throw "Visual Studio Build Tools not found (vswhere.exe missing)" }
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -86,7 +90,7 @@ Run $libExe /nologo "/def:$def" /machine:x64 "/out:$(Join-Path $gfx 'gfxstream_b
 
 # --- build --------------------------------------------------------------------
 Step "Building crosvm (first build: several minutes)"
-$env:RUSTUP_TOOLCHAIN = "stable"
+$env:RUSTUP_TOOLCHAIN = $Toolchain
 $env:GFXSTREAM_PATH = $gfx
 Push-Location $src
 try {

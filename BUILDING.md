@@ -139,7 +139,8 @@ In addition to the requirements above:
 
 The script fetches crosvm at the commit in `engine\crosvm\UPSTREAM` (about
 100 MB, into `target\crosvm`), applies NekoPlayer's patches from
-`engine\crosvm\patches`, downloads `protoc` (needed by crosvm's build), makes an
+`engine\crosvm\patches`, installs the Rust version crosvm is built with (pinned
+in the script, currently 1.99.1), downloads `protoc` (needed by crosvm's build), makes an
 import library for Google's gfxstream DLL, builds crosvm and copies
 `crosvm.exe`, `r8Brain.dll` and `libslirp-0.dll` to `data\engine\crosvm`.
 See [engine/crosvm/README.md](engine/crosvm/README.md) for what the patches do.
