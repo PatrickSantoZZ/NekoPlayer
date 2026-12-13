@@ -250,6 +250,10 @@ impl NekoApp {
         };
         let owner = native_window(cc);
         #[cfg(windows)]
+        if let Some(window) = owner {
+            set_taskbar_icon(window);
+        }
+        #[cfg(windows)]
         let follow = owner.map(|window| {
             neko_engine::embed::prepare_parent(window);
             neko_engine::follow::install(window)
@@ -1535,6 +1539,28 @@ fn native_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
+    }
+}
+
+/// The taskbar shows a window's big icon: set it (and the small one) from the
+/// icon built into NekoPlayer.exe (see build.rs).
+#[cfg(windows)]
+fn set_taskbar_icon(window: isize) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
+        SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
+    // SAFETY: plain Win32 calls on our own window and module; resource id 1 is
+    // the icon build.rs puts into the exe (MAKEINTRESOURCE(1)).
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        for (kind, (w, h)) in [(ICON_BIG, (SM_CXICON, SM_CYICON)), (ICON_SMALL, (SM_CXSMICON, SM_CYSMICON))] {
+            let icon = LoadImageW(module, 1 as _, IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), LR_DEFAULTCOLOR);
+            if !icon.is_null() {
+                SendMessageW(window as _, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
     }
 }
 
