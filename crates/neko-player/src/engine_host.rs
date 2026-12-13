@@ -645,9 +645,17 @@ impl EngineHost {
     }
 
     /// Tells Android to stop and returns at once; the engine shuts down by itself.
+    /// Waits (with the player window hidden) until Android has powered off,
+    /// at most 30 s; crosvm never outlives NekoPlayer.
     pub fn stop(&mut self) {
         #[cfg(windows)]
         self.embed.set_visible(false);
+        #[cfg(windows)]
+        if let Some(window) = self.owner {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+            // SAFETY: our own top-level window; hiding it has no other effect.
+            unsafe { ShowWindow(window as _, SW_HIDE) };
+        }
         if let Some(mut engine) = self.engine.take() {
             engine.stop_now();
         }

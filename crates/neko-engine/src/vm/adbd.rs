@@ -664,6 +664,9 @@ impl AdbdLink {
     }
 
     /// Asks Android to shut down cleanly (it powers the virtual machine off).
+    /// The connection must stay open until Android has powered off: adbd ends
+    /// everything a closed connection started (even detached processes), so
+    /// the caller keeps this link alive while it waits (see `Vm`'s drop).
     pub fn shut_down(&self) -> io::Result<()> {
         self.with(|a| a.shell_start("svc power shutdown"))
     }

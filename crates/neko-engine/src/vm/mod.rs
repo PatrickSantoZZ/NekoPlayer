@@ -112,6 +112,9 @@ const AUDIO_BUFFER_MS: u32 = 80;
 const WIFI_MAC_PREFIX: u32 = 5554;
 /// How long to wait for Android to take the shutdown command before ending crosvm.
 const SHUTDOWN_ASK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a shut-down Android may take to power off before crosvm is ended
+/// (when the Vm is dropped, e.g. as NekoPlayer closes).
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 /// Log level of the Android log written to `<id>-logcat.log`.
 const LOGCAT_FILTER: &str = "*:I";
 
@@ -505,9 +508,19 @@ impl Vm {
 }
 
 impl Drop for Vm {
+    /// crosvm never outlives its Vm: a shut-down Android gets [`SHUTDOWN_WAIT`]
+    /// to power off, then crosvm is ended.
     fn drop(&mut self) {
-        if !self.stopping && !self.has_exited() {
+        if !self.stopping {
             self.stop_now();
+            return;
+        }
+        let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+        while !self.has_exited() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !self.has_exited() {
+            kill_tree(self.child.id());
         }
     }
 }
