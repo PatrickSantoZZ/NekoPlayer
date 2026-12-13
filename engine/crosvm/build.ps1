@@ -25,6 +25,12 @@ $Commit = ((Get-Content (Join-Path $PSScriptRoot "UPSTREAM")) -match "^commit=")
 # folders one level deeper, and crosvm's prebuilts helper (r8Brain for audio)
 # then no longer finds its `deps` folder.
 $Toolchain = "1.99.1"
+# r8brain-free-src (MIT), the audio resampler crosvm loads as r8Brain.dll. crosvm's
+# build downloads a DEBUG build of it that needs Visual Studio's debug runtime
+# (ucrtbased.dll, VCRUNTIME140D.dll), which only developer PCs have; so it is
+# built here from source as a release DLL with the C runtime built in.
+$R8brainSource = "https://github.com/avaneev/r8brain-free-src.git"
+$R8brainCommit = "5792291ad66b04e87fd61a3d92606214632c6cfc"
 $Features = "android-sparse,audio,balloon,gpu,net,slirp,stats,vulkan_display,pvclock,whpx,gfxstream,gfxstream_display,wifi"
 
 function Step($text) { Write-Host "==> $text" -ForegroundColor Cyan }
@@ -44,6 +50,8 @@ $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.
 $msvcBin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64" -Directory | Sort-Object Name | Select-Object -Last 1
 if (-not $msvcBin) { throw "MSVC x64 tools not found in $vs" }
 $libExe = Join-Path $msvcBin.FullName "lib.exe"
+$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found in $vs" }
 
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
 
@@ -99,10 +107,28 @@ try {
     Pop-Location
 }
 
+# --- r8Brain.dll from source (release, no runtime DLLs needed) ---------------
+$r8b = Join-Path $WorkDir "r8brain"
+if (-not (Test-Path (Join-Path $r8b ".git"))) {
+    Step "Fetching r8brain-free-src $R8brainCommit"
+    New-Item -ItemType Directory -Force $r8b | Out-Null
+    Run git -C $r8b init --quiet
+    Run git -C $r8b remote add origin $R8brainSource
+    Run git -C $r8b fetch --quiet --depth 1 origin $R8brainCommit
+    Run git -C $r8b checkout --quiet --detach FETCH_HEAD
+}
+Step "Building r8Brain.dll (release)"
+$r8bOut = Join-Path $WorkDir "r8brain-build"
+New-Item -ItemType Directory -Force $r8bOut | Out-Null
+cmd /c "`"$vcvars`" >nul && cd /d `"$r8bOut`" && cl /nologo /O2 /MT /EHsc /LD /I`"$r8b`" `"$r8b\DLL\r8bsrc.cpp`" /Fe:r8Brain.dll /link /NOLOGO"
+if ($LASTEXITCODE -ne 0) { throw "building r8Brain.dll failed ($LASTEXITCODE)" }
+
 # --- install into NekoPlayer's engine folder ---------------------------------
 $out = Join-Path $Dist "data\engine\crosvm"
 New-Item -ItemType Directory -Force $out | Out-Null
-foreach ($file in "crosvm.exe", "r8Brain.dll", "libslirp-0.dll") {
+foreach ($file in "crosvm.exe", "libslirp-0.dll") {
     Copy-Item (Join-Path $src "target\release\$file") $out -Force
 }
+Copy-Item (Join-Path $r8bOut "r8Brain.dll") $out -Force
+Copy-Item (Join-Path $r8b "LICENSE") (Join-Path $WorkDir "r8brain-LICENSE.txt") -Force
 Step "Done: $out"

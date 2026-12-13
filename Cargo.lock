@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "neko-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "neko-paths",
  "num-bigint",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "neko-i18n"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fluent-bundle",
  "sys-locale",
@@ -2099,11 +2099,11 @@ dependencies = [
 
 [[package]]
 name = "neko-paths"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "neko-player"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -2113,6 +2113,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde",
+ "static_vcruntime",
  "toml",
  "windows-sys 0.101.0",
  "winresource",
@@ -3475,6 +3476,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "static_vcruntime"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "strict-num"

@@ -10,6 +10,7 @@
 
 mod adb_access;
 mod adbd;
+pub mod bundle;
 mod agent;
 mod bootconfig;
 mod disks;
@@ -112,6 +113,10 @@ const AUDIO_BUFFER_MS: u32 = 80;
 const WIFI_MAC_PREFIX: u32 = 5554;
 /// How long to wait for Android to take the shutdown command before ending crosvm.
 const SHUTDOWN_ASK_TIMEOUT: Duration = Duration::from_secs(3);
+/// First trim after the boot (not during it, to keep the start fast on HDDs),
+/// then one every interval (see `trim_regularly`).
+const TRIM_FIRST: Duration = Duration::from_secs(2 * 60);
+const TRIM_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How long a shut-down Android may take to power off before crosvm is ended
 /// (when the Vm is dropped, e.g. as NekoPlayer closes).
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
@@ -184,8 +189,11 @@ impl Vm {
         let serial = stable_serial(&dir, instance_id)?;
         let mut initrd = fs::read(image.join("ramdisk.img"))?;
         let vbmeta = vbmeta::digest(&image.join("system.img"))?;
-        // The key Google's emulator made for NekoPlayer; Android lets it in on the first boot.
-        let adb_key = AdbKey::load(&layout.engine().join("home").join("adbkey")).ok();
+        // NekoPlayer's key (made once if missing); Android lets it in on the first boot.
+        // Without it the private line to Android (volume, APKs, files, shutdown) stays off.
+        let adb_key = crate::setup::ensure_adb_key(layout)
+            .and_then(|()| AdbKey::load(&layout.engine().join("home").join("adbkey")))
+            .ok();
         let mut params = bootconfig::ranchu_params(&serial, LOGCAT_FILTER, &vbmeta);
         if let Some(key) = &adb_key {
             params.push(("androidboot.qemu.adb.pubkey".into(), format!("{} @unknown", key.public_key())));
@@ -403,6 +411,7 @@ impl Vm {
             if verbose {
                 let _ = fs::write(log, text);
             }
+            trim_regularly(&link);
         });
     }
 
@@ -525,6 +534,18 @@ impl Drop for Vm {
     }
 }
 
+/// Gives the space Android frees (deleted files, removed apps) back to Windows.
+/// The data disk is a sparse file and crosvm punches a hole for every trim, but
+/// Android trims only in its daily idle maintenance; so NekoPlayer asks for a
+/// trim a little after the boot and then regularly. Ext4 remembers what it has
+/// trimmed, so repeated runs are cheap. Ends once Android is gone.
+fn trim_regularly(link: &AdbdLink) {
+    thread::sleep(TRIM_FIRST);
+    while link.with(|a| a.shell("sm fstrim")).is_ok() {
+        thread::sleep(TRIM_INTERVAL);
+    }
+}
+
 /// Runs a setup command in Android. Android restarts its adbd around the end
 /// of its boot, so a dropped connection is retried for a while (the setup
 /// commands can safely run twice).
@@ -608,10 +629,13 @@ fn host_time_zone() -> Option<String> {
 /// Whether Windows shows times with a 24-hour clock ("H" in its time format).
 #[cfg(windows)]
 fn host_uses_24_hours() -> Option<bool> {
-    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_STIMEFORMAT};
+    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SSHORTTIME};
     let mut buf = [0u16; 80];
+    // The short time format is the one the taskbar clock shows; users often
+    // change only that one (e.g. US region with a 24-hour clock), so the long
+    // format may still say 12 hours.
     // SAFETY: buffer and length match; a null locale name means the user default.
-    let len = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_STIMEFORMAT, buf.as_mut_ptr(), buf.len() as i32) };
+    let len = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_SSHORTTIME, buf.as_mut_ptr(), buf.len() as i32) };
     (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]).contains('H'))
 }
 

@@ -733,7 +733,7 @@ fn rotate_command(wm_size: &str) -> Option<(String, bool)> {
 }
 
 fn pick_apks() -> Result<Vec<PathBuf>, Option<String>> {
-    rfd::FileDialog::new().add_filter("Android app", &["apk"]).pick_files().ok_or(None)
+    rfd::FileDialog::new().add_filter("Android app", &["apk", "apkm", "xapk", "apks"]).pick_files().ok_or(None)
 }
 
 fn pick_files() -> Result<Vec<PathBuf>, Option<String>> {
@@ -749,7 +749,9 @@ fn install_or_push(
 ) -> Result<String, Option<String>> {
     let mut names = Vec::new();
     for file in files {
-        let is_apk = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+        // APKs and app bundles (.apkm, .xapk, .apks) are installed.
+        let is_apk = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+            || neko_engine::vm::bundle::is_bundle(file);
         let result = if is_apk { install(file) } else { push(file) };
         let name = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
         result.map_err(|e| Some(format!("{name}: {e}")))?;

@@ -7,7 +7,13 @@
 //! - `metadata.img`: the encryption keys, a copy of the image's empty one.
 //! - `cache.img`: Android's `/cache`.
 //!
-//! The files are sparse: an untouched 64 GB `/data` takes about 70 MB.
+//! The files are sparse and reserve nothing: `/data` is 512 GB for new
+//! instances but takes only what Android stores (plus about 1.5 GB for the file
+//! system's own tables once Android has encrypted it). Space Android frees goes
+//! back to Windows through trims (see `vm::trim_regularly`).
+//!
+//! The size cannot grow later: Android encrypts the whole `/data` file system,
+//! so it cannot be resized from Windows, and Android has no root to do it.
 
 use std::fs::{self, File};
 use std::io;
@@ -91,6 +97,11 @@ fn format_ext4(mke2fs: &Path, image: &Path, blocks: u64) -> io::Result<()> {
     let mut command = Command::new(mke2fs);
     command
         .args(["-F", "-q", "-t", "ext4", "-b", "4096", "-L", "data", "-O", "quota,project,encrypt,verity"])
+        // The same tables as a 64 GB file system, whatever the size: Android
+        // encrypts (writes) every table block on its first start, so the
+        // default for 512 GB (32 M files, 1 GB journal) would take ~9 GB for
+        // nothing. 4 M files is 80 times what a phone full of games uses.
+        .args(["-N", "4194304", "-J", "size=512"])
         .arg(image)
         .arg(blocks.to_string())
         .stdin(Stdio::null())

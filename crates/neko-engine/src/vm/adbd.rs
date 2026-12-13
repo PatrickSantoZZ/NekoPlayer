@@ -616,7 +616,12 @@ impl AdbdLink {
         self.with(|a| a.shell(&format!("cmd audio set-volume {} {level}", crate::adb::STREAM_MUSIC))).map(drop)
     }
 
+    /// Installs an APK, or an app bundle (`.apkm`, `.xapk`, `.apks`, see
+    /// [`super::bundle`]).
     pub fn install(&self, apk: &Path) -> io::Result<()> {
+        if super::bundle::is_bundle(apk) {
+            return self.with(|a| super::bundle::install(a, apk));
+        }
         self.with(|a| a.install(apk))
     }
 

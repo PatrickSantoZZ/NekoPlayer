@@ -37,7 +37,8 @@
 - **Move over from BlueStacks.** Pick your apps and NekoPlayer copies them
   over, with split APKs, OBB files and game data (`Android/data`).
 - **Tools at hand:** back, home and recent apps; fullscreen; in-app volume;
-  screenshots; install APKs and copy files (also by drag and drop);
+  screenshots; install apps (`.apk`, and app bundles `.apkm`, `.xapk`,
+  `.apks`) and copy files, also by drag and drop;
   clipboard in both directions; rotate to portrait; shake; GPS location;
   a performance overlay (FPS, CPU, RAM).
 - **Settings you know from other players:** CPU cores, RAM, priority,

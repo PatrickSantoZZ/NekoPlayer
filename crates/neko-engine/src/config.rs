@@ -102,7 +102,7 @@ impl Default for AndroidSpec {
             renderer: Renderer::default(),
             arm_translation: ArmTranslation::default(),
             priority: Priority::default(),
-            data_partition_gb: 64,
+            data_partition_gb: 512,
         }
     }
 }

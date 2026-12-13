@@ -59,7 +59,7 @@ jobs:
           $licenses = New-Item -ItemType Directory -Force "$root\licenses"
           Copy-Item target\crosvm\src\LICENSE "$licenses\crosvm.txt"
           Invoke-WebRequest "https://gitlab.freedesktop.org/slirp/libslirp/-/raw/master/COPYRIGHT" -OutFile "$licenses\libslirp.txt"
-          Invoke-WebRequest "https://raw.githubusercontent.com/avaneev/r8brain-free-src/master/LICENSE" -OutFile "$licenses\r8brain.txt"
+          Copy-Item target\crosvm\r8brain-LICENSE.txt "$licenses\r8brain.txt"
 
           # Rust crates compiled into the two programs (accepted licenses: about.toml).
           cargo about generate --workspace --config about.toml --manifest-path Cargo.toml -o "$licenses\NekoPlayer-crates.html" about.hbs

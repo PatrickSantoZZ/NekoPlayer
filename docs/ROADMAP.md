@@ -57,10 +57,13 @@ settings and controls are built once, on the engine that stays.
   the Windows buffer today, which rides out short hiccups of Android's audio)
 - Key mapping, gamepad, shortcuts (none set by default)
 - Several instances
-- **Storage:** `/data` is a sparse disk with a default limit; only what Android
-  stores takes space on the PC. A "Storage" setting raises the limit (the file
-  grows, then Android grows its encrypted file system from inside). Space freed
-  in Android is given back through TRIM, otherwise a "Free up space" button.
+- **Storage** ✅ (2026-12-13): `/data` is a sparse disk that reserves nothing:
+  new instances get a 512 GB limit but take only what Android stores (a fresh
+  instance about 2.5 GB). Space freed in Android goes back to Windows: NekoPlayer
+  asks Android for a trim 2 minutes after the start and then every 10 minutes
+  (`sm fstrim`, no root). The limit of an existing instance cannot grow:
+  Android encrypts the whole file system, so Windows cannot resize it, and
+  Android has no root to do it itself.
 - **Preinstalled apps:** a settings list to switch Google's preinstalled apps
   on and off per instance (unneeded ones are off by default on first start).
 - **Play Store** ✅ (2026-12-12): NekoPlayer runs Google's image with Google
