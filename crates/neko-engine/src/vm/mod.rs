@@ -1,0 +1,801 @@
+//! NekoPlayer's own engine: Android on crosvm with gfxstream graphics.
+//!
+//! crosvm runs Google's x86_64 Android image directly on the Windows
+//! hypervisor (WHPX); gfxstream renders Android's graphics on the host GPU into
+//! crosvm's display window, which the player embeds like the emulator window.
+//! Touch and keyboard reach Android as virtual input devices of that window.
+//!
+//! Files of an instance: `data\instances\<id>\vm\` (disks, initrd), logs in
+//! `data\logs\<id>-vm.log` and `<id>-logcat.log`.
+
+mod adb_access;
+mod adbd;
+mod agent;
+mod bootconfig;
+mod disks;
+mod foreground;
+mod stats;
+mod vbmeta;
+
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use neko_paths::Layout;
+
+use crate::config::{AndroidSpec, Priority, Renderer};
+use crate::process::{StartError, kill_tree, wait_for_process};
+
+pub use adb_access::ADB_ACCESS_PORT;
+pub use adbd::{AdbKey, Adbd, AdbdLink, StreamReader};
+pub(crate) use adbd::safe_path as safe_shell_path;
+pub use agent::Agent;
+pub use foreground::{Foreground, ForegroundWatcher};
+pub use stats::{GuestStats, StatsSampler};
+
+/// How often a setup command is tried again after a dropped connection.
+const SETUP_RETRIES: u32 = 10;
+/// How crosvm reads and writes Android's disks: overlapped I/O with up to 16
+/// requests at a time. crosvm's default on Windows does one request after the
+/// other; Android (a game loading its many small files) then waits on the disk
+/// most of the time, worst on a hard disk, which can only sort its head moves
+/// (NCQ) when it sees several requests.
+const DISK_IO: &str = "async-executor=\"overlapped,concurrency=16\"";
+/// The current UTC time as "YYYYMMDD-hhmmss", for crash log names.
+pub fn utc_timestamp() -> String {
+    let ((h, m, s), (day, month, year)) = agent::utc_now();
+    format!("{year}{month:02}{day:02}-{h:02}{m:02}{s:02}")
+}
+
+/// Line in Android's log once the home screen can be shown.
+const BOOT_FINISHED: &str = "SurfaceFlinger: Boot is finished";
+
+/// Portrait-only apps are shown upright in the middle of the landscape screen
+/// (with bars at the sides) instead of turning the whole screen. Needs no root.
+const KEEP_LANDSCAPE: &str = "wm set-ignore-orientation-request true";
+
+/// Connects Android to its Wi-Fi. crosvm (`--wifi`) plays the open access
+/// point "AndroidWifi" of Google's emulator for the image's simulated Wi-Fi
+/// radio, with the internet behind it through crosvm's NAT. Android remembers
+/// the network after the first time and usually reconnects by itself, so this
+/// mostly just waits (every half second) and nudges only now and then. Needs no
+/// root, so it works on Play Store images.
+const NETWORK_SETUP: &str = "for try in $(seq 1 40); do \
+        cmd wifi status | grep -q 'is disabled' && cmd wifi set-wifi-enabled enabled; \
+        cmd wifi status | grep -q 'connected to' && break; \
+        [ $((try % 8)) -eq 4 ] && { cmd wifi start-scan; cmd wifi connect-network AndroidWifi open >/dev/null; }; \
+        sleep 0.5; \
+    done; cmd wifi status | grep 'Wifi is' | tail -1";
+
+/// Preinstalled Google apps a gaming instance does not need. They are switched
+/// off (not removed) once, on the first start of an instance; Android keeps
+/// them off, and any of them can be switched on again. Play services, keyboard,
+/// Files, launcher and Chrome always stay on.
+pub const DEBLOAT_PACKAGES: &[&str] = &[
+    // Office and Google apps
+    "com.google.android.gm",
+    "com.google.android.apps.docs",
+    "com.google.android.calendar",
+    "com.google.android.apps.bard",
+    "com.google.android.googlequicksearchbox",
+    // Phone apps (no SIM card)
+    "com.google.android.dialer",
+    "com.google.android.contacts",
+    "com.google.android.apps.messaging",
+    // Media apps
+    "com.google.android.youtube",
+    "com.google.android.apps.youtube.music",
+    "com.google.android.apps.photos",
+    // Others
+    "com.google.android.apps.maps",
+    "com.google.android.apps.wellbeing",
+    "com.google.android.apps.accessibility.voiceaccess",
+    "com.google.android.projection.gearhead",
+    "com.google.android.apps.safetyhub",
+    "com.google.android.deskclock",
+    // Android System Intelligence: fills the launcher's dock with app suggestions
+    // (with most apps off, the same few over and over), smart text and captions.
+    "com.google.android.as",
+];
+
+/// Marker in the instance's `vm` folder: the apps above were switched off.
+const DEBLOAT_MARKER: &str = "debloated";
+
+/// Milliseconds of audio kept in the Windows playback buffer (see crosvm's
+/// `CROSVM_AUDIO_BUFFER_MS`). Later a setting: low / normal / high.
+const AUDIO_BUFFER_MS: u32 = 80;
+
+/// Part of the virtual Wi-Fi card's MAC address (the emulator uses its console port).
+const WIFI_MAC_PREFIX: u32 = 5554;
+/// How long to wait for Android to take the shutdown command before ending crosvm.
+const SHUTDOWN_ASK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Log level of the Android log written to `<id>-logcat.log`.
+const LOGCAT_FILTER: &str = "*:I";
+
+/// The crosvm executable inside the engine folder (next to it: `r8Brain.dll`,
+/// `libslirp-0.dll` from the same build).
+pub fn crosvm_exe(layout: &Layout) -> PathBuf {
+    layout.engine().join("crosvm").join("crosvm.exe")
+}
+
+/// NekoPlayer ships these with its release; if one is missing, the release
+/// is incomplete (nothing to download from Google).
+pub fn crosvm_ready(layout: &Layout) -> bool {
+    let exe = crosvm_exe(layout);
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    [dir.join("r8Brain.dll"), dir.join("libslirp-0.dll"), exe].iter().all(|f| f.exists())
+}
+
+pub struct Vm {
+    child: Child,
+    agent: Agent,
+    /// Private line to Android's helper service (volume, APKs, files, shutdown).
+    adbd: Option<std::sync::Arc<AdbdLink>>,
+    log: PathBuf,
+    logcat: PathBuf,
+    /// How far the Android log has been searched for the boot message.
+    logcat_offset: u64,
+    booted: bool,
+    stopping: bool,
+    after_boot_done: bool,
+    /// The instance's `vm` folder (disks, markers).
+    dir: PathBuf,
+    /// Android starts for the first time in this instance (fresh `/data`).
+    first_start: bool,
+    /// crosvm's pipe for connections to Android's adbd.
+    adbd_pipe: String,
+    /// The user's ADB access on 127.0.0.1, while switched on.
+    adb_access: Option<adb_access::AdbAccess>,
+    /// crosvm's log was kept as a crash log already.
+    crash_saved: bool,
+    /// Full diagnostic logs are written (see `crate::verbose_logs`).
+    verbose: bool,
+}
+
+impl Vm {
+    /// Prepares the disks of `data\instances\<instance_id>\` and starts Android.
+    pub fn start(layout: &Layout, instance_id: &str, spec: &AndroidSpec) -> Result<Self, StartError> {
+        let exe = crosvm_exe(layout);
+        let sdk = layout.engine().join("sdk");
+        let emulator = sdk.join("emulator");
+        // A missing DLL would not end crosvm but stop it at an invisible error box.
+        // Google's parts come from the setup assistant (see `crate::setup`).
+        let missing = crate::setup::missing(layout, spec);
+        if !crosvm_ready(layout) || missing.iter().any(|p| *p != crate::setup::PartKind::Android) {
+            return Err(StartError::EngineMissing);
+        }
+        if !missing.is_empty() {
+            return Err(StartError::ImageMissing { api: spec.api.clone() });
+        }
+        let image = sdk.join(spec.image_rel_dir());
+
+        let dir = layout.instance(instance_id).join("vm");
+        fs::create_dir_all(&dir)?;
+        let disks = disks::Disks::in_dir(&dir);
+        let mke2fs = sdk.join("platform-tools").join("mke2fs.exe");
+        let first_start = disks.prepare(&image, &mke2fs, spec.data_partition_gb)?;
+
+        let serial = stable_serial(&dir, instance_id)?;
+        let mut initrd = fs::read(image.join("ramdisk.img"))?;
+        let vbmeta = vbmeta::digest(&image.join("system.img"))?;
+        // The key Google's emulator made for NekoPlayer; Android lets it in on the first boot.
+        let adb_key = AdbKey::load(&layout.engine().join("home").join("adbkey")).ok();
+        let mut params = bootconfig::ranchu_params(&serial, LOGCAT_FILTER, &vbmeta);
+        if let Some(key) = &adb_key {
+            params.push(("androidboot.qemu.adb.pubkey".into(), format!("{} @unknown", key.public_key())));
+        }
+        initrd.extend(bootconfig::block(&params));
+        let initrd_path = dir.join("initrd.img");
+        fs::write(&initrd_path, initrd)?;
+
+        fs::create_dir_all(layout.logs())?;
+        let log = layout.logs().join(format!("{instance_id}-vm.log"));
+        let logcat = layout.logs().join(format!("{instance_id}-logcat.log"));
+        let kernel = layout.logs().join(format!("{instance_id}-kernel.log"));
+        // crosvm appends to these files: start each run with fresh logs.
+        let _ = fs::remove_file(&logcat);
+        let _ = fs::remove_file(&kernel);
+        let out = File::create(&log)?;
+        let err = out.try_clone()?;
+
+        let host_guid = host_guid(layout, instance_id);
+        let adbd_pipe = adbd_pipe(&host_guid);
+        let adbd = adb_key.map(|key| std::sync::Arc::new(AdbdLink::new(adbd_pipe.clone(), key)));
+        let agent_log = layout.logs().join(format!("{instance_id}-agent.log"));
+        let mut properties = vec![
+            format!("qemu.sf.lcd_density={}", spec.dpi),
+            // Android's network script needs it to create its simulated Wi-Fi radio.
+            format!("vendor.net.wifi_mac_prefix={WIFI_MAC_PREFIX}"),
+        ];
+        // Android's clock in the Windows time zone (Android's init turns this into
+        // persist.sys.timezone, as with Google's emulator).
+        if let Some(zone) = host_time_zone() {
+            properties.push(format!("vendor.qemu.timezone={zone}"));
+        }
+        let verbose = crate::verbose_logs();
+        let agent = Agent::start(&host_guid, properties, verbose.then_some(agent_log.as_path()));
+
+        let path = std::env::join_paths(
+            [emulator.clone(), emulator.join("lib64")]
+                .into_iter()
+                .chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths)),
+        )
+        .map_err(io::Error::other)?;
+
+        // Graphics: OpenGL is the graphics driver's own OpenGL; DirectX and Vulkan
+        // go through ANGLE (from Google's emulator package), which turns
+        // Android's OpenGL ES into Direct3D 11 or Vulkan.
+        // DirectX (ANGLE on D3D11) does not start yet: gfxstream accepts none of
+        // ANGLE's D3D11 configs and crosvm crashes once Android draws. Until that
+        // is solved it runs as OpenGL.
+        let angle = match spec.renderer {
+            Renderer::OpenGl | Renderer::DirectX => None,
+            Renderer::Vulkan => Some("vulkan"),
+        };
+        let path = match angle {
+            Some(_) => std::env::join_paths(
+                std::iter::once(emulator.join("lib64").join("gles_angle")).chain(std::env::split_paths(&path)),
+            )
+            .map_err(io::Error::other)?,
+            None => path,
+        };
+
+        let mut command = Command::new(&exe);
+        if let Some(platform) = angle {
+            command.env("ANDROID_EGL_ON_EGL", "1").env("ANGLE_DEFAULT_PLATFORM", platform);
+        }
+        command
+            .args(arguments(spec, &image, &disks, &initrd_path, verbose.then_some((kernel.as_path(), logcat.as_path())), &host_guid))
+            .env("PATH", path)
+            // crosvm may leave files in its working folder: keep them in the instance.
+            .current_dir(&dir)
+            // Audio reserve in the Windows playback buffer: rides out short hiccups
+            // of Android's audio, at the cost of this much extra delay.
+            .env("CROSVM_AUDIO_BUFFER_MS", AUDIO_BUFFER_MS.to_string())
+            // Lets NekoPlayer connect to adbd inside Android (see `adbd`).
+            .env("CROSVM_VSOCK_CONNECT_PORTS", adbd::ADBD_PORT.to_string())
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let child = command.spawn()?;
+        Ok(Self {
+            child,
+            agent,
+            adbd,
+            log,
+            logcat,
+            logcat_offset: 0,
+            booted: false,
+            stopping: false,
+            after_boot_done: false,
+            dir,
+            first_start,
+            adbd_pipe,
+            adb_access: None,
+            crash_saved: false,
+            verbose,
+        })
+    }
+
+    /// Switches the user's ADB access on 127.0.0.1:5555 on or off. Fails if
+    /// the port is taken (another emulator, an Android phone tool).
+    pub fn set_adb_access(&mut self, on: bool) -> io::Result<()> {
+        if !on {
+            self.adb_access = None;
+        } else if self.adb_access.is_none() {
+            self.adb_access = Some(adb_access::AdbAccess::start(self.adbd_pipe.clone(), ADB_ACCESS_PORT)?);
+        }
+        Ok(())
+    }
+
+    /// Process id of crosvm's main ("broker") process; its children own the window.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn log_path(&self) -> &Path {
+        &self.log
+    }
+
+    /// Android has finished booting (checks the new part of Android's log).
+    pub fn boot_completed(&mut self) -> bool {
+        if !self.booted {
+            self.booted = self.agent.boot_completed() || self.scan_logcat();
+        }
+        self.booted
+    }
+
+    fn scan_logcat(&mut self) -> bool {
+        let Ok(mut file) = File::open(&self.logcat) else { return false };
+        // Re-read a little, in case the line was cut in half last time.
+        let start = self.logcat_offset.saturating_sub(BOOT_FINISHED.len() as u64);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut text = Vec::new();
+        let Ok(read) = file.read_to_end(&mut text) else { return false };
+        self.logcat_offset = start + read as u64;
+        String::from_utf8_lossy(&text).contains(BOOT_FINISHED)
+    }
+
+    /// Access to Android's helper service; None without NekoPlayer's ADB key.
+    pub fn adbd(&self) -> Option<std::sync::Arc<AdbdLink>> {
+        self.adbd.clone()
+    }
+
+    /// Finishes setting up Android after it has booted (network), on a
+    /// background thread. Runs once per start; the outcome goes to `<id>-setup.log`.
+    pub fn after_boot(&mut self) {
+        if std::mem::replace(&mut self.after_boot_done, true) {
+            return;
+        }
+        let (Some(link), Some(log)) = (self.adbd.clone(), self.log.parent().map(|d| d.to_path_buf())) else {
+            return;
+        };
+        let marker = self.dir.join(DEBLOAT_MARKER);
+        // On the very first start Android takes the language (and with it the
+        // keyboard layout, e.g. QWERTZ for German) from Windows, like other players
+        // do. Afterwards the user's own choice in Android stays.
+        let locale = if self.first_start { host_locale() } else { None };
+        // Also on the first start only: 12- or 24-hour clock like Windows.
+        let clock = if self.first_start { host_uses_24_hours() } else { None };
+        let log = log.join(self.log.file_name().map_or_else(
+            || "setup.log".to_owned(),
+            |n| n.to_string_lossy().replace("-vm.log", "-setup.log"),
+        ));
+        let verbose = self.verbose;
+        // Its own connection: the volume slider and the like must not wait for this.
+        let link = link.another();
+        thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(locale) = &locale {
+                text.push_str(&match set_language(&link, locale) {
+                    Ok(()) => format!("language {locale}\n"),
+                    Err(e) => format!("language failed: {e}\n"),
+                });
+            }
+            if let Some(h24) = clock {
+                let command = format!("settings put system time_12_24 {}", if h24 { 24 } else { 12 });
+                if let Err(e) = setup_shell(&link, &command) {
+                    text.push_str(&format!("clock format failed: {e}\n"));
+                }
+            }
+            // Apps that insist on portrait would turn the whole screen, and the
+            // window shows them on their side (the picture cannot be turned on
+            // the Windows side yet). Instead Android shows them upright in the
+            // middle of the landscape screen, like on tablets.
+            if let Err(e) = setup_shell(&link, KEEP_LANDSCAPE) {
+                text.push_str(&format!("keeping landscape failed: {e}\n"));
+            }
+            text.push_str(&match setup_shell(&link, NETWORK_SETUP) {
+                Ok(out) => format!("network ready\n{}", out.trim()),
+                Err(e) => format!("network setup failed: {e}"),
+            });
+            if !marker.exists() {
+                let mut script: String =
+                    DEBLOAT_PACKAGES.iter().map(|p| format!("pm disable-user --user 0 {p} >/dev/null 2>&1; ")).collect();
+                // Bluetooth: crosvm has no Bluetooth controller, and with Bluetooth on,
+                // Android's Bluetooth driver spins one CPU core at 100 % forever.
+                script.push_str("cmd bluetooth_manager disable >/dev/null 2>&1; ");
+                // The launcher keeps icons of switched-off apps, and the app suggestions it
+                // cached while Google's suggestion service still ran (it never updates them
+                // again): it starts over with a fresh home screen.
+                script.push_str("pm clear com.google.android.apps.nexuslauncher; input keyevent KEYCODE_HOME");
+                match setup_shell(&link, &script) {
+                    Ok(_) => {
+                        let _ = fs::write(&marker, DEBLOAT_PACKAGES.join("\n"));
+                        text.push_str("\nunneeded apps switched off");
+                    }
+                    Err(e) => text.push_str(&format!("\nswitching apps off failed: {e}")),
+                }
+            }
+            if verbose {
+                let _ = fs::write(log, text);
+            }
+        });
+    }
+
+    /// Asks Android to shut down cleanly; crosvm ends once Android has powered
+    /// off. Falls back to ending crosvm at once if Android cannot be asked.
+    pub fn shut_down(&mut self) {
+        self.stopping = true;
+        let asked = self.adbd.clone().is_some_and(|link| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(link.shut_down().is_ok());
+            });
+            rx.recv_timeout(SHUTDOWN_ASK_TIMEOUT).unwrap_or(false)
+        });
+        if !asked {
+            kill_tree(self.child.id());
+        }
+    }
+
+    /// Watches which app is in front (for the Discord status), on a connection
+    /// of its own. `None` without the private adbd line.
+    pub fn foreground_watcher(&self) -> Option<ForegroundWatcher> {
+        self.adbd.as_ref().map(|link| ForegroundWatcher::new(link.another()))
+    }
+
+    /// A sampler for the performance panel, on a connection of its own (so it
+    /// never waits behind other work). `None` without the private adbd line.
+    pub fn stats_sampler(&self) -> Option<StatsSampler> {
+        self.adbd.as_ref().map(|link| StatsSampler::new(link.another()))
+    }
+
+    /// Puts `text` on Android's clipboard; false until Android is ready for it.
+    pub fn set_clipboard(&self, text: &str) -> bool {
+        self.agent.set_clipboard(text)
+    }
+
+    /// The text copied in Android last.
+    pub fn last_clipboard(&self) -> Option<String> {
+        self.agent.last_clipboard()
+    }
+
+    /// Shakes the device. False until Android's sensor service is connected.
+    pub fn shake(&self) -> bool {
+        self.agent.shake()
+    }
+
+    /// Android's GPS reports this position from now on.
+    pub fn set_location(&self, latitude: f64, longitude: f64) {
+        self.agent.set_location(latitude, longitude);
+    }
+
+    /// First error crosvm reported before it ended, if any.
+    pub fn fatal_error(&self) -> Option<String> {
+        let log = fs::read_to_string(&self.log).ok()?;
+        log.lines()
+            .find(|line| line.contains("ERROR crosvm]") || line.contains("panicked at"))
+            .map(|line| line.split_once("] ").map_or(line, |(_, msg)| msg).trim().to_owned())
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        let Ok(Some(status)) = self.child.try_wait() else { return false };
+        if !status.success() && !self.stopping && !self.crash_saved {
+            self.crash_saved = true;
+            self.keep_crash_log();
+        }
+        true
+    }
+
+    /// crosvm ended on its own with an error: keeps its log (warnings and
+    /// errors) as `logs\crash-<UTC time>-<instance>.log`, for the user to send.
+    fn keep_crash_log(&self) {
+        let (Some(dir), Some(name)) = (self.log.parent(), self.log.file_name()) else { return };
+        let instance = name.to_string_lossy().trim_end_matches("-vm.log").to_owned();
+        let crash = dir.join(format!("crash-{}-{instance}.log", utc_timestamp()));
+        let _ = fs::copy(&self.log, crash);
+    }
+
+    /// Calls `on_exit` on a background thread as soon as crosvm ends.
+    pub fn when_exited(&self, on_exit: impl FnOnce() + Send + 'static) {
+        let pid = self.child.id();
+        thread::spawn(move || {
+            wait_for_process(pid);
+            on_exit();
+        });
+    }
+
+    /// Ends the virtual machine at once (all crosvm processes).
+    pub fn stop_now(&mut self) {
+        self.stopping = true;
+        if !self.has_exited() {
+            kill_tree(self.child.id());
+        }
+    }
+
+    /// Like [`stop_now`](Self::stop_now), but waits up to `timeout` for the processes to end.
+    pub fn stop(&mut self, timeout: Duration) {
+        self.stop_now();
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.has_exited() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if !self.stopping && !self.has_exited() {
+            self.stop_now();
+        }
+    }
+}
+
+/// Runs a setup command in Android. Android restarts its adbd around the end
+/// of its boot, so a dropped connection is retried for a while (the setup
+/// commands can safely run twice).
+fn setup_shell(link: &AdbdLink, command: &str) -> io::Result<String> {
+    let mut tries = 0;
+    loop {
+        match link.with(|a| a.shell(command)) {
+            Ok(out) => return Ok(out),
+            Err(e) if tries >= SETUP_RETRIES => return Err(e),
+            Err(_) => {
+                tries += 1;
+                link.disconnect();
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// Switches Android's language (and with it the keyboard layout); Android 17
+/// applies it at once, without root.
+fn set_language(link: &AdbdLink, locale: &str) -> io::Result<()> {
+    if locale.is_empty() || !locale.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(io::Error::other(format!("unexpected language tag {locale:?}")));
+    }
+    let out = setup_shell(link, &format!("cmd locale set-device-locale {locale}"))?;
+    match out.trim() {
+        "" => Ok(()),
+        message => Err(io::Error::other(message.to_owned())),
+    }
+}
+
+/// The Windows user's locale, e.g. "de-DE".
+#[cfg(windows)]
+fn host_locale() -> Option<String> {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    let mut buf = [0u16; 85];
+    // SAFETY: buffer and length match.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+}
+
+#[cfg(not(windows))]
+fn host_locale() -> Option<String> {
+    None
+}
+
+/// The Windows time zone as Android names it (IANA, e.g. "Europe/Berlin"),
+/// translated with the ICU that is part of Windows.
+#[cfg(windows)]
+fn host_time_zone() -> Option<String> {
+    use windows_sys::Win32::Globalization::ucal_getTimeZoneIDForWindowsID;
+    use windows_sys::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation};
+    const TIME_ZONE_ID_INVALID: u32 = u32::MAX;
+    // SAFETY: plain Win32/ICU calls with valid buffers and lengths.
+    unsafe {
+        let mut info: DYNAMIC_TIME_ZONE_INFORMATION = std::mem::zeroed();
+        if GetDynamicTimeZoneInformation(&mut info) == TIME_ZONE_ID_INVALID {
+            return None;
+        }
+        let key = &info.TimeZoneKeyName;
+        let key_len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
+        let mut out = [0u16; 64];
+        let mut status = 0;
+        let len = ucal_getTimeZoneIDForWindowsID(
+            key.as_ptr(),
+            key_len as i32,
+            std::ptr::null(),
+            out.as_mut_ptr(),
+            out.len() as i32,
+            &mut status,
+        );
+        (status <= 0 && len > 0).then(|| String::from_utf16_lossy(&out[..len as usize]))
+    }
+}
+
+#[cfg(not(windows))]
+fn host_time_zone() -> Option<String> {
+    None
+}
+
+/// Whether Windows shows times with a 24-hour clock ("H" in its time format).
+#[cfg(windows)]
+fn host_uses_24_hours() -> Option<bool> {
+    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_STIMEFORMAT};
+    let mut buf = [0u16; 80];
+    // SAFETY: buffer and length match; a null locale name means the user default.
+    let len = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_STIMEFORMAT, buf.as_mut_ptr(), buf.len() as i32) };
+    (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]).contains('H'))
+}
+
+#[cfg(not(windows))]
+fn host_uses_24_hours() -> Option<bool> {
+    None
+}
+
+/// Name for the instance's vsock pipes (`\\.\pipe\<guid>\vsock-<port>`).
+fn host_guid(layout: &Layout, instance_id: &str) -> String {
+    let clean: String = instance_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    format!("nekoplayer-{:08x}-{clean}", folder_hash(layout.root()))
+}
+
+/// Tells NekoPlayer folders apart, so copies in two folders (which may run side
+/// by side) never share a pipe. FNV-1a of the folder, compared case-insensitively.
+fn folder_hash(root: &Path) -> u32 {
+    let folder = root.to_string_lossy().to_lowercase().replace('/', "\\");
+    folder.trim_end_matches('\\').bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+fn adbd_pipe(host_guid: &str) -> String {
+    format!(r"\\.\pipe\{host_guid}\vsock-connect-{}", adbd::ADBD_PORT)
+}
+
+/// The private adbd line of a running instance, for developer tools that get
+/// the instance's `data` folder.
+pub fn adbd_link_in(data_dir: &Path, instance_id: &str) -> io::Result<AdbdLink> {
+    let data_dir = std::path::absolute(data_dir)?;
+    let layout = Layout::at(data_dir.parent().ok_or_else(|| io::Error::other("data folder has no parent"))?);
+    let key = AdbKey::load(&layout.engine().join("home").join("adbkey"))?;
+    Ok(AdbdLink::new(adbd_pipe(&host_guid(&layout, instance_id)), key))
+}
+
+/// Android's serial number for the instance.
+/// The instance's serial number: made from its name on the first start and kept
+/// in `vm\serial` afterwards, so it stays the same when the instance is renamed
+/// (Android and apps then still see the same device).
+fn stable_serial(dir: &Path, instance_id: &str) -> io::Result<String> {
+    let file = dir.join("serial");
+    if let Ok(serial) = fs::read_to_string(&file) {
+        let serial = serial.trim();
+        if !serial.is_empty() && serial.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Ok(serial.to_owned());
+        }
+    }
+    let serial = serial_number(instance_id);
+    fs::write(&file, &serial)?;
+    Ok(serial)
+}
+
+/// "NekoVM" for the main instance, "NekoVM<name>" for further ones.
+fn serial_number(instance_id: &str) -> String {
+    let clean: String = instance_id.chars().filter(char::is_ascii_alphanumeric).collect();
+    if clean.is_empty() || clean == "main" { "NekoVM".to_owned() } else { format!("NekoVM{clean}") }
+}
+
+/// crosvm's command line.
+fn arguments(
+    spec: &AndroidSpec,
+    image: &Path,
+    disks: &disks::Disks,
+    initrd: &Path,
+    // Kernel log and logcat files; `None`: both are thrown away.
+    logs: Option<(&Path, &Path)>,
+    host_guid: &str,
+) -> Vec<String> {
+    let p = |path: &Path| path.display().to_string();
+    let read_only = |path: &Path, slot: &str| format!("path={},ro=true,lock=false,sparse=false,pci-address={slot},{DISK_IO}", p(path));
+    let (w, h, dpi, hz) = (spec.width, spec.height, spec.dpi, spec.refresh_rate);
+    // Developer switch for measurements: gfxstream features, e.g.
+    // NEKO_GFX_FEATURES="GlAsyncSwap:enabled,GlDirectMem:enabled".
+    let features = std::env::var("NEKO_GFX_FEATURES")
+        .ok()
+        .filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | ',' | '_')))
+        .map_or_else(String::new, |f| format!(",renderer-features=\"{f}\""));
+    let mut args: Vec<String> = vec![
+        if logs.is_some() { "--log-level=info" } else { "--log-level=warn" }.into(),
+        "run-mp".into(),
+        "--hypervisor".into(),
+        "whpx".into(),
+        "--cpus".into(),
+        spec.cores.to_string(),
+        "--mem".into(),
+        spec.ram_mb.to_string(),
+        "--initrd".into(),
+        p(initrd),
+        "--params".into(),
+        // Spaces inside one argument: crosvm takes the whole kernel command line here.
+        "console=ttyS0 bootconfig 8250.nr_uarts=1 no_timer_check loop.max_part=7 printk.devkmsg=on \
+         stack_depot_disable=on cgroup_disable=pressure mac80211_hwsim.radios=0"
+            .into(),
+        "--serial".into(),
+        match logs {
+            Some((kernel_log, _)) => format!("type=file,path={},hardware=serial,num=1,console", p(kernel_log)),
+            None => "type=sink,hardware=serial,num=1,console".into(),
+        },
+        "--serial".into(),
+        "type=sink,hardware=virtio-console,num=1".into(),
+        "--serial".into(),
+        match logs {
+            Some((_, logcat)) => format!("type=file,path={},hardware=virtio-console,num=2", p(logcat)),
+            None => "type=sink,hardware=virtio-console,num=2".into(),
+        },
+        // Fixed slots: Android's fstab names system (03) and metadata (06) by PCI address,
+        // and /data is the third virtio disk.
+        "--block".into(),
+        read_only(&image.join("system.img"), "00:03.0"),
+        "--block".into(),
+        format!("path={},pci-address=00:04.0,{DISK_IO}", p(&disks.cache)),
+        "--block".into(),
+        format!("path={},pci-address=00:05.0,{DISK_IO}", p(&disks.userdata)),
+        "--block".into(),
+        format!("path={},pci-address=00:06.0,{DISK_IO}", p(&disks.metadata)),
+        "--block".into(),
+        read_only(&image.join("vendor.img"), "00:07.0"),
+        // One display, and one sound card through Windows audio: on Windows crosvm
+        // creates the sound card together with the display (`audio-device-mode`).
+        "--gpu".into(),
+        format!(
+            "backend=gfxstream,context-types=gfxstream-gles:gfxstream-vulkan:gfxstream-composer,egl=false,\
+             vulkan=true,max-num-displays=1,audio-device-mode=one-global,\
+             displays=[[mode=windowed[{w},{h}],dpi=[{dpi},{dpi}],refresh-rate={hz}]]{features}"
+        ),
+        // `path` is required by the parser but unused on Windows: events come from the window.
+        "--input".into(),
+        format!("multi-touch[path=window,width={w},height={h}]"),
+        "--host-guid".into(),
+        host_guid.into(),
+        // A battery like the emulator's (ACPI GFSH0001): Android shows it full and charging.
+        "--battery".into(),
+        "type=goldfish".into(),
+        // Wi-Fi with the emulator's access point; see NETWORK_SETUP.
+        "--wifi".into(),
+    ];
+    // "Game first": every virtual CPU at real-time priority.
+    if spec.priority == Priority::Game && spec.cores > 0 {
+        args.push("--rt-cpus".into());
+        args.push(format!("0-{}", spec.cores - 1));
+    }
+    // Developer switch for measurements: extra crosvm options (space separated),
+    // e.g. NEKO_CROSVM_EXTRA="--rt-cpus 0-3". Only what helps measurably becomes
+    // a fixed option.
+    if let Ok(extra) = std::env::var("NEKO_CROSVM_EXTRA") {
+        args.extend(extra.split_whitespace().map(str::to_owned));
+    }
+    args.push(p(&image.join("kernel-ranchu")));
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads the real Windows settings; shows what Android would get.
+    #[test]
+    #[cfg(windows)]
+    fn reads_time_zone_and_clock_from_windows() {
+        let zone = host_time_zone().expect("time zone");
+        assert!(zone.contains('/') || zone == "UTC", "{zone}");
+        assert!(host_uses_24_hours().is_some());
+    }
+
+    #[test]
+    fn names_are_safe_for_pipes_and_android() {
+        let layout = Layout::at(r"D:\NekoPlayer\dist");
+        let guid = host_guid(&layout, "main");
+        assert!(guid.starts_with("nekoplayer-") && guid.ends_with("-main"), "{guid}");
+        assert!(host_guid(&layout, "my game\\1").ends_with("-my-game-1"));
+        // Same folder written differently: same pipe. Another folder: another pipe.
+        assert_eq!(host_guid(&Layout::at(r"d:/nekoplayer/dist/"), "main"), guid);
+        assert_ne!(host_guid(&Layout::at(r"D:\NekoPlayer\research\setup-test"), "main"), guid);
+        assert_eq!(serial_number("main"), "NekoVM");
+        assert_eq!(serial_number("crosvm-test"), "NekoVMcrosvmtest");
+        let dir = std::env::temp_dir().join(format!("neko-serial-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(stable_serial(&dir, "crosvm-test").unwrap(), "NekoVMcrosvmtest");
+        // Renamed instance: the stored serial stays.
+        assert_eq!(stable_serial(&dir, "main").unwrap(), "NekoVMcrosvmtest");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn disks_sit_on_the_pci_slots_android_expects() {
+        let spec = AndroidSpec::default();
+        let disks = disks::Disks::in_dir(Path::new("vm"));
+        let args = arguments(&spec, Path::new("img"), &disks, Path::new("initrd"), Some((Path::new("k"), Path::new("l"))), "g");
+        let blocks: Vec<&String> = args.windows(2).filter(|w| w[0] == "--block").map(|w| &w[1]).collect();
+        assert!(blocks[0].contains("system.img") && blocks[0].contains("00:03.0"));
+        assert!(blocks[2].contains("userdata.img") && blocks[2].contains("00:05.0"));
+        assert!(blocks[3].contains("metadata.img") && blocks[3].contains("00:06.0"));
+        assert!(blocks.iter().all(|b| b.contains("overlapped,concurrency=16")), "every disk uses overlapped I/O");
+        assert!(!args.iter().any(|a| a == "--rt-cpus"), "normal priority by default");
+        let game = AndroidSpec { priority: Priority::Game, cores: 4, ..AndroidSpec::default() };
+        let game_args = arguments(&game, Path::new("img"), &disks, Path::new("initrd"), None, "guid");
+        let at = game_args.iter().position(|a| a == "--rt-cpus").expect("real-time vCPUs");
+        assert_eq!(game_args[at + 1], "0-3");
+        assert_eq!(args.last().map(String::as_str), Some(Path::new("img").join("kernel-ranchu").to_str().unwrap()));
+    }
+}

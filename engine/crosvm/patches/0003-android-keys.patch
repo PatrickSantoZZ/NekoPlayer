@@ -1,0 +1,73 @@
+Android navigation and media keys from Windows scancodes: Browser Back/Home
+become KEY_BACK/KEY_HOMEPAGE, 0xe0fe (sent by no keyboard) KEY_APPSELECT,
+plus volume and mute; the virtio keyboard advertises KEY_APPSELECT.
+
+diff --git a/devices/src/virtio/input/defaults.rs b/devices/src/virtio/input/defaults.rs
+index 481904b..7832664 100644
+--- a/devices/src/virtio/input/defaults.rs
++++ b/devices/src/virtio/input/defaults.rs
+@@ -435,6 +435,7 @@ fn default_keyboard_events() -> BTreeMap<u16, virtio_input_bitmap> {
+             KEY_VOLUMEDOWN,
+             KEY_VOLUMEUP,
+             KEY_BACK,
++            KEY_APPSELECT,
+         ]),
+     );
+     supported_events.insert(
+diff --git a/gpu_display/src/keycode_converter/data.rs b/gpu_display/src/keycode_converter/data.rs
+index 0031812..89e8192 100644
+--- a/gpu_display/src/keycode_converter/data.rs
++++ b/gpu_display/src/keycode_converter/data.rs
+@@ -12,7 +12,7 @@ pub struct MapEntry {
+ 
+ // Based on Chromium's chromium/chromium/ui/events/keycodes/dom/keycode_converter_data.inc.
+ #[cfg_attr(windows, allow(dead_code))]
+-pub const KEYCODE_MAP: [MapEntry; 104] = [
++pub const KEYCODE_MAP: [MapEntry; 110] = [
+     MapEntry {
+         linux_keycode: 30,
+         xkb: 0x0026,
+@@ -637,4 +637,43 @@ pub const KEYCODE_MAP: [MapEntry; 104] = [
+         win: 0x0059,
+         mac: 0x0051,
+     },
++    // Android navigation and media keys (NekoPlayer). Back and Home use the
++    // Browser Back / Browser Home scancodes; Android's app switcher has no PC key,
++    // so 0xe0fe (never sent by a keyboard) stands for it. 0xffff: no such key.
++    MapEntry {
++        linux_keycode: 158, // KEY_BACK
++        xkb: 0x00a6,
++        win: 0xe06a,
++        mac: 0xffff,
++    },
++    MapEntry {
++        linux_keycode: 172, // KEY_HOMEPAGE
++        xkb: 0x00b4,
++        win: 0xe032,
++        mac: 0xffff,
++    },
++    MapEntry {
++        linux_keycode: 0x244, // KEY_APPSELECT
++        xkb: 0xffff,
++        win: 0xe0fe,
++        mac: 0xffff,
++    },
++    MapEntry {
++        linux_keycode: 115, // KEY_VOLUMEUP
++        xkb: 0x007b,
++        win: 0xe030,
++        mac: 0x0048,
++    },
++    MapEntry {
++        linux_keycode: 114, // KEY_VOLUMEDOWN
++        xkb: 0x007a,
++        win: 0xe02e,
++        mac: 0x0049,
++    },
++    MapEntry {
++        linux_keycode: 113, // KEY_MUTE
++        xkb: 0x0079,
++        win: 0xe020,
++        mac: 0x004a,
++    },
+ ];

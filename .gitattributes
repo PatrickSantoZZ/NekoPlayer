@@ -1,0 +1,6 @@
+# Text files are stored with LF; the crosvm patches stay LF on every machine,
+# so `git apply` sees them exactly as they were made.
+* text=auto
+*.patch text eol=lf
+*.png binary
+*.ico binary

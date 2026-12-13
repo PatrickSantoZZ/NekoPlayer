@@ -1,0 +1,43 @@
+# NekoPlayer's Android engine: crosvm
+
+NekoPlayer runs Android on [crosvm](https://chromium.googlesource.com/crosvm/crosvm),
+Google's open-source virtual machine monitor written in Rust, with Google's
+gfxstream renderer for the graphics. This folder holds everything needed to
+build NekoPlayer's crosvm from Google's sources:
+
+| File | What |
+|---|---|
+| `UPSTREAM` | crosvm's repository and the exact commit NekoPlayer builds on |
+| `patches/` | NekoPlayer's changes, one topic per patch, each with a description |
+| `build.ps1` | Fetches crosvm at that commit, applies the patches, builds, installs |
+
+```powershell
+.\engine\crosvm\build.ps1                    # installs into .\dist\data\engine\crosvm
+.\engine\crosvm\build.ps1 -Dist D:\NekoPlayer
+```
+
+See [BUILDING.md](../../BUILDING.md#own-engine-crosvm) for the requirements.
+
+## The patches
+
+Most of them fix crosvm on Windows hosts, where upstream crosvm is used less
+than on Linux; the last one adds a device:
+
+| Patch | Fixes / adds |
+|---|---|
+| `0001-windows-devices` | Disks honor `pci-address`; vhost-user network no longer crashes on queue start; virtio-input no longer spins on an always-signaled pipe handle |
+| `0002-windows-display` | Display window sized and fitted without Google's (closed) window manager; follows resizes |
+| `0003-android-keys` | Back / Home / app switcher and volume keys for Android |
+| `0004-windows-vsock` | Host-initiated vsock connections; closed host pipes reset the guest side; host data no longer dropped when larger than a guest rx buffer; transfers no longer stall for good when the guest buffer runs full |
+| `0005-windows-battery` | Goldfish battery on Windows (was skipped) |
+| `0006-windows-audio` | Audio paced by the Windows audio engine (it ran at 2x speed with a growing delay); audio reserve against short guest hiccups |
+| `0007-wifi` | New device: Wi-Fi (`--wifi`). The guest's simulated Wi-Fi radio (virtio mac80211_hwsim) gets the Android Emulator's open access point "AndroidWifi", with the internet behind it through libslirp. Needs no root in Android, so Play Store images get online too |
+
+Fixes that are bugs in crosvm itself are candidates to send upstream; each one
+accepted there makes this folder smaller.
+
+## Updating crosvm
+
+1. Change `commit=` in `UPSTREAM`.
+2. Delete `target\crosvm` and run `build.ps1`; fix patches that no longer apply.
+3. Test Android in NekoPlayer before committing.

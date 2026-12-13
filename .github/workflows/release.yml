@@ -1,0 +1,87 @@
+# Builds NekoPlayer and its Android engine (crosvm from Google's source with
+# NekoPlayer's patches) and puts them into a draft release, ready to download.
+#
+# Runs for a pushed version tag (v0.1.0, ...) or by hand ("Run workflow"; then
+# the zip is only kept as a build artifact). The release stays a draft until it
+# is published on GitHub.
+#
+# Nothing licensed is packed: Google's parts (graphics from the Android
+# Emulator, platform tools, the Android image) are downloaded by each user from
+# Google by NekoPlayer's setup assistant, after accepting Google's license.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build NekoPlayer
+        run: cargo build --release --locked
+
+      - name: Test NekoPlayer
+        # The tooltip and overlay tests need an interactive desktop, which build
+        # machines lack.
+        run: cargo test --workspace --locked -- --skip hint:: --skip perf_overlay::
+
+      - name: Build crosvm
+        shell: pwsh
+        run: .\engine\crosvm\build.ps1 -Dist "$env:RUNNER_TEMP\NekoPlayer"
+
+      - name: Install cargo-about
+        # Collects the licenses of the Rust crates inside NekoPlayer.exe and crosvm.exe.
+        run: cargo install cargo-about --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $root = "$env:RUNNER_TEMP\NekoPlayer"
+          Copy-Item target\release\NekoPlayer.exe $root
+          Copy-Item README.md, LICENSE.md, NOTICE.md $root
+
+          # License texts of everything else in the zip.
+          $licenses = New-Item -ItemType Directory -Force "$root\licenses"
+          Copy-Item target\crosvm\src\LICENSE "$licenses\crosvm.txt"
+          Invoke-WebRequest "https://gitlab.freedesktop.org/slirp/libslirp/-/raw/master/COPYRIGHT" -OutFile "$licenses\libslirp.txt"
+          Invoke-WebRequest "https://raw.githubusercontent.com/avaneev/r8brain-free-src/master/LICENSE" -OutFile "$licenses\r8brain.txt"
+
+          # Rust crates compiled into the two programs (accepted licenses: about.toml).
+          cargo about generate --workspace --config about.toml --manifest-path Cargo.toml about.hbs |
+              Set-Content -Encoding utf8 "$licenses\NekoPlayer-crates.html"
+          if ($LASTEXITCODE -ne 0) { throw "cargo about failed for NekoPlayer" }
+          $features = (Select-String '^\$Features = "(.*)"' engine\crosvm\build.ps1).Matches[0].Groups[1].Value
+          cargo about generate --config about.toml --manifest-path target\crosvm\src\Cargo.toml --features $features about.hbs |
+              Set-Content -Encoding utf8 "$licenses\crosvm-crates.html"
+          if ($LASTEXITCODE -ne 0) { throw "cargo about failed for crosvm" }
+
+          $zip = "NekoPlayer-$version-windows-x64.zip"
+          Compress-Archive -Path "$root\*" -DestinationPath $zip
+          "ZIP=$zip" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Keep the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP }}
+          path: ${{ env.ZIP }}
+
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" --draft --title "NekoPlayer ${{ github.ref_name }}" --generate-notes

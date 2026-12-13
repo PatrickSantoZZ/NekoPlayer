@@ -1,0 +1,127 @@
+Windows device fixes: block devices honor pci-address (Android's fstab names disks
+by PCI slot); the vhost-user net backend no longer fails on queue start (wrong
+"worker exists" check); virtio-input waits on the event pipe's read notifier
+instead of the always-signaled pipe handle (busy loop, millions of log errors).
+
+diff --git a/devices/device_virtio_net/src/vhost_user/sys/windows.rs b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+index cabf446..06bffa8 100644
+--- a/devices/device_virtio_net/src/vhost_user/sys/windows.rs
++++ b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+@@ -162,7 +162,7 @@ pub(crate) fn start_queue<T: 'static + IntoAsync + TapT>(
+     queue: virtio::Queue,
+     _mem: GuestMemory,
+ ) -> anyhow::Result<()> {
+-    if backend.workers.get(idx).is_some() {
++    if backend.workers[idx].is_some() {
+         warn!("Starting new queue handler without stopping old handler");
+         backend.stop_queue(idx)?;
+     }
+diff --git a/src/sys/windows.rs b/src/sys/windows.rs
+index 75844fb..6e017ea 100644
+--- a/src/sys/windows.rs
++++ b/src/sys/windows.rs
+@@ -251,6 +251,7 @@ fn create_vhost_user_block_device(
+     cfg: &Config,
+     connection: Connection,
+     vm_evt_wrtube: SendTube,
++    pci_address: Option<devices::PciAddress>,
+ ) -> DeviceResult {
+     let dev = virtio::VhostUserFrontend::new(
+         virtio::DeviceType::Block,
+@@ -258,7 +259,7 @@ fn create_vhost_user_block_device(
+         connection,
+         vm_evt_wrtube,
+         None,
+-        None,
++        pci_address,
+         /* is_remote_backend= */ true,
+     )
+     .exit_context(
+@@ -326,6 +327,36 @@ fn create_vhost_user_snd_device(
+     })
+ }
+ 
++/// Event pipe of a virtio-input device. A Windows pipe handle is always signaled, so the input
++/// worker must wait on the channel's read notifier instead, or it spins on empty reads.
++#[cfg(feature = "gpu")]
++struct InputEventPipe(StreamChannel);
++
++#[cfg(feature = "gpu")]
++impl std::io::Read for InputEventPipe {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.0.read(buf)
++    }
++}
++
++#[cfg(feature = "gpu")]
++impl std::io::Write for InputEventPipe {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.0.write(buf)
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        self.0.flush()
++    }
++}
++
++#[cfg(feature = "gpu")]
++impl AsRawDescriptor for InputEventPipe {
++    fn as_raw_descriptor(&self) -> RawDescriptor {
++        self.0.get_read_notifier().as_raw_descriptor()
++    }
++}
++
+ #[cfg(feature = "gpu")]
+ fn create_multi_touch_device(
+     cfg: &Config,
+@@ -337,7 +368,7 @@ fn create_multi_touch_device(
+ ) -> DeviceResult {
+     let dev = virtio::input::new_multi_touch(
+         idx,
+-        event_pipe,
++        InputEventPipe(event_pipe),
+         width,
+         height,
+         name,
+@@ -352,7 +383,11 @@ fn create_multi_touch_device(
+ 
+ #[cfg(feature = "gpu")]
+ fn create_mouse_device(cfg: &Config, event_pipe: StreamChannel, idx: u32) -> DeviceResult {
+-    let dev = virtio::input::new_mouse(idx, event_pipe, virtio::base_features(cfg.protection_type))
++    let dev = virtio::input::new_mouse(
++        idx,
++        InputEventPipe(event_pipe),
++        virtio::base_features(cfg.protection_type),
++    )
+         .exit_context(Exit::InputDeviceNew, "failed to set up input device")?;
+     Ok(VirtioDeviceStub {
+         dev: Box::new(dev),
+@@ -436,12 +471,17 @@ fn create_virtio_devices(
+         cfg.block_vhost_user_tube.len(),
+         cfg.disks_auto_vhost_user.len()
+     );
+-    for _disk in &cfg.disks_auto_vhost_user {
++    for disk in &cfg.disks_auto_vhost_user {
+         let disk_device_tube = cfg.block_vhost_user_tube.remove(0);
+         let connection = Connection::from(disk_device_tube);
+         devs.push((
+             "block",
+-            create_vhost_user_block_device(cfg, connection, vm_evt_wrtube.try_clone()?)?,
++            create_vhost_user_block_device(
++                cfg,
++                connection,
++                vm_evt_wrtube.try_clone()?,
++                disk.pci_address,
++            )?,
+         ));
+     }
+ 
+@@ -668,7 +708,7 @@ fn create_virtio_input_event_devices(
+         .expect("at least one keyboard should be in GPU VMM config");
+     let dev = virtio::input::new_keyboard(
+         /* idx= */ 0,
+-        keyboard_pipe,
++        InputEventPipe(keyboard_pipe),
+         virtio::base_features(cfg.protection_type),
+     )
+     .exit_context(Exit::InputDeviceNew, "failed to set up input device")?;

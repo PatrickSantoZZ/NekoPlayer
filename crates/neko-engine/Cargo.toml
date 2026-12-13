@@ -1,0 +1,24 @@
+[package]
+name = "neko-engine"
+description = "Runs Android instances on Google's Android Emulator or on crosvm: configuration, process control, console, window embedding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+neko-paths = { path = "../neko-paths" }
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.10.9"
+png = "0.18.1"
+num-bigint = "0.4.6"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+rsa = { version = "0.9", features = ["pem"] }
+roxmltree = "0.21.3"
+sha1 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_UI_Accessibility", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_Xps", "Win32_Globalization", "Win32_System_Time", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_JobObjects"] }

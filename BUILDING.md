@@ -1,0 +1,181 @@
+# Building NekoPlayer
+
+This guide shows how to build NekoPlayer from source and how to set up the
+Android engine yourself.
+
+**This repository contains only NekoPlayer's own code.** Third-party parts
+with their own licenses are never shipped here. That covers the Android
+Emulator, Android system images, ARM translation libraries and Google apps.
+You download them yourself from their official sources, and you accept their
+licenses yourself.
+
+## Requirements
+
+| What | Why |
+|---|---|
+| Windows 10/11, 64-bit | Only target platform for now |
+| CPU virtualization on (AMD SVM / Intel VT-x, set in the BIOS/UEFI) | Android runs in a virtual machine |
+| **Windows Hypervisor Platform** feature | Lets the emulator use the hypervisor ([see below](#enable-windows-hypervisor-platform)) |
+| [Rust](https://rustup.rs) 1.95 or newer | Builds NekoPlayer |
+| [Git](https://git-scm.com) | Clones the repository |
+| about 6 GB free disk space, plus room for your games | Engine and Android image |
+
+### Enable Windows Hypervisor Platform
+
+You can turn it on in one of two ways:
+
+- Start menu → "Turn Windows features on or off" → check **Windows Hypervisor Platform** → restart.
+- Or in an administrator PowerShell, then restart:
+
+  ```powershell
+  Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+  ```
+
+## Build
+
+```powershell
+git clone https://github.com/PatrickSantoZZ/NekoPlayer.git
+cd NekoPlayer
+cargo build --release
+cargo test --workspace
+```
+
+The program is `target\release\NekoPlayer.exe`.
+
+### Portable folder
+
+NekoPlayer is portable. It keeps **everything** in the folder that holds
+`NekoPlayer.exe`. It never uses AppData, ProgramData or the registry. To
+install it, put the exe into an empty folder outside `C:\Program Files`, for
+example:
+
+```
+D:\NekoPlayer\
+├─ NekoPlayer.exe
+└─ data\                  created on first start
+   ├─ settings.toml       launcher settings
+   ├─ instances\          one folder per Android instance
+   ├─ images\             Android system images
+   ├─ engine\             crosvm, and Google's parts (setup assistant)
+   ├─ vendor\             optional third-party files (downloaded by you)
+   ├─ cache\              temporary downloads, safe to delete
+   └─ logs\
+```
+
+You can move or copy the folder at any time. To uninstall, delete it.
+
+### Development
+
+`cargo run -p neko-player` uses `.\dist` as the portable folder, so test data
+never ends up in `target\`. This is set in `.cargo/config.toml`. To use
+another folder, set the `NEKOPLAYER_ROOT` environment variable.
+
+## Google's parts (setup assistant)
+
+On the first start NekoPlayer's setup assistant fetches what it needs from
+Google, straight from `dl.google.com`, after you have read and accepted the
+[Android SDK License Agreement](https://developer.android.com/studio/terms)
+it shows:
+
+| Part | Size | Why |
+|---|---|---|
+| Graphics from Google's Android Emulator 37.3.10 | 457 MB download, 93 MB kept | gfxstream (`libgfxstream_backend.dll`) and what it loads. Pinned to the build crosvm is tested with; Qt, QEMU and the rest of the emulator are not unpacked |
+| Platform tools (newest stable) | 8 MB | `mke2fs` makes Android's data disk |
+| Android 17 with Google Play (newest stable revision) | 2.2 GB download, 2.8 GB unpacked | The Android image. Images without ARM translation (`arm64-v8a`) are refused, because ARM-only games would not run |
+
+- Each download is checked against the SHA-1 in Google's catalog, unpacked
+  below `data\engine\sdk` and then deleted from `data\cache`.
+- A cancelled download picks up where it stopped.
+- The accepted license is noted in `data\engine\sdk\licenses`, as Google's
+  own tools do.
+- The assistant also makes NekoPlayer's ADB key (`data\engine\home\adbkey`).
+- No Java or Android Studio is needed.
+
+The same from the command line (for development):
+
+```powershell
+cargo run --release -p neko-engine --example setup_engine -- D:\NekoPlayer --accept-android-sdk-license
+```
+
+Without `--accept-android-sdk-license` it only shows the parts and the license.
+
+### Google's Android Emulator (Phase 0/1, comparisons only)
+
+`NEKO_ENGINE=emulator` starts Google's full Android Emulator instead of
+NekoPlayer's own engine. It needs the whole emulator package, which the
+Phase 0 script downloads:
+
+```powershell
+.\tools\phase0\setup-engine.ps1 -Root D:\NekoPlayer -AcceptAndroidSdkLicense
+.\tools\phase0\start-instance.ps1 -Root D:\NekoPlayer
+```
+
+`-AcceptAndroidSdkLicense` means *you* accept Google's license; without it the
+script downloads nothing.
+
+## Own engine (crosvm)
+
+NekoPlayer's own Android engine runs Google's x86_64 Android images on
+[crosvm](https://chromium.googlesource.com/crosvm/crosvm) with gfxstream
+graphics (see [ROADMAP.md](docs/ROADMAP.md), Phase 4). It is NekoPlayer's
+default engine; `NEKO_ENGINE=emulator` still starts Google's Android Emulator
+(Phase 1) for comparisons.
+
+### Requirements
+
+In addition to the requirements above:
+
+| What | Why |
+|---|---|
+| Visual Studio Build Tools with **Desktop development with C++** | MSVC linker and `lib.exe` / `dumpbin.exe` |
+| To run it: Google's parts from the setup assistant above | crosvm uses Google's gfxstream renderer (`libgfxstream_backend.dll`) from the emulator package, `mke2fs` from the platform tools, and the Android image. Building needs none of them: crosvm links against gfxstream's exported names in `engine\crosvm\gfxstream_backend.def` |
+| about 3 GB free disk space | crosvm's source and build |
+
+### Build
+
+```powershell
+.\engine\crosvm\build.ps1 -Dist D:\NekoPlayer
+```
+
+The script fetches crosvm at the commit in `engine\crosvm\UPSTREAM` (about
+100 MB, into `target\crosvm`), applies NekoPlayer's patches from
+`engine\crosvm\patches`, downloads `protoc` (needed by crosvm's build), makes an
+import library for Google's gfxstream DLL, builds crosvm and copies
+`crosvm.exe`, `r8Brain.dll` and `libslirp-0.dll` to `data\engine\crosvm`.
+See [engine/crosvm/README.md](engine/crosvm/README.md) for what the patches do.
+
+### Logs
+
+Release builds write only warnings, errors and crash logs to `data\logs`
+(`crash-<UTC time>-….log`: crosvm's log when Android's engine ends with an
+error, or what happened when NekoPlayer itself crashed). Debug builds, or any
+build started with the environment variable `NEKO_DEBUG_LOGS=1`, also write
+Android's kernel log and logcat, the host agent's log and the setup log.
+
+### Release builds on GitHub
+
+`.github/workflows/release.yml` builds NekoPlayer and crosvm on GitHub's
+Windows machines and packs them into `NekoPlayer-<version>-windows-x64.zip`
+(with the license texts). Pushing a version tag
+(`v0.1.0`, ...) creates a draft release with the zip; "Run workflow" on the
+Actions page builds the zip without a release. Google's parts are not in the
+zip: NekoPlayer's setup assistant downloads them on the first start, after the
+user has accepted Google's license.
+
+### Run
+
+```powershell
+.\dist\NekoPlayer.exe
+```
+
+## What is not in this repository, and why
+
+| Part | License owner | How you get it |
+|---|---|---|
+| Android Emulator, system images | Google (Android SDK License) | NekoPlayer's setup assistant downloads them from Google |
+| ARM translation (`libndk_translation`, `libhoudini`) | Google / Intel, proprietary | Planned: optional download from the official source, after you agree |
+| Google Play services / GApps | Google, proprietary | Planned: optional; microG as the open alternative |
+| crosvm | Google (BSD-style) | `engine\crosvm\build.ps1` fetches the source; only NekoPlayer's patches are in this repository |
+| gfxstream renderer (`libgfxstream_backend.dll`) | Google (Apache 2.0), part of the Android Emulator | The setup assistant unpacks it from the emulator package |
+
+Do not open pull requests that add any of these files.

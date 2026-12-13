@@ -1,0 +1,4 @@
+# During development `cargo run` would otherwise treat target\debug as the
+# portable root. Point it at .\dist instead so dev data stays in one place.
+[env]
+NEKOPLAYER_ROOT = { value = "dist", relative = true }

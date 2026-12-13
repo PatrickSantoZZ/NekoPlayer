@@ -1,0 +1,41 @@
+; gfxstream's public C interface (stream_renderer.h and the backend's window
+; setup), as exported by libgfxstream_backend.dll. lib.exe makes crosvm's import
+; library from it, so building needs no file from the Android Emulator.
+LIBRARY libgfxstream_backend.dll
+EXPORTS
+  gfxstream_backend_set_screen_background
+  gfxstream_backend_set_screen_mask
+  gfxstream_backend_setup_window
+  stream_renderer_context_create
+  stream_renderer_context_destroy
+  stream_renderer_create_blob
+  stream_renderer_create_fence
+  stream_renderer_ctx_attach_resource
+  stream_renderer_ctx_detach_resource
+  stream_renderer_export_blob
+  stream_renderer_export_fence
+  stream_renderer_fill_caps
+  stream_renderer_flush
+  stream_renderer_get_cap_set
+  stream_renderer_get_metrics
+  stream_renderer_import_resource
+  stream_renderer_init
+  stream_renderer_platform_create_shared_egl_context
+  stream_renderer_platform_destroy_shared_egl_context
+  stream_renderer_resource_attach_iov
+  stream_renderer_resource_create
+  stream_renderer_resource_detach_iov
+  stream_renderer_resource_get_info
+  stream_renderer_resource_map
+  stream_renderer_resource_map_info
+  stream_renderer_resource_unmap
+  stream_renderer_resource_unref
+  stream_renderer_restore
+  stream_renderer_resume
+  stream_renderer_snapshot
+  stream_renderer_submit_cmd
+  stream_renderer_suspend
+  stream_renderer_teardown
+  stream_renderer_transfer_read_iov
+  stream_renderer_transfer_write_iov
+  stream_renderer_vulkan_info

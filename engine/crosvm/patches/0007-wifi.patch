@@ -1,0 +1,1248 @@
+Wi-Fi for Android emulator images without a wmediumd process: a virtio
+mac80211_hwsim device (`--wifi`, cargo feature `wifi`, Windows) that plays the
+open access point "AndroidWifi" of the Android Emulator for the guest's hwsim
+radio, with the host network behind it through libslirp. Answers scans, open
+authentication and association, reports every transmitted frame back to the
+driver and turns data frames into Ethernet frames and back. With `--wifi` the
+virtio network device and its processes are left out.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4550b54..a53ec93 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -865,6 +865,7 @@ dependencies = [
+  "device_virtio_snd",
+  "device_virtio_tpm",
+  "device_virtio_vsock",
++ "device_virtio_wifi",
+  "devices",
+  "disk",
+  "document-features",
+@@ -1334,6 +1335,19 @@ dependencies = [
+  "zerocopy 0.8.14",
+ ]
+ 
++[[package]]
++name = "device_virtio_wifi"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "base",
++ "devices",
++ "net_util",
++ "serde",
++ "snapshot",
++ "vm_memory",
++]
++
+ [[package]]
+ name = "devices"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 1c5131b..b0ac4a7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -165,6 +165,7 @@ device_virtio_scsi = { path = "devices/device_virtio_scsi" }
+ device_virtio_snd = { path = "devices/device_virtio_snd" }
+ device_virtio_tpm = { path = "devices/device_virtio_tpm" }
+ device_virtio_vsock = { path = "devices/device_virtio_vsock" }
++device_virtio_wifi = { path = "devices/device_virtio_wifi" }
+ disk = { path = "disk" }
+ e2e_tests = { path = "e2e_tests" }
+ ext2 = { path = "ext2" }
+@@ -405,6 +406,10 @@ whpx = ["devices/whpx", "hypervisor/whpx"]
+ ## Enables a libslirp based network device. Currently only supported on Windows.
+ slirp = ["device_virtio_net?/slirp", "net_util/slirp"]
+ 
++## Enables a Wi-Fi device (`--wifi`): virtio mac80211_hwsim with an open access point to the
++## libslirp network. Currently only supported on Windows.
++wifi = ["slirp", "dep:device_virtio_wifi"]
++
+ ## Enables slirp debugging.
+ slirp-debug = ["net_util/slirp-debug"]
+ 
+@@ -610,6 +615,7 @@ device_virtio_scsi = { workspace = true }
+ device_virtio_snd = { workspace = true, optional = true }
+ device_virtio_tpm = { workspace = true, optional = true }
+ device_virtio_vsock = { workspace = true }
++device_virtio_wifi = { workspace = true, optional = true }
+ disk = { workspace = true }
+ document-features = { version = "0.2", optional = true }
+ gdbstub = { workspace = true, optional = true }
+diff --git a/devices/device_virtio_wifi/Cargo.toml b/devices/device_virtio_wifi/Cargo.toml
+new file mode 100644
+index 0000000..6241814
+--- /dev/null
++++ b/devices/device_virtio_wifi/Cargo.toml
+@@ -0,0 +1,17 @@
++[package]
++name = "device_virtio_wifi"
++version = "0.1.0"
++authors = ["The ChromiumOS Authors"]
++edition = "2021"
++license = "BSD-3-Clause"
++
++[dependencies]
++anyhow = { workspace = true }
++base = { workspace = true }
++devices = { workspace = true }
++serde = { workspace = true, features = [ "derive" ] }
++snapshot = { workspace = true }
++vm_memory = { workspace = true }
++
++[target.'cfg(windows)'.dependencies]
++net_util = { workspace = true, features = [ "slirp" ] }
+diff --git a/devices/device_virtio_wifi/src/ap.rs b/devices/device_virtio_wifi/src/ap.rs
+new file mode 100644
+index 0000000..8b8646d
+--- /dev/null
++++ b/devices/device_virtio_wifi/src/ap.rs
+@@ -0,0 +1,700 @@
++// Copyright 2026 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! A minimal open Wi-Fi access point for the guest's `mac80211_hwsim` radio.
++//!
++//! Over virtio, the guest's hwsim driver sends every 802.11 frame of its radio
++//! as a generic netlink message (the messages wmediumd gets on Linux hosts) and
++//! takes received frames in the same form. The access point answers scans, open
++//! authentication and association, and turns data frames into Ethernet frames
++//! for the host network, and back.
++//!
++//! It looks like the access point of the Android Emulator ("AndroidWifi", open),
++//! which Android emulator images already know.
++
++use std::time::Instant;
++
++pub const SSID: &[u8] = b"AndroidWifi";
++pub const BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x01];
++const CHANNEL: u8 = 8;
++pub const FREQ_MHZ: u32 = 2447;
++/// In time units of 1024 µs.
++pub const BEACON_INTERVAL_TU: u16 = 100;
++const SIGNAL_DBM: i32 = -50;
++/// Index into the 2.4 GHz rates of hwsim: 1 Mbit/s and 54 Mbit/s.
++const RATE_MANAGEMENT: u32 = 0;
++const RATE_DATA: u32 = 11;
++/// ESS, short preamble, short slot time.
++const CAPABILITIES: u16 = 0x0001 | 0x0020 | 0x0400;
++
++const BROADCAST: [u8; 6] = [0xff; 6];
++const LLC_SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
++const LLC_SNAP_BRIDGE_TUNNEL: [u8; 6] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0xf8];
++
++// Generic netlink messages of mac80211_hwsim (include/uapi/linux/mac80211_hwsim.h).
++const NLMSG_HDRLEN: usize = 16;
++const GENL_HDRLEN: usize = 4;
++const CMD_FRAME: u8 = 2;
++const CMD_TX_INFO_FRAME: u8 = 3;
++const ATTR_ADDR_RECEIVER: u16 = 1;
++const ATTR_ADDR_TRANSMITTER: u16 = 2;
++const ATTR_FRAME: u16 = 3;
++const ATTR_FLAGS: u16 = 4;
++const ATTR_RX_RATE: u16 = 5;
++const ATTR_SIGNAL: u16 = 6;
++const ATTR_TX_INFO: u16 = 7;
++const ATTR_COOKIE: u16 = 8;
++const ATTR_FREQ: u16 = 19;
++const TX_CTL_NO_ACK: u32 = 1 << 1;
++const TX_STAT_ACK: u32 = 1 << 2;
++/// Four `struct hwsim_tx_rate { s8 idx; u8 count; }`.
++const TX_INFO_LEN: usize = 8;
++
++// 802.11 frame types and subtypes.
++const TYPE_MANAGEMENT: u8 = 0;
++const TYPE_DATA: u8 = 2;
++const ASSOC_REQUEST: u8 = 0;
++const ASSOC_RESPONSE: u8 = 1;
++const REASSOC_REQUEST: u8 = 2;
++const REASSOC_RESPONSE: u8 = 3;
++const PROBE_REQUEST: u8 = 4;
++const PROBE_RESPONSE: u8 = 5;
++const BEACON: u8 = 8;
++const DISASSOC: u8 = 10;
++const AUTH: u8 = 11;
++const DEAUTH: u8 = 12;
++const TO_DS: u8 = 0x01;
++const FROM_DS: u8 = 0x02;
++const PROTECTED: u8 = 0x40;
++const ORDER: u8 = 0x80;
++const HEADER_LEN: usize = 24;
++/// Reason "class 3 frame received from nonassociated STA".
++const REASON_NOT_ASSOCIATED: u16 = 7;
++
++/// Something the access point sends.
++#[derive(Debug, PartialEq, Eq)]
++pub enum Output {
++    /// A netlink message for the guest's radio.
++    ToGuest(Vec<u8>),
++    /// An Ethernet frame for the host network.
++    ToNetwork(Vec<u8>),
++}
++
++#[derive(Clone, Copy)]
++struct Station {
++    mac: [u8; 6],
++    associated: bool,
++}
++
++pub struct AccessPoint {
++    start: Instant,
++    sequence: u16,
++    /// hwsim's address of the guest radio, learned from its first frame.
++    radio: Option<[u8; 6]>,
++    station: Option<Station>,
++}
++
++impl Default for AccessPoint {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl AccessPoint {
++    pub fn new() -> Self {
++        Self {
++            start: Instant::now(),
++            sequence: 0,
++            radio: None,
++            station: None,
++        }
++    }
++
++    /// Handles a message of the guest's radio.
++    pub fn from_guest(&mut self, message: &[u8], out: &mut Vec<Output>) {
++        let Some((cmd, attrs)) = parse(message) else {
++            return;
++        };
++        if cmd != CMD_FRAME {
++            return;
++        }
++        let (Some(transmitter), Some(frame), Some(cookie)) = (
++            attr6(&attrs, ATTR_ADDR_TRANSMITTER),
++            attr(&attrs, ATTR_FRAME),
++            attr(&attrs, ATTR_COOKIE),
++        ) else {
++            return;
++        };
++        self.radio = Some(transmitter);
++        let flags = attr(&attrs, ATTR_FLAGS).and_then(u32_of).unwrap_or(0);
++        let on_channel = attr(&attrs, ATTR_FREQ)
++            .and_then(u32_of)
++            .is_none_or(|f| f == FREQ_MHZ);
++        let to_us = frame.len() >= 10 && frame[4..10] == BSSID;
++
++        // Every frame gets its transmit report, or the driver keeps it queued.
++        let acked = on_channel && to_us && flags & TX_CTL_NO_ACK == 0;
++        let tx_info = match attr(&attrs, ATTR_TX_INFO) {
++            Some(info) if info.len() >= TX_INFO_LEN => info.to_vec(),
++            _ => vec![0; TX_INFO_LEN],
++        };
++        out.push(Output::ToGuest(message_of(
++            CMD_TX_INFO_FRAME,
++            &[
++                (ATTR_ADDR_TRANSMITTER, &transmitter),
++                (
++                    ATTR_FLAGS,
++                    &(flags | if acked { TX_STAT_ACK } else { 0 }).to_le_bytes(),
++                ),
++                (ATTR_COOKIE, cookie),
++                (ATTR_SIGNAL, &SIGNAL_DBM.to_le_bytes()),
++                (ATTR_TX_INFO, &tx_info),
++            ],
++        )));
++
++        if on_channel && frame.len() >= HEADER_LEN && (to_us || frame[4..10] == BROADCAST) {
++            self.frame_from_guest(frame, out);
++        }
++    }
++
++    /// Handles an Ethernet frame from the host network.
++    pub fn from_network(&mut self, ethernet: &[u8], out: &mut Vec<Output>) {
++        let Some(station) = self.station.filter(|s| s.associated) else {
++            return;
++        };
++        if ethernet.len() < 14 {
++            return;
++        }
++        let destination: [u8; 6] = ethernet[0..6].try_into().unwrap();
++        let unicast = destination[0] & 1 == 0;
++        if unicast && destination != station.mac {
++            return;
++        }
++        let mut frame = self.header(
++            TYPE_DATA,
++            0,
++            FROM_DS,
++            destination,
++            BSSID,
++            ethernet[6..12].try_into().unwrap(),
++        );
++        frame.extend_from_slice(&LLC_SNAP);
++        frame.extend_from_slice(&ethernet[12..]);
++        self.to_guest(&frame, RATE_DATA, out);
++    }
++
++    /// Sends a beacon, once the guest's radio is known.
++    pub fn beacon(&mut self, out: &mut Vec<Output>) {
++        let body = self.network_description(true);
++        let frame = self.management(BEACON, BROADCAST, &body);
++        self.to_guest(&frame, RATE_MANAGEMENT, out);
++    }
++
++    fn frame_from_guest(&mut self, frame: &[u8], out: &mut Vec<Output>) {
++        let kind = (frame[0] >> 2) & 3;
++        let subtype = frame[0] >> 4;
++        let flags = frame[1];
++        let sender: [u8; 6] = frame[10..16].try_into().unwrap();
++        let body = &frame[HEADER_LEN..];
++        match (kind, subtype) {
++            (TYPE_MANAGEMENT, PROBE_REQUEST) => {
++                let ssid = elements(body)
++                    .find(|(id, _)| *id == 0)
++                    .map(|(_, value)| value);
++                if ssid.is_none_or(|s| s.is_empty() || s == SSID) {
++                    let body = self.network_description(false);
++                    let response = self.management(PROBE_RESPONSE, sender, &body);
++                    self.to_guest(&response, RATE_MANAGEMENT, out);
++                }
++            }
++            (TYPE_MANAGEMENT, AUTH) if body.len() >= 4 => {
++                let algorithm = u16::from_le_bytes([body[0], body[1]]);
++                let sequence = u16::from_le_bytes([body[2], body[3]]);
++                if sequence != 1 {
++                    return;
++                }
++                // Open system only; 13 = "unsupported authentication algorithm".
++                let status: u16 = if algorithm == 0 { 0 } else { 13 };
++                if status == 0 {
++                    self.station = Some(Station {
++                        mac: sender,
++                        associated: false,
++                    });
++                }
++                let mut reply = Vec::new();
++                reply.extend_from_slice(&algorithm.to_le_bytes());
++                reply.extend_from_slice(&2u16.to_le_bytes());
++                reply.extend_from_slice(&status.to_le_bytes());
++                let response = self.management(AUTH, sender, &reply);
++                self.to_guest(&response, RATE_MANAGEMENT, out);
++            }
++            (TYPE_MANAGEMENT, ASSOC_REQUEST | REASSOC_REQUEST) => {
++                self.station = Some(Station {
++                    mac: sender,
++                    associated: true,
++                });
++                let mut reply = Vec::new();
++                reply.extend_from_slice(&CAPABILITIES.to_le_bytes());
++                reply.extend_from_slice(&0u16.to_le_bytes()); // success
++                reply.extend_from_slice(&(0xc000u16 | 1).to_le_bytes()); // association id 1
++                reply.extend_from_slice(&rate_elements());
++                let response_type = if subtype == ASSOC_REQUEST {
++                    ASSOC_RESPONSE
++                } else {
++                    REASSOC_RESPONSE
++                };
++                let response = self.management(response_type, sender, &reply);
++                self.to_guest(&response, RATE_MANAGEMENT, out);
++            }
++            (TYPE_MANAGEMENT, DISASSOC | DEAUTH) => {
++                if self.station.is_some_and(|s| s.mac == sender) {
++                    self.station = None;
++                }
++            }
++            (TYPE_DATA, _) if flags & (TO_DS | FROM_DS) == TO_DS => {
++                if !self
++                    .station
++                    .is_some_and(|s| s.associated && s.mac == sender)
++                {
++                    let response =
++                        self.management(DEAUTH, sender, &REASON_NOT_ASSOCIATED.to_le_bytes());
++                    self.to_guest(&response, RATE_MANAGEMENT, out);
++                    return;
++                }
++                // Null frames carry no data; protected frames cannot be on an open network.
++                if subtype & 0x4 != 0 || flags & PROTECTED != 0 {
++                    return;
++                }
++                let mut header_len = HEADER_LEN;
++                if subtype & 0x8 != 0 {
++                    header_len += 2; // QoS control
++                    if flags & ORDER != 0 {
++                        header_len += 4; // HT control
++                    }
++                }
++                let Some(payload) = frame.get(header_len..) else {
++                    return;
++                };
++                if payload.len() < 8
++                    || (payload[..6] != LLC_SNAP && payload[..6] != LLC_SNAP_BRIDGE_TUNNEL)
++                {
++                    return;
++                }
++                let mut ethernet = Vec::with_capacity(14 + payload.len() - 8);
++                ethernet.extend_from_slice(&frame[16..22]); // destination
++                ethernet.extend_from_slice(&sender);
++                ethernet.extend_from_slice(&payload[6..]); // EtherType and data
++                out.push(Output::ToNetwork(ethernet));
++            }
++            _ => {}
++        }
++    }
++
++    /// Body of a beacon (with TIM) or a probe response.
++    fn network_description(&self, beacon: bool) -> Vec<u8> {
++        let timestamp = self.start.elapsed().as_micros() as u64;
++        let mut body = Vec::new();
++        body.extend_from_slice(&timestamp.to_le_bytes());
++        body.extend_from_slice(&BEACON_INTERVAL_TU.to_le_bytes());
++        body.extend_from_slice(&CAPABILITIES.to_le_bytes());
++        push_element(&mut body, 0, SSID);
++        body.extend_from_slice(&rate_elements()[..10]); // supported rates
++        push_element(&mut body, 3, &[CHANNEL]); // DS parameter set
++        if beacon {
++            push_element(&mut body, 5, &[0, 2, 0, 0]); // TIM: DTIM count 0, period 2, no traffic
++        }
++        push_element(&mut body, 42, &[0]); // ERP: no protection needed
++        body.extend_from_slice(&rate_elements()[10..]); // extended supported rates
++        body
++    }
++
++    fn management(&mut self, subtype: u8, destination: [u8; 6], body: &[u8]) -> Vec<u8> {
++        let mut frame = self.header(TYPE_MANAGEMENT, subtype, 0, destination, BSSID, BSSID);
++        frame.extend_from_slice(body);
++        frame
++    }
++
++    fn header(
++        &mut self,
++        kind: u8,
++        subtype: u8,
++        flags: u8,
++        addr1: [u8; 6],
++        addr2: [u8; 6],
++        addr3: [u8; 6],
++    ) -> Vec<u8> {
++        let mut frame = Vec::with_capacity(HEADER_LEN + 64);
++        frame.push((subtype << 4) | (kind << 2));
++        frame.push(flags);
++        frame.extend_from_slice(&[0, 0]); // duration
++        frame.extend_from_slice(&addr1);
++        frame.extend_from_slice(&addr2);
++        frame.extend_from_slice(&addr3);
++        frame.extend_from_slice(&(self.sequence << 4).to_le_bytes());
++        self.sequence = (self.sequence + 1) % 4096;
++        frame
++    }
++
++    fn to_guest(&self, frame: &[u8], rate: u32, out: &mut Vec<Output>) {
++        let Some(radio) = self.radio else { return };
++        out.push(Output::ToGuest(message_of(
++            CMD_FRAME,
++            &[
++                (ATTR_ADDR_RECEIVER, &radio),
++                (ATTR_FRAME, frame),
++                (ATTR_RX_RATE, &rate.to_le_bytes()),
++                (ATTR_SIGNAL, &SIGNAL_DBM.to_le_bytes()),
++                (ATTR_FREQ, &FREQ_MHZ.to_le_bytes()),
++            ],
++        )));
++    }
++}
++
++/// Supported rates (1, 2, 5.5 and 11 Mbit/s basic; 6 to 18) and extended
++/// supported rates (24 to 54), as two elements.
++fn rate_elements() -> Vec<u8> {
++    let mut elements = Vec::new();
++    push_element(
++        &mut elements,
++        1,
++        &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24],
++    );
++    push_element(&mut elements, 50, &[0x30, 0x48, 0x60, 0x6c]);
++    elements
++}
++
++fn push_element(out: &mut Vec<u8>, id: u8, value: &[u8]) {
++    out.push(id);
++    out.push(value.len() as u8);
++    out.extend_from_slice(value);
++}
++
++/// The information elements of a management frame body.
++fn elements(mut data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
++    std::iter::from_fn(move || {
++        if data.len() < 2 || data.len() < 2 + data[1] as usize {
++            return None;
++        }
++        let (element, rest) = data.split_at(2 + data[1] as usize);
++        data = rest;
++        Some((element[0], &element[2..]))
++    })
++}
++
++/// Splits a generic netlink message into its command and attributes.
++fn parse(message: &[u8]) -> Option<(u8, Vec<(u16, &[u8])>)> {
++    let length = u32::from_le_bytes(message.get(0..4)?.try_into().ok()?) as usize;
++    let message = message.get(..length)?;
++    let cmd = *message.get(NLMSG_HDRLEN)?;
++    let mut attrs = Vec::new();
++    let mut rest = message.get(NLMSG_HDRLEN + GENL_HDRLEN..)?;
++    while rest.len() >= 4 {
++        let attr_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
++        let attr_type = u16::from_le_bytes([rest[2], rest[3]]) & 0x3fff;
++        if attr_len < 4 || attr_len > rest.len() {
++            break;
++        }
++        attrs.push((attr_type, &rest[4..attr_len]));
++        rest = &rest[((attr_len + 3) & !3).min(rest.len())..];
++    }
++    Some((cmd, attrs))
++}
++
++fn attr<'a>(attrs: &[(u16, &'a [u8])], kind: u16) -> Option<&'a [u8]> {
++    attrs.iter().find(|(t, _)| *t == kind).map(|(_, v)| *v)
++}
++
++fn attr6(attrs: &[(u16, &[u8])], kind: u16) -> Option<[u8; 6]> {
++    attr(attrs, kind)?.get(..6)?.try_into().ok()
++}
++
++fn u32_of(value: &[u8]) -> Option<u32> {
++    Some(u32::from_le_bytes(value.get(..4)?.try_into().ok()?))
++}
++
++/// Builds a generic netlink message; the driver reads only the command and attributes.
++fn message_of(cmd: u8, attrs: &[(u16, &[u8])]) -> Vec<u8> {
++    let mut message = vec![0u8; NLMSG_HDRLEN];
++    message.extend_from_slice(&[cmd, 1, 0, 0]);
++    for (kind, value) in attrs {
++        let length = 4 + value.len();
++        message.extend_from_slice(&(length as u16).to_le_bytes());
++        message.extend_from_slice(&kind.to_le_bytes());
++        message.extend_from_slice(value);
++        message.resize((message.len() + 3) & !3, 0);
++    }
++    let total = message.len() as u32;
++    message[0..4].copy_from_slice(&total.to_le_bytes());
++    message
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const RADIO: [u8; 6] = [0x42, 0x00, 0x00, 0x00, 0x00, 0x00];
++    const STATION: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
++
++    fn guest_frame(frame: &[u8], cookie: u64) -> Vec<u8> {
++        message_of(
++            CMD_FRAME,
++            &[
++                (ATTR_ADDR_TRANSMITTER, &RADIO),
++                (ATTR_FRAME, frame),
++                (ATTR_FLAGS, &1u32.to_le_bytes()),
++                (ATTR_TX_INFO, &[0, 1, 0xff, 0, 0xff, 0, 0xff, 0]),
++                (ATTR_COOKIE, &cookie.to_le_bytes()),
++                (ATTR_FREQ, &FREQ_MHZ.to_le_bytes()),
++            ],
++        )
++    }
++
++    fn station_frame(
++        kind: u8,
++        subtype: u8,
++        flags: u8,
++        addr1: [u8; 6],
++        addr3: [u8; 6],
++        body: &[u8],
++    ) -> Vec<u8> {
++        let mut frame = vec![(subtype << 4) | (kind << 2), flags, 0, 0];
++        frame.extend_from_slice(&addr1);
++        frame.extend_from_slice(&STATION);
++        frame.extend_from_slice(&addr3);
++        frame.extend_from_slice(&[0, 0]);
++        frame.extend_from_slice(body);
++        frame
++    }
++
++    /// The 802.11 frames the guest receives from `out`.
++    fn received(out: &[Output]) -> Vec<Vec<u8>> {
++        out.iter()
++            .filter_map(|o| match o {
++                Output::ToGuest(m) => {
++                    let (cmd, attrs) = parse(m).unwrap();
++                    (cmd == CMD_FRAME).then(|| {
++                        assert_eq!(attr(&attrs, ATTR_ADDR_RECEIVER), Some(&RADIO[..]));
++                        attr(&attrs, ATTR_FRAME).unwrap().to_vec()
++                    })
++                }
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn associate(ap: &mut AccessPoint) {
++        let mut out = Vec::new();
++        ap.from_guest(
++            &guest_frame(&station_frame(0, AUTH, 0, BSSID, BSSID, &[0, 0, 1, 0]), 1),
++            &mut out,
++        );
++        ap.from_guest(
++            &guest_frame(
++                &station_frame(0, ASSOC_REQUEST, 0, BSSID, BSSID, &[1, 0, 10, 0]),
++                2,
++            ),
++            &mut out,
++        );
++        let frames = received(&out);
++        assert_eq!(frames.len(), 2);
++        assert_eq!(frames[0][0], AUTH << 4);
++        assert_eq!(&frames[0][24..30], &[0, 0, 2, 0, 0, 0]); // open, sequence 2, success
++        assert_eq!(frames[1][0], ASSOC_RESPONSE << 4);
++        assert_eq!(&frames[1][26..28], &[0, 0]); // success
++    }
++
++    #[test]
++    fn netlink_messages_round_trip() {
++        let message = message_of(
++            CMD_FRAME,
++            &[(ATTR_FRAME, b"abcde"), (ATTR_COOKIE, &7u64.to_le_bytes())],
++        );
++        assert_eq!(message.len() % 4, 0);
++        let (cmd, attrs) = parse(&message).unwrap();
++        assert_eq!(cmd, CMD_FRAME);
++        assert_eq!(attr(&attrs, ATTR_FRAME), Some(&b"abcde"[..]));
++        assert_eq!(attr(&attrs, ATTR_COOKIE), Some(&7u64.to_le_bytes()[..]));
++    }
++
++    #[test]
++    fn reports_every_frame_and_acks_frames_for_the_access_point() {
++        let mut ap = AccessPoint::new();
++        let mut out = Vec::new();
++        ap.from_guest(
++            &guest_frame(&station_frame(0, AUTH, 0, BSSID, BSSID, &[0, 0, 1, 0]), 99),
++            &mut out,
++        );
++        let Output::ToGuest(report) = &out[0] else {
++            panic!()
++        };
++        let (cmd, attrs) = parse(report).unwrap();
++        assert_eq!(cmd, CMD_TX_INFO_FRAME);
++        assert_eq!(attr(&attrs, ATTR_COOKIE), Some(&99u64.to_le_bytes()[..]));
++        assert_eq!(attr(&attrs, ATTR_ADDR_TRANSMITTER), Some(&RADIO[..]));
++        assert_eq!(
++            attr(&attrs, ATTR_FLAGS).and_then(u32_of),
++            Some(1 | TX_STAT_ACK)
++        );
++        assert_eq!(
++            attr(&attrs, ATTR_TX_INFO).map(|t| t.len()),
++            Some(TX_INFO_LEN)
++        );
++
++        let mut out = Vec::new();
++        let elsewhere = [0x02, 0, 0, 0, 0, 9];
++        ap.from_guest(
++            &guest_frame(
++                &station_frame(0, AUTH, 0, elsewhere, elsewhere, &[0, 0, 1, 0]),
++                5,
++            ),
++            &mut out,
++        );
++        assert_eq!(out.len(), 1); // a report without ack, no answer
++        let Output::ToGuest(report) = &out[0] else {
++            panic!()
++        };
++        assert_eq!(
++            attr(&parse(report).unwrap().1, ATTR_FLAGS).and_then(u32_of),
++            Some(1)
++        );
++    }
++
++    #[test]
++    fn answers_scans_for_any_network_or_its_own() {
++        let mut ap = AccessPoint::new();
++        for ssid in [&b""[..], SSID] {
++            let mut body = vec![0, ssid.len() as u8];
++            body.extend_from_slice(ssid);
++            let mut out = Vec::new();
++            ap.from_guest(
++                &guest_frame(
++                    &station_frame(0, PROBE_REQUEST, 0, BROADCAST, BROADCAST, &body),
++                    1,
++                ),
++                &mut out,
++            );
++            let frames = received(&out);
++            assert_eq!(frames.len(), 1);
++            assert_eq!(frames[0][0], PROBE_RESPONSE << 4);
++            assert_eq!(&frames[0][4..10], &STATION);
++            let found: Vec<_> = elements(&frames[0][36..]).map(|(id, _)| id).collect();
++            assert_eq!(found, [0, 1, 3, 42, 50]);
++            assert_eq!(elements(&frames[0][36..]).next().unwrap().1, SSID);
++        }
++        let mut out = Vec::new();
++        let other = [0, 5, b'o', b't', b'h', b'e', b'r'];
++        ap.from_guest(
++            &guest_frame(
++                &station_frame(0, PROBE_REQUEST, 0, BROADCAST, BROADCAST, &other),
++                1,
++            ),
++            &mut out,
++        );
++        assert!(received(&out).is_empty());
++    }
++
++    #[test]
++    fn beacons_start_once_the_radio_is_known() {
++        let mut ap = AccessPoint::new();
++        let mut out = Vec::new();
++        ap.beacon(&mut out);
++        assert!(out.is_empty());
++        ap.from_guest(
++            &guest_frame(
++                &station_frame(0, PROBE_REQUEST, 0, BROADCAST, BROADCAST, &[0, 0]),
++                1,
++            ),
++            &mut out,
++        );
++        out.clear();
++        ap.beacon(&mut out);
++        let frames = received(&out);
++        assert_eq!(frames[0][0], BEACON << 4);
++        assert!(elements(&frames[0][36..]).any(|(id, v)| id == 5 && v == [0, 2, 0, 0]));
++    }
++
++    #[test]
++    fn carries_data_between_station_and_network() {
++        let mut ap = AccessPoint::new();
++        associate(&mut ap);
++        let gateway = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
++
++        let mut body = LLC_SNAP.to_vec();
++        body.extend_from_slice(&[0x08, 0x00, 1, 2, 3]);
++        let mut out = Vec::new();
++        ap.from_guest(
++            &guest_frame(
++                &station_frame(TYPE_DATA, 0, TO_DS, BSSID, gateway, &body),
++                3,
++            ),
++            &mut out,
++        );
++        let mut ethernet = gateway.to_vec();
++        ethernet.extend_from_slice(&STATION);
++        ethernet.extend_from_slice(&[0x08, 0x00, 1, 2, 3]);
++        assert_eq!(out[1], Output::ToNetwork(ethernet));
++
++        // QoS data has two more header bytes.
++        let mut qos = vec![0, 0];
++        qos.extend_from_slice(&body);
++        let mut out = Vec::new();
++        ap.from_guest(
++            &guest_frame(&station_frame(TYPE_DATA, 8, TO_DS, BSSID, gateway, &qos), 4),
++            &mut out,
++        );
++        assert!(matches!(&out[1], Output::ToNetwork(e) if e[12..] == [0x08, 0x00, 1, 2, 3]));
++
++        let mut reply = STATION.to_vec();
++        reply.extend_from_slice(&gateway);
++        reply.extend_from_slice(&[0x08, 0x00, 9, 9]);
++        let mut out = Vec::new();
++        ap.from_network(&reply, &mut out);
++        let frames = received(&out);
++        assert_eq!(frames[0][0], TYPE_DATA << 2);
++        assert_eq!(frames[0][1], FROM_DS);
++        assert_eq!(&frames[0][4..10], &STATION);
++        assert_eq!(&frames[0][10..16], &BSSID);
++        assert_eq!(&frames[0][16..22], &gateway);
++        assert_eq!(
++            &frames[0][24..],
++            &[0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x00, 9, 9]
++        );
++
++        // Frames for other stations stay out.
++        let mut other = [0x02, 9, 9, 9, 9, 9].to_vec();
++        other.extend_from_slice(&reply[6..]);
++        let mut out = Vec::new();
++        ap.from_network(&other, &mut out);
++        assert!(out.is_empty());
++    }
++
++    #[test]
++    fn sends_strangers_away() {
++        let mut ap = AccessPoint::new();
++        let mut body = LLC_SNAP.to_vec();
++        body.extend_from_slice(&[0x08, 0x00, 1]);
++        let mut out = Vec::new();
++        ap.from_guest(
++            &guest_frame(
++                &station_frame(TYPE_DATA, 0, TO_DS, BSSID, BROADCAST, &body),
++                1,
++            ),
++            &mut out,
++        );
++        let frames = received(&out);
++        assert_eq!(frames[0][0], DEAUTH << 4);
++        assert!(!out.iter().any(|o| matches!(o, Output::ToNetwork(_))));
++        // Nothing reaches a station that left.
++        associate(&mut ap);
++        ap.from_guest(
++            &guest_frame(&station_frame(0, DEAUTH, 0, BSSID, BSSID, &[3, 0]), 9),
++            &mut out,
++        );
++        let mut out = Vec::new();
++        let mut frame = STATION.to_vec();
++        frame.extend_from_slice(&[1, 2, 3, 4, 5, 6, 8, 0]);
++        ap.from_network(&frame, &mut out);
++        assert!(out.is_empty());
++    }
++}
+diff --git a/devices/device_virtio_wifi/src/lib.rs b/devices/device_virtio_wifi/src/lib.rs
+new file mode 100644
+index 0000000..0800e49
+--- /dev/null
++++ b/devices/device_virtio_wifi/src/lib.rs
+@@ -0,0 +1,338 @@
++// Copyright 2026 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! virtio mac80211_hwsim device with a built-in open Wi-Fi access point.
++//!
++//! Gives the guest Wi-Fi without a wmediumd process: the guest creates its own
++//! hwsim radio, and this device plays the access point and connects it to the
++//! host network through libslirp (NAT). Android emulator images use it as
++//! their Wi-Fi when booted with `androidboot.qemu.virtiowifi=1`.
++//!
++//! Windows only for now, since crosvm's libslirp is.
++
++#![cfg(windows)]
++
++mod ap;
++
++use std::collections::BTreeMap;
++use std::collections::VecDeque;
++use std::io::Read;
++use std::io::Write;
++use std::sync::Arc;
++use std::sync::Mutex;
++use std::thread;
++use std::time::Duration;
++
++use anyhow::anyhow;
++use anyhow::Context;
++use base::error;
++use base::warn;
++use base::Event;
++use base::EventToken;
++use base::RawDescriptor;
++use base::Timer;
++use base::TimerTrait;
++use base::WaitContext;
++use base::WorkerThread;
++use devices::virtio;
++use devices::virtio::DeviceType;
++use devices::virtio::Interrupt;
++use devices::virtio::Queue;
++use devices::virtio::VirtioDevice;
++use devices::VirtioDeviceArgs;
++use devices::VirtioDeviceModule;
++use net_util::slirp::Slirp;
++use net_util::TapTCommon;
++use snapshot::AnySnapshot;
++use vm_memory::GuestMemory;
++
++use crate::ap::AccessPoint;
++use crate::ap::Output;
++
++const QUEUE_SIZE: u16 = 256;
++/// Transmit queue (guest to device) and receive queue (device to guest).
++const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE, QUEUE_SIZE];
++/// Messages waiting for receive buffers of the guest; older ones are dropped beyond this.
++const MAX_WAITING: usize = 1024;
++/// Frames between crosvm and libslirp start with a virtio-net header (`virtio_net_hdr_mrg_rxbuf`),
++/// as for the virtio network device.
++const NET_HEADER_LEN: usize = 12;
++
++struct Worker {
++    tx_queue: Queue,
++    rx_queue: Queue,
++    network: Slirp,
++    from_network: Arc<Mutex<VecDeque<Vec<u8>>>>,
++    network_event: Event,
++    to_guest: VecDeque<Vec<u8>>,
++    ap: AccessPoint,
++}
++
++impl Worker {
++    fn run(&mut self, kill_evt: Event) -> anyhow::Result<()> {
++        #[derive(EventToken)]
++        enum Token {
++            Transmit,
++            Receive,
++            Network,
++            Beacon,
++            Kill,
++        }
++
++        let mut beacon = Timer::new().context("failed to create beacon timer")?;
++        beacon
++            .reset_repeating(Duration::from_micros(
++                u64::from(ap::BEACON_INTERVAL_TU) * 1024,
++            ))
++            .context("failed to start beacon timer")?;
++        let wait_ctx = WaitContext::build_with(&[
++            (self.tx_queue.event(), Token::Transmit),
++            (self.rx_queue.event(), Token::Receive),
++            (&self.network_event, Token::Network),
++            (&beacon, Token::Beacon),
++            (&kill_evt, Token::Kill),
++        ])
++        .context("failed creating WaitContext")?;
++
++        let mut out = Vec::new();
++        loop {
++            let events = wait_ctx.wait().context("failed polling for events")?;
++            for event in events.iter().filter(|e| e.is_readable) {
++                match event.token {
++                    Token::Transmit => {
++                        self.tx_queue
++                            .event()
++                            .wait()
++                            .context("failed reading queue Event")?;
++                        self.transmit(&mut out);
++                    }
++                    Token::Receive => {
++                        self.rx_queue
++                            .event()
++                            .wait()
++                            .context("failed reading queue Event")?;
++                    }
++                    Token::Network => {
++                        self.network_event
++                            .wait()
++                            .context("failed reading network Event")?;
++                        let frames: Vec<_> = self.from_network.lock().unwrap().drain(..).collect();
++                        for frame in frames {
++                            self.ap.from_network(&frame, &mut out);
++                        }
++                    }
++                    Token::Beacon => {
++                        beacon
++                            .mark_waited()
++                            .context("failed to reset beacon timer")?;
++                        self.ap.beacon(&mut out);
++                    }
++                    Token::Kill => return Ok(()),
++                }
++            }
++            for output in out.drain(..) {
++                match output {
++                    Output::ToGuest(message) => {
++                        if self.to_guest.len() >= MAX_WAITING {
++                            self.to_guest.pop_front();
++                        }
++                        self.to_guest.push_back(message);
++                    }
++                    Output::ToNetwork(frame) => {
++                        if let Err(e) = self.network.write(&[&[0u8; NET_HEADER_LEN][..], &frame].concat()) {
++                            warn!("wifi: failed to send a frame to the network: {}", e);
++                        }
++                    }
++                }
++            }
++            self.deliver();
++        }
++    }
++
++    /// Takes the guest's messages from the transmit queue.
++    fn transmit(&mut self, out: &mut Vec<Output>) {
++        let mut used = false;
++        while let Some(mut desc) = self.tx_queue.pop() {
++            let mut message = vec![0u8; desc.reader.available_bytes()];
++            let read = desc.reader.read_exact(&mut message);
++            self.tx_queue.add_used(desc);
++            used = true;
++            match read {
++                Ok(()) => self.ap.from_guest(&message, out),
++                Err(e) => warn!("wifi: failed to read a guest message: {}", e),
++            }
++        }
++        if used {
++            self.tx_queue.trigger_interrupt();
++        }
++    }
++
++    /// Puts waiting messages into the guest's receive buffers.
++    fn deliver(&mut self) {
++        let mut used = false;
++        while !self.to_guest.is_empty() {
++            let Some(mut desc) = self.rx_queue.pop() else {
++                break;
++            };
++            let message = self.to_guest.pop_front().unwrap();
++            if desc.writer.available_bytes() < message.len() {
++                warn!(
++                    "wifi: message of {} bytes does not fit the guest's buffer",
++                    message.len()
++                );
++            } else if let Err(e) = desc.writer.write_all(&message) {
++                warn!("wifi: failed to write a message to the guest: {}", e);
++            }
++            self.rx_queue.add_used(desc);
++            used = true;
++        }
++        if used {
++            self.rx_queue.trigger_interrupt();
++        }
++    }
++}
++
++struct Wifi {
++    virtio_features: u64,
++    worker_thread: Option<WorkerThread<Worker>>,
++    /// Ends the libslirp thread; set when the device goes away.
++    network_shutdown: Event,
++    network: Option<Slirp>,
++}
++
++impl Wifi {
++    fn new(virtio_features: u64) -> anyhow::Result<Self> {
++        let network_shutdown = Event::new().context("failed to create event")?;
++        let network = Slirp::new(
++            network_shutdown
++                .try_clone()
++                .context("failed to clone event")?,
++        )
++        .map_err(|e| anyhow!("failed to start the network: {:?}", e))?;
++        Ok(Self {
++            virtio_features,
++            worker_thread: None,
++            network_shutdown,
++            network: Some(network),
++        })
++    }
++}
++
++impl Drop for Wifi {
++    fn drop(&mut self) {
++        if let Some(worker_thread) = self.worker_thread.take() {
++            worker_thread.stop();
++        }
++        let _ = self.network_shutdown.signal();
++        // Joins the libslirp thread, which ends on the event above.
++        self.network.take();
++    }
++}
++
++impl VirtioDevice for Wifi {
++    fn keep_rds(&self) -> Vec<RawDescriptor> {
++        Vec::new()
++    }
++
++    fn device_type(&self) -> DeviceType {
++        DeviceType::Mac80211HwSim
++    }
++
++    fn queue_max_sizes(&self) -> &[u16] {
++        QUEUE_SIZES
++    }
++
++    fn features(&self) -> u64 {
++        self.virtio_features
++    }
++
++    fn activate(
++        &mut self,
++        _mem: GuestMemory,
++        _interrupt: Interrupt,
++        mut queues: BTreeMap<usize, Queue>,
++    ) -> anyhow::Result<()> {
++        if queues.len() != 2 {
++            return Err(anyhow!("expected 2 queues, got {}", queues.len()));
++        }
++        let tx_queue = queues.remove(&0).unwrap();
++        let rx_queue = queues.remove(&1).unwrap();
++        let slirp = self.network.as_ref().context("network is gone")?;
++        let network = TapTCommon::try_clone(slirp)
++            .map_err(|e| anyhow!("failed to clone network: {:?}", e))?;
++        let mut reader = TapTCommon::try_clone(slirp)
++            .map_err(|e| anyhow!("failed to clone network: {:?}", e))?;
++
++        // libslirp's pipe is read on its own thread; the worker waits on the event.
++        let from_network = Arc::new(Mutex::new(VecDeque::new()));
++        let network_event = Event::new().context("failed to create event")?;
++        {
++            let from_network = from_network.clone();
++            let network_event = network_event.try_clone().context("failed to clone event")?;
++            thread::Builder::new()
++                .name("v_wifi_net".into())
++                .spawn(move || {
++                    let mut buffer = vec![0u8; 65536];
++                    // Ends when libslirp shuts down and the pipe breaks.
++                    while let Ok(n) = reader.read(&mut buffer) {
++                        {
++                            let mut frames = from_network.lock().unwrap();
++                            if frames.len() >= MAX_WAITING {
++                                frames.pop_front();
++                            }
++                            if n > NET_HEADER_LEN {
++                                frames.push_back(buffer[NET_HEADER_LEN..n].to_vec());
++                            }
++                        }
++                        let _ = network_event.signal();
++                    }
++                })
++                .context("failed to start network reader")?;
++        }
++
++        self.worker_thread = Some(WorkerThread::start("v_wifi", move |kill_evt| {
++            let mut worker = Worker {
++                tx_queue,
++                rx_queue,
++                network,
++                from_network,
++                network_event,
++                to_guest: VecDeque::new(),
++                ap: AccessPoint::new(),
++            };
++            if let Err(e) = worker.run(kill_evt) {
++                error!("wifi worker thread failed: {:#}", e);
++            }
++            worker
++        }));
++        Ok(())
++    }
++
++    fn reset(&mut self) -> anyhow::Result<()> {
++        if let Some(worker_thread) = self.worker_thread.take() {
++            let _worker = worker_thread.stop();
++        }
++        Ok(())
++    }
++
++    fn virtio_snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
++        Err(anyhow!("snapshots are not supported by the wifi device"))
++    }
++}
++
++/// virtio mac80211_hwsim device with an open access point to the host network.
++#[derive(serde::Serialize, serde::Deserialize)]
++pub struct VirtioWifiModule;
++
++impl VirtioDeviceModule for VirtioWifiModule {
++    fn sort_name(&self) -> &'static str {
++        "wifi"
++    }
++
++    fn create(&self, args: &mut VirtioDeviceArgs<'_>) -> anyhow::Result<Box<dyn VirtioDevice>> {
++        Ok(Box::new(Wifi::new(virtio::base_features(
++            args.protection_type,
++        ))?))
++    }
++}
+diff --git a/src/crosvm/any_device_module.rs b/src/crosvm/any_device_module.rs
+index c1fa9da..60756f3 100644
+--- a/src/crosvm/any_device_module.rs
++++ b/src/crosvm/any_device_module.rs
+@@ -89,6 +89,8 @@ declare_any_virtio_device_module! {
+         #[cfg(feature = "audio")]
+         Snd(device_virtio_snd::VirtioSndModule),
+         Console(device_virtio_console::VirtioConsoleModule),
++        #[cfg(all(windows, feature = "wifi"))]
++        Wifi(device_virtio_wifi::VirtioWifiModule),
+         #[cfg(any(target_os = "android", target_os = "linux"))]
+         Pmem(device_virtio_pmem::VirtioPmemModule),
+         #[cfg(any(target_os = "android", target_os = "linux"))]
+diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
+index 7ee9121..d43296d 100644
+--- a/src/crosvm/cmdline.rs
++++ b/src/crosvm/cmdline.rs
+@@ -2366,6 +2366,12 @@ pub struct RunCommand {
+     /// Named ones are only for IPC
+     pub wayland_sock: Vec<(String, PathBuf)>,
+ 
++    #[cfg(all(windows, feature = "wifi"))]
++    #[argh(switch)]
++    /// add Wi-Fi (virtio mac80211_hwsim) with an open access point, "AndroidWifi", to the
++    /// host network, in place of the virtio network device
++    pub wifi: Option<bool>,
++
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+     #[argh(option, arg_name = "DISPLAY")]
+     /// X11 display name to use
+@@ -3467,6 +3473,12 @@ impl TryFrom<RunCommand> for super::config::Config {
+                 .push(device_virtio_rng::VirtioRngModule.into());
+         }
+ 
++        #[cfg(all(windows, feature = "wifi"))]
++        if cmd.wifi.unwrap_or_default() {
++            cfg.virtio_device_modules
++                .push(device_virtio_wifi::VirtioWifiModule.into());
++        }
++
+         #[cfg(feature = "vendor-devices")]
+         {
+             cfg.virtio_device_modules
+diff --git a/src/crosvm/sys/windows/broker.rs b/src/crosvm/sys/windows/broker.rs
+index be1885e..9e9388a 100644
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -636,18 +636,33 @@ fn run_internal(mut cfg: Config, log_args: LogArgs) -> Result<()> {
+         &process_invariants,
+     )?;
+ 
++    // With Wi-Fi, the guest's network goes through the Wi-Fi device instead.
++    #[cfg(feature = "wifi")]
++    let wifi = cfg.virtio_device_modules.iter().any(|m| {
++        matches!(
++            m,
++            crate::crosvm::any_device_module::AnyVirtioDeviceModule::Wifi(_)
++        )
++    });
++    #[cfg(not(feature = "wifi"))]
++    let wifi = false;
+     #[cfg(all(feature = "net", feature = "slirp"))]
+-    let (_slirp_child, _net_children) = start_up_net_backend(
+-        &mut main_child,
+-        &mut children,
+-        &mut exit_events,
+-        &mut wait_ctx,
+-        &mut cfg,
+-        &log_args,
+-        &mut metric_tubes,
+-        #[cfg(feature = "process-invariants")]
+-        &process_invariants,
+-    )?;
++    let (_slirp_child, _net_children) = if wifi {
++        (None, None)
++    } else {
++        let (slirp_child, net_child) = start_up_net_backend(
++            &mut main_child,
++            &mut children,
++            &mut exit_events,
++            &mut wait_ctx,
++            &mut cfg,
++            &log_args,
++            &mut metric_tubes,
++            #[cfg(feature = "process-invariants")]
++            &process_invariants,
++        )?;
++        (Some(slirp_child), Some(net_child))
++    };
+ 
+     #[cfg(feature = "audio")]
+     let num_audio_devices = if let Some(gpu_params) = cfg.gpu_parameters.as_ref() {
+diff --git a/src/sys/windows.rs b/src/sys/windows.rs
+index 75844fb..b7c2cae 100644
+--- a/src/sys/windows.rs
++++ b/src/sys/windows.rs
+@@ -591,6 +631,7 @@ fn create_virtio_devices(
+         "pvclock",
+         "rng",
+         "net",
++        "wifi",
+         "balloon",
+         "vsock",
+         "multi_touch",

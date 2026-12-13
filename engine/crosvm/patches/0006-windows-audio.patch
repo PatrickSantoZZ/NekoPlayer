@@ -1,0 +1,158 @@
+Windows audio pacing: hand all full engine periods to WASAPI before taking the
+next guest period (one guest period per engine event ran the guest at 2x real
+time when its period was longer); keep CROSVM_AUDIO_BUFFER_MS of audio in the
+Windows buffer and wait for a late guest period instead of inserting silence.
+
+diff --git a/devices/device_virtio_snd/src/common_backend/async_funcs.rs b/devices/device_virtio_snd/src/common_backend/async_funcs.rs
+index 2a9f76e..75cf994 100644
+--- a/devices/device_virtio_snd/src/common_backend/async_funcs.rs
++++ b/devices/device_virtio_snd/src/common_backend/async_funcs.rs
+@@ -391,6 +391,41 @@ pub async fn start_pcm_worker(
+     res
+ }
+ 
++/// The guest's next playback period. If it is not queued yet, waits for it
++/// before giving up: the host audio engine still plays its buffered audio, and
++/// inserting silence right away makes playback stutter whenever the guest is a
++/// little late (as happens in a VM). Waits up to one period, or three quarters
++/// of the host buffer set with `CROSVM_AUDIO_BUFFER_MS` if that is longer.
++async fn next_playback_desc(
++    ex: &Executor,
++    desc_receiver: &mut mpsc::UnboundedReceiver<DescriptorChain>,
++    period_dur: Duration,
++) -> Result<Option<DescriptorChain>, String> {
++    match desc_receiver.try_next() {
++        Ok(next) => Ok(next),
++        Err(e) => {
++            let wait = desc_receiver.next().fuse();
++            let timeout = TimerAsync::sleep(ex, period_dur.max(host_buffer_reserve())).fuse();
++            pin_mut!(wait, timeout);
++            select! {
++                next = wait => Ok(next),
++                _ = timeout => Err(e.to_string()),
++            }
++        }
++    }
++}
++
++fn host_buffer_reserve() -> Duration {
++    static RESERVE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *RESERVE.get_or_init(|| {
++        let ms: u64 = std::env::var("CROSVM_AUDIO_BUFFER_MS")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(0);
++        Duration::from_millis(ms.min(500) * 3 / 4)
++    })
++}
++
+ async fn pcm_worker_loop(
+     ex: Executor,
+     dstream: DirectionalStream,
+@@ -490,7 +525,7 @@ async fn pcm_worker_loop(
+                 WorkerStatus::Pause => {
+                     write_data(dst_buf, None, buffer_writer).await?;
+                 }
+-                WorkerStatus::Running => match desc_receiver.try_next() {
++                WorkerStatus::Running => match next_playback_desc(&ex, desc_receiver, period_dur).await {
+                     Err(e) => {
+                         error!(
+                             "[Card {}] Underrun. No new DescriptorChain while running: {}",
+diff --git a/win_audio/src/win_audio_impl/async_stream.rs b/win_audio/src/win_audio_impl/async_stream.rs
+index 412e47e..01d21c9 100644
+--- a/win_audio/src/win_audio_impl/async_stream.rs
++++ b/win_audio/src/win_audio_impl/async_stream.rs
+@@ -211,6 +211,37 @@ impl AsyncPlaybackBufferStream for WinAudioRenderer {
+             }
+         }
+ 
++        if let RendererStream::Device((device_renderer, playback_resampler_buffer)) =
++            &mut self.device.renderer_stream
++        {
++            // Pace the guest by the Windows audio engine: hand every full engine period
++            // already waiting in the resampler buffer to Windows (one per engine event)
++            // before taking the next guest period. Otherwise one guest period is taken per
++            // engine event, which runs the guest too fast whenever its period is longer
++            // than the engine's, and the buffer (and with it the delay) grows forever.
++            loop {
++                if !device_renderer.should_get_next_win_buffer {
++                    break;
++                }
++                if device_renderer.async_next_win_buffer().await.is_err() {
++                    break; // handled below, as before
++                }
++                match playback_resampler_buffer.get_next_period() {
++                    Some(next_period) => {
++                        DeviceRendererWrapper::write_slice_to_wasapi_buffer_and_release_buffer(
++                            device_renderer,
++                            next_period,
++                        );
++                    }
++                    None => {
++                        // A Windows buffer is held now; the next commit fills it.
++                        device_renderer.should_get_next_win_buffer = false;
++                        break;
++                    }
++                }
++            }
++        }
++
+         if let RendererStream::Device((device_renderer, _)) = &mut self.device.renderer_stream {
+             if device_renderer.should_get_next_win_buffer {
+                 if let Err(e) = device_renderer.async_next_win_buffer().await {
+@@ -360,9 +391,12 @@ impl DeviceRenderer {
+     async fn async_next_win_buffer(&mut self) -> Result<(), RenderError> {
+         self.win_buffer = std::ptr::null_mut();
+ 
+-        // We will wait for windows to tell us when it is ready to take in the next set of
+-        // audio samples from the guest
++        // Keep the Windows buffer as full as possible (it is the reserve against guest
++        // hiccups): only wait for Windows when there is no room for another period.
+         loop {
++            if self.enough_available_frames()? {
++                break;
++            }
+             let async_ready_to_read_event = self
+                 .async_ready_to_read_event
+                 .as_ref()
+diff --git a/win_audio/src/win_audio_impl/mod.rs b/win_audio/src/win_audio_impl/mod.rs
+index d56f3c1..782cb40 100644
+--- a/win_audio/src/win_audio_impl/mod.rs
++++ b/win_audio/src/win_audio_impl/mod.rs
+@@ -607,8 +607,8 @@ impl DeviceRenderer {
+         let hr = unsafe {
+             // Intializes the audio client by setting the buffer size in 100-nanoseconds and
+             // specifying the format the audio bytes will be passed in as.
+-            // Setting `hnsBufferDuration` (in miilisecond units) to 0 will let the audio engine to
+-            // pick the size that will minimize latency.
++            // The buffer holds `render_buffer_ms()` of audio (0 = the engine's minimum): a
++            // reserve that keeps playing while the guest is briefly late.
+             // `hnsPeriodicity` sets the device period and should always be 0 for shared mode.
+             audio_client.Initialize(
+                 AUDCLNT_SHAREMODE_SHARED,
+@@ -617,7 +617,7 @@ impl DeviceRenderer {
+                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                     | AUDCLNT_SESSIONFLAGS_DISPLAY_HIDEWHENEXPIRED
+                     | AUDCLNT_SESSIONFLAGS_EXPIREWHENUNOWNED,
+-                0, /* hnsBufferDuration */
++                i64::from(render_buffer_ms()) * 10_000, /* hnsBufferDuration */
+                 0, /* hnsPeriodicity */
+                 format.as_ptr(),
+                 match res {
+@@ -2197,3 +2197,16 @@ mod tests {
+         .is_err());
+     }
+ }
++
++/// Milliseconds of audio the Windows playback buffer holds (env `CROSVM_AUDIO_BUFFER_MS`,
++/// default 80, at most 500). More rides out longer guest hiccups but adds that much delay.
++pub fn render_buffer_ms() -> u32 {
++    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("CROSVM_AUDIO_BUFFER_MS")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(80)
++            .min(500)
++    })
++}

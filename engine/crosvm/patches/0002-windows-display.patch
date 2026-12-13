@@ -1,0 +1,107 @@
+Windows display without Google's window manager: the display window gets the
+virtual display's size before gfxstream sets up its child window (it stays
+hidden for the host application to embed); the virtual display is fitted into
+the window with its aspect ratio, input coordinates follow; WM_SIZE updates it.
+
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 5e1f411..d69bf25 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -151,6 +151,23 @@ impl Surface {
+             window.scanout_id()
+         );
+ 
++        // Open-source crosvm has no window manager on Windows, so the window would stay a hidden
++        // 1x1 popup and gfxstream would set up its child window at that size. Give it the virtual
++        // display size first. It stays hidden: the host application (NekoPlayer) embeds and
++        // shows it.
++        if window.get_client_rect().context(CONTEXT_MESSAGE)?.size.width < 2 {
++            let (width, height) = display_params.get_virtual_display_size();
++            let rect = super::math_util::Rect::new(
++                euclid::point2(100, 100),
++                size2(width as i32, height as i32),
++            );
++            if let Err(e) = window.set_pos(
++                &rect,
++                winapi::um::winuser::SWP_NOACTIVATE | winapi::um::winuser::SWP_NOZORDER,
++            ) {
++                error!("Failed to size the display window: {:#}", e);
++            }
++        }
+         let initial_host_viewport_size = window.get_client_rect().context(CONTEXT_MESSAGE)?.size;
+         let virtual_display_size = {
+             let (width, height) = display_params.get_virtual_display_size();
+@@ -347,6 +364,13 @@ impl Surface {
+     ) -> Option<LRESULT> {
+         self.window_manager
+             .handle_window_pos_message(window, &message);
++        // Without a window manager nobody turns WM_SIZE into a host viewport change, so the
++        // picture and the touch mapping would keep the first window size.
++        if let WindowPosMessage::WindowSizeChanged { l_param, .. } = message {
++            if l_param != 0 {
++                self.on_host_viewport_change(window, l_param);
++            }
++        }
+         match message {
+             WindowPosMessage::WindowPosChanged { .. } => {
+                 // Request default processing, otherwise `WM_SIZE` and `WM_MOVE` won't be sent.
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index a5c33b0..9eb1cd8 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -15,25 +15,49 @@ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpac
+ 
+ /// This struct is managing the host window to guest display coordinates transform.
+ pub struct NoopVirtualDisplayManager {
++    virtual_display_size: VirtualDisplaySize,
++    projection_box: Box2D<i32, HostWindowSpace>,
+     host_to_guest_transform: HostToGuestTransform,
+ }
+ 
+ impl NoopVirtualDisplayManager {
+     pub fn new(
+-        _host_viewport_size: &HostWindowSize,
+-        _virtual_display_size: &VirtualDisplaySize,
++        host_viewport_size: &HostWindowSize,
++        virtual_display_size: &VirtualDisplaySize,
+     ) -> Self {
+-        Self {
++        let mut manager = Self {
++            virtual_display_size: *virtual_display_size,
++            projection_box: Default::default(),
+             host_to_guest_transform: Default::default(),
+-        }
++        };
++        manager.update_host_guest_transforms(host_viewport_size);
++        manager
+     }
+ 
+     /// Returns the rectangle to show the virtual display in the host window coordinate.
+     pub fn get_virtual_display_projection_box(&self) -> Box2D<i32, HostWindowSpace> {
+-        Default::default()
++        self.projection_box
+     }
+ 
+-    pub fn update_host_guest_transforms(&mut self, _host_viewport_size: &HostWindowSize) {}
++    /// Fits the virtual display into the host viewport, keeping its aspect ratio and centering
++    /// it, and updates the mapping of host window coordinates to guest coordinates.
++    pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
++        let (host_w, host_h) = (
++            host_viewport_size.width.max(1) as f64,
++            host_viewport_size.height.max(1) as f64,
++        );
++        let (guest_w, guest_h) = (
++            self.virtual_display_size.width.max(1) as f64,
++            self.virtual_display_size.height.max(1) as f64,
++        );
++        let scale = (host_w / guest_w).min(host_h / guest_h);
++        let (w, h) = ((guest_w * scale).round(), (guest_h * scale).round());
++        let (x, y) = (((host_w - w) / 2.0).floor(), ((host_h - h) / 2.0).floor());
++        self.projection_box =
++            Box2D::new(euclid::point2(x as i32, y as i32), euclid::point2((x + w) as i32, (y + h) as i32));
++        self.host_to_guest_transform = HostToGuestTransform::translation(-x, -y)
++            .then_scale(1.0 / scale, 1.0 / scale);
++    }
+ 
+     pub fn get_host_to_guest_transform(&self) -> &HostToGuestTransform {
+         &self.host_to_guest_transform

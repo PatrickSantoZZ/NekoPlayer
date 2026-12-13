@@ -1,0 +1,623 @@
+Windows vsock: host-initiated connections (CROSVM_VSOCK_CONNECT_PORTS, pipe
+\\.\pipe\<host-guid>\vsock-connect-<port>, several clients at once); a closed
+host pipe resets the guest connection instead of spinning; host data is split
+into packets that fit the guest's rx buffers (whole 4 KiB chunks were dropped);
+a connection whose guest buffer ran full is no longer forgotten: the guest is
+asked for credit (at most every 2 ms) and the connection is woken once it has
+room again (transfers stalled for good under sustained load).
+
+diff --git a/base/src/sys/windows/named_pipes.rs b/base/src/sys/windows/named_pipes.rs
+index 2cf779f..ce2e7f3 100644
+--- a/base/src/sys/windows/named_pipes.rs
++++ b/base/src/sys/windows/named_pipes.rs
+@@ -25,6 +25,7 @@ use winapi::shared::minwindef::DWORD;
+ use winapi::shared::minwindef::FALSE;
+ use winapi::shared::minwindef::TRUE;
+ use winapi::shared::winerror::ERROR_BROKEN_PIPE;
++use winapi::um::winbase::PIPE_UNLIMITED_INSTANCES;
+ use winapi::shared::winerror::ERROR_IO_INCOMPLETE;
+ use winapi::shared::winerror::ERROR_IO_PENDING;
+ use winapi::shared::winerror::ERROR_MORE_DATA;
+@@ -383,10 +384,27 @@ pub fn create_server_pipe(
+     timeout: u64,
+     buffer_size: usize,
+     overlapped: bool,
++) -> Result<PipeConnection> {
++    create_server_pipe_instance(pipe_name, framing_mode, blocking_mode, timeout, buffer_size, overlapped, true)
++}
++
++/// Like [`create_server_pipe`], but `first_only == false` allows any number of server
++/// instances of the same name, so several clients can be connected at once.
++pub fn create_server_pipe_instance(
++    pipe_name: &str,
++    framing_mode: &FramingMode,
++    blocking_mode: &BlockingMode,
++    timeout: u64,
++    buffer_size: usize,
++    overlapped: bool,
++    first_only: bool,
+ ) -> Result<PipeConnection> {
+     let c_pipe_name = CString::new(pipe_name).unwrap();
+ 
+-    let mut open_mode_flags = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
++    let mut open_mode_flags = PIPE_ACCESS_DUPLEX;
++    if first_only {
++        open_mode_flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
++    }
+     if overlapped {
+         open_mode_flags |= FILE_FLAG_OVERLAPPED
+     }
+@@ -406,7 +424,7 @@ pub fn create_server_pipe(
+                 | framing_mode.to_readmode()
+                 | DWORD::from(blocking_mode)
+                 | PIPE_REJECT_REMOTE_CLIENTS,
+-            /* nMaxInstances= */ 1,
++            /* nMaxInstances= */ if first_only { 1 } else { PIPE_UNLIMITED_INSTANCES },
+             /* nOutBufferSize= */ buffer_size as DWORD,
+             /* nInBufferSize= */ buffer_size as DWORD,
+             /* nDefaultTimeOut= */ timeout as DWORD, // Default is 50ms
+diff --git a/devices/device_virtio_vsock/src/sys/windows/vsock.rs b/devices/device_virtio_vsock/src/sys/windows/vsock.rs
+index f0e76d7..e4077dc 100644
+--- a/devices/device_virtio_vsock/src/sys/windows/vsock.rs
++++ b/devices/device_virtio_vsock/src/sys/windows/vsock.rs
+@@ -15,6 +15,7 @@ use std::sync::Arc;
+ 
+ use anyhow::anyhow;
+ use anyhow::Context;
++use base::debug;
+ use base::error;
+ use base::info;
+ use base::named_pipes;
+@@ -32,6 +33,7 @@ use cros_async::AsyncError;
+ use cros_async::EventAsync;
+ use cros_async::Executor;
+ use cros_async::SelectResult;
++use cros_async::TimerAsync;
+ use data_model::Le32;
+ use data_model::Le64;
+ use devices::virtio::copy_config;
+@@ -105,7 +107,10 @@ const KB: usize = 1024;
+ /// Size of the buffer we read into from the host side named pipe. Note that data flows from the
+ /// host pipe -> this buffer -> rx queue.
+ /// This should be large enough to facilitate fast transmission of host data, see b/232950349.
++/// A chunk may be larger than one guest rx buffer; `write_data_to_queue` splits it.
+ const TEMP_READ_BUF_SIZE_BYTES: usize = 4 * KB;
++/// While the guest's buffer is full, how often to ask it again for room.
++const CREDIT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+ 
+ /// In the case where the host side named pipe does not have a specified buffer size, we'll default
+ /// to telling the guest that this is the amount of extra RX space available (e.g. buf_alloc).
+@@ -129,6 +134,23 @@ const MIN_FREE_BUFFER_PCT: f64 = 0.1;
+ // Number of packets to buffer in the tx processing channels.
+ const CHANNEL_SIZE: usize = 256;
+ 
++/// Guest ports the host may connect to (host-initiated connections), as a
++/// comma-separated list in this environment variable, e.g. "5555". For each, the
++/// host application connects to the named pipe `\\.\pipe\<host-guid>\vsock-connect-<port>`.
++const HOST_CONNECT_PORTS_ENV: &str = "CROSVM_VSOCK_CONNECT_PORTS";
++
++/// Host ports given to host-initiated connections count up from here, far away
++/// from the guest-chosen ports of guest-initiated ones.
++const HOST_INITIATED_PORT_BASE: u32 = 0x4000_0000;
++
++fn host_connect_ports() -> Vec<u32> {
++    std::env::var(HOST_CONNECT_PORTS_ENV)
++        .unwrap_or_default()
++        .split(',')
++        .filter_map(|p| p.trim().parse().ok())
++        .collect()
++}
++
+ type VsockConnectionMap = RwLock<HashMap<PortPair, VsockConnection>>;
+ 
+ /// Virtio device for exposing entropy to the guest OS through virtio.
+@@ -403,6 +425,8 @@ struct VsockConnection {
+     // buffer does not have space for a maximum-sized message (TEMP_READ_BUF_SIZE_BYTES), this
+     // gets set to `true`. Once there's enough space in the buffer, this gets unset.
+     is_buffer_full: bool,
++    /// When the guest was last asked for credit while its buffer was full.
++    credit_requested_at: Option<std::time::Instant>,
+ }
+ 
+ struct Worker {
+@@ -415,6 +439,9 @@ struct Worker {
+     device_event_queue_tx: mpsc::Sender<virtio_vsock_event>,
+     device_event_queue_rx: Option<mpsc::Receiver<virtio_vsock_event>>,
+     send_protocol_reset: bool,
++    // Host-initiated connections waiting for the guest's answer, by port pair.
++    pending: std::sync::Mutex<HashMap<PortPair, PipeConnection>>,
++    next_host_port: std::sync::atomic::AtomicU32,
+ }
+ 
+ impl Worker {
+@@ -441,6 +468,8 @@ impl Worker {
+             device_event_queue_tx,
+             device_event_queue_rx: Some(device_event_queue_rx),
+             send_protocol_reset,
++            pending: std::sync::Mutex::new(HashMap::new()),
++            next_host_port: std::sync::atomic::AtomicU32::new(HOST_INITIATED_PORT_BASE),
+         }
+     }
+ 
+@@ -543,15 +572,66 @@ impl Worker {
+                     connection.peer_buf_alloc - (connection.tx_cnt - connection.peer_recv_cnt);
+                 if peer_free_buf_size < TEMP_READ_BUF_SIZE_BYTES {
+                     if !connection.is_buffer_full {
+-                        warn!(
++                        // Normal under load (the guest reads slower than the host
++                        // sends), so only a debug message.
++                        debug!(
+                             "vsock: port {}: Peer has insufficient free buffer space ({} bytes available)",
+                             port, peer_free_buf_size
+                         );
+                         connection.is_buffer_full = true;
+                     }
++                    // One request (and one timer) at a time: every wake would
++                    // otherwise start another one, and the guest's answers would
++                    // flood the per-port packet queue.
++                    if connection
++                        .credit_requested_at
++                        .is_some_and(|at| at.elapsed() < CREDIT_RETRY_INTERVAL)
++                    {
++                        continue;
++                    }
++                    connection.credit_requested_at = Some(std::time::Instant::now());
++                    // This port is out of the wait set now. Ask the guest for its
++                    // buffer state and look again shortly: on its own, the guest
++                    // reports freed space only after it has read a lot, so the
++                    // transfer could otherwise stall for good. A credit update that
++                    // shows room also wakes the port at once (`wake_if_credit_returned`).
++                    let request = virtio_vsock_hdr {
++                        src_cid: 2.into(),
++                        dst_cid: self.guest_cid.into(),
++                        src_port: Le32::from(port.host),
++                        dst_port: connection.guest_port,
++                        len: 0.into(),
++                        type_: TYPE_STREAM_SOCKET.into(),
++                        op: vsock_op::VIRTIO_VSOCK_OP_CREDIT_REQUEST.into(),
++                        buf_alloc: Le32::from(connection.buf_alloc as u32),
++                        fwd_cnt: Le32::from(connection.recv_cnt as u32),
++                        ..Default::default()
++                    };
++                    let read_event = connection.overlapped.get_h_event_ref().and_then(|e| e.try_clone().ok());
++                    let connection_event = self.connection_event.try_clone().ok();
++                    drop(connections);
++                    {
++                        let mut recv_queue_lock = recv_queue.lock().await;
++                        if let Err(e) = self
++                            .write_bytes_to_queue(&mut recv_queue_lock, &mut rx_queue_evt, request.as_bytes())
++                            .await
++                        {
++                            error!("vsock: port {}: failed to ask for credit: {}", port, e);
++                        }
++                    }
++                    let timer_ex = ex.clone();
++                    ex.spawn_local(async move {
++                        let _ = TimerAsync::sleep(&timer_ex, CREDIT_RETRY_INTERVAL).await;
++                        if let (Some(read_event), Some(connection_event)) = (read_event, connection_event) {
++                            let _ = read_event.signal();
++                            let _ = connection_event.signal();
++                        }
++                    })
++                    .detach();
+                     continue;
+                 } else if connection.is_buffer_full {
+                     connection.is_buffer_full = false;
++                    connection.credit_requested_at = None;
+                 }
+ 
+                 let pipe_connection = &mut connection.pipe;
+@@ -581,8 +661,28 @@ impl Worker {
+                 let data_size = match pipe_connection.get_overlapped_result(&mut *overlapped) {
+                     Ok(size) => size as usize,
+                     Err(e) => {
+-                        error!("vsock: port {}: Failed to read from pipe {}", port, e);
+-                        // TODO(b/237278629): Close the connection if we fail to read.
++                        // The host side closed its pipe: drop the connection and tell the
++                        // guest, instead of waking up on the dead pipe again and again.
++                        info!("vsock: port {}: host side closed ({}), resetting", port, e);
++                        connections.remove(&port);
++                        drop(connections);
++                        let reset = virtio_vsock_hdr {
++                            src_cid: 2.into(),
++                            dst_cid: self.guest_cid.into(),
++                            src_port: Le32::from(port.host),
++                            dst_port: guest_port,
++                            len: 0.into(),
++                            type_: TYPE_STREAM_SOCKET.into(),
++                            op: vsock_op::VIRTIO_VSOCK_OP_RST.into(),
++                            ..Default::default()
++                        };
++                        let mut recv_queue_lock = recv_queue.lock().await;
++                        if let Err(e) = self
++                            .write_bytes_to_queue(&mut recv_queue_lock, &mut rx_queue_evt, reset.as_bytes())
++                            .await
++                        {
++                            error!("vsock: port {}: failed to send reset: {}", port, e);
++                        }
+                         continue 'connections_changed;
+                     }
+                 };
+@@ -602,20 +702,17 @@ impl Worker {
+ 
+                 connection.prev_recv_cnt = connection.recv_cnt;
+ 
+-                // We have to only write to the queue once, so we construct a new buffer
+-                // with the concatenated header and data.
+-                const HEADER_SIZE: usize = std::mem::size_of::<virtio_vsock_hdr>();
++                // Header and data go into guest rx buffers together; a chunk that does
++                // not fit one buffer is split over several packets.
+                 let data_read = &buffer[..data_size];
+-                let mut header_and_data = vec![0u8; HEADER_SIZE + data_size];
+-                header_and_data[..HEADER_SIZE].copy_from_slice(response_header.as_bytes());
+-                header_and_data[HEADER_SIZE..].copy_from_slice(data_read);
+                 {
+                     let mut recv_queue_lock = recv_queue.lock().await;
+                     let write_fut = self
+-                        .write_bytes_to_queue(
++                        .write_data_to_queue(
+                             &mut recv_queue_lock,
+                             &mut rx_queue_evt,
+-                            &header_and_data[..],
++                            response_header,
++                            data_read,
+                         )
+                         .fuse();
+                     pin_mut!(write_fut);
+@@ -639,13 +736,31 @@ impl Worker {
+                 // after this function is called. We ensure safety
+                 // by allocating the buffer and overlapped struct
+                 // on the heap.
+-                unsafe {
+-                    match pipe_connection.read_overlapped(&mut buffer[..], &mut *overlapped) {
+-                        Ok(()) => {}
+-                        Err(e) => {
+-                            error!("vsock: port {}: Failed to read from pipe {}", port, e);
+-                        }
++                let read = unsafe { pipe_connection.read_overlapped(&mut buffer[..], &mut *overlapped) };
++                if let Err(e) = read {
++                    // The host side closed its pipe right after its last data: without a
++                    // pending read nothing would ever wake us for this connection again.
++                    info!("vsock: port {}: host side closed ({}), resetting", port, e);
++                    connections.remove(&port);
++                    drop(connections);
++                    let reset = virtio_vsock_hdr {
++                        src_cid: 2.into(),
++                        dst_cid: self.guest_cid.into(),
++                        src_port: Le32::from(port.host),
++                        dst_port: guest_port,
++                        len: 0.into(),
++                        type_: TYPE_STREAM_SOCKET.into(),
++                        op: vsock_op::VIRTIO_VSOCK_OP_RST.into(),
++                        ..Default::default()
++                    };
++                    let mut recv_queue_lock = recv_queue.lock().await;
++                    if let Err(e) = self
++                        .write_bytes_to_queue(&mut recv_queue_lock, &mut rx_queue_evt, reset.as_bytes())
++                        .await
++                    {
++                        error!("vsock: port {}: failed to send reset: {}", port, e);
+                     }
++                    continue 'connections_changed;
+                 }
+             }
+         }
+@@ -815,6 +930,7 @@ impl Worker {
+                     prev_recv_cnt: 0_usize,
+                     tx_cnt: 0_usize,
+                     is_buffer_full: false,
++                    credit_requested_at: None,
+                 };
+                 self.connections.lock().await.insert(port, connection);
+                 self.connection_event.signal().unwrap_or_else(|_| {
+@@ -834,6 +950,157 @@ impl Worker {
+         }
+     }
+ 
++    /// Starts relaying a host-initiated connection the guest has accepted.
++    async fn accept_host_connection(
++        &self,
++        port: PortPair,
++        mut pipe: PipeConnection,
++        header: &virtio_vsock_hdr,
++    ) -> bool {
++        let mut overlapped = Box::new(OverlappedWrapper::new(/* include_event= */ true).unwrap());
++        let mut buffer = Box::new([0u8; TEMP_READ_BUF_SIZE_BYTES]);
++        // SAFETY: buffer and overlapped struct live on the heap inside the connection,
++        // as for guest-initiated connections.
++        if let Err(e) = unsafe { pipe.read_overlapped(&mut buffer[..], &mut overlapped) } {
++            error!("vsock: port {}: Failed to read from pipe {}", port, e);
++            return false;
++        }
++        let buf_alloc = Self::calculate_buf_alloc_from_pipe(&pipe, port);
++        let connection = VsockConnection {
++            guest_port: header.src_port,
++            pipe,
++            overlapped,
++            peer_buf_alloc: header.buf_alloc.to_native() as usize,
++            peer_recv_cnt: header.fwd_cnt.to_native() as usize,
++            buf_alloc,
++            buffer,
++            recv_cnt: 0_usize,
++            prev_recv_cnt: 0_usize,
++            tx_cnt: 0_usize,
++            is_buffer_full: false,
++            credit_requested_at: None,
++        };
++        self.connections.lock().await.insert(port, connection);
++        self.connection_event
++            .signal()
++            .expect("vsock: failed to signal connection event");
++        info!("vsock: port {}: host connection accepted by the guest", port);
++        true
++    }
++
++    /// Waits for the host application on the `vsock-connect-<port>` pipes and asks
++    /// the guest to accept each connection (see [`HOST_CONNECT_PORTS_ENV`]).
++    async fn process_host_connections(
++        &self,
++        send_queue: &Arc<RwLock<Queue>>,
++        rx_queue_evt: Event,
++        ex: &Executor,
++        stop_rx: oneshot::Receiver<()>,
++    ) {
++        let ports = host_connect_ports();
++        let mut stop_rx = stop_rx.fuse();
++        let Some(guid) = self.host_guid.clone().filter(|_| !ports.is_empty()) else {
++            let _ = stop_rx.await;
++            return;
++        };
++        let (tx, mut rx) = mpsc::channel::<(u32, PipeConnection)>(4);
++        for guest_port in ports {
++            let mut tx = tx.clone();
++            let name = get_connect_pipe_name(&guid, guest_port);
++            std::thread::spawn(move || loop {
++                // A fresh instance waits for the next client while earlier ones stay
++                // connected, so several host programs can talk to the guest port at once.
++                match named_pipes::create_server_pipe_instance(
++                    &name,
++                    &FramingMode::Byte,
++                    &BlockingMode::Wait,
++                    0,
++                    named_pipes::DEFAULT_BUFFER_SIZE,
++                    true,
++                    false,
++                ) {
++                    Ok(pipe) => {
++                        if pipe.wait_for_client_connection().is_ok()
++                            && futures::executor::block_on(tx.send((guest_port, pipe))).is_err()
++                        {
++                            return;
++                        }
++                    }
++                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
++                }
++            });
++        }
++        drop(tx);
++        let mut queue_evt = match EventAsync::new(rx_queue_evt, ex) {
++            Ok(evt) => evt,
++            Err(e) => {
++                error!("vsock: failed to set up host connections: {}", e);
++                let _ = stop_rx.await;
++                return;
++            }
++        };
++        loop {
++            let (guest_port, pipe) = select_biased! {
++                next = rx.next() => match next {
++                    Some(item) => item,
++                    None => return,
++                },
++                _ = stop_rx => return,
++            };
++            let host_port = self
++                .next_host_port
++                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            let port = PortPair { host: host_port, guest: guest_port };
++            let buf_alloc = Self::calculate_buf_alloc_from_pipe(&pipe, port);
++            self.pending.lock().unwrap().insert(port, pipe);
++            let request = virtio_vsock_hdr {
++                src_cid: 2.into(),
++                dst_cid: self.guest_cid.into(),
++                src_port: Le32::from(host_port),
++                dst_port: Le32::from(guest_port),
++                len: 0.into(),
++                type_: TYPE_STREAM_SOCKET.into(),
++                op: vsock_op::VIRTIO_VSOCK_OP_REQUEST.into(),
++                buf_alloc: Le32::from(buf_alloc as u32),
++                fwd_cnt: 0.into(),
++                ..Default::default()
++            };
++            if let Err(e) = self
++                .write_bytes_to_queue(&mut *send_queue.lock().await, &mut queue_evt, request.as_bytes())
++                .await
++            {
++                error!("vsock: port {}: failed to send connection request: {}", port, e);
++                self.pending.lock().unwrap().remove(&port);
++            } else {
++                info!("vsock: port {}: asked the guest to accept a host connection", port);
++            }
++        }
++    }
++
++    /// The rx loop leaves a connection out while the guest's buffer is full.
++    /// Once the guest has room again, signal the connection's read event and
++    /// rebuild the rx wait set, so the data read from the host pipe is sent on.
++    fn wake_if_credit_returned(&self, port: PortPair, connection: &mut VsockConnection) {
++        if !connection.is_buffer_full {
++            return;
++        }
++        let peer_free_buf_size = connection
++            .peer_buf_alloc
++            .saturating_sub(connection.tx_cnt.wrapping_sub(connection.peer_recv_cnt));
++        if peer_free_buf_size < TEMP_READ_BUF_SIZE_BYTES {
++            return;
++        }
++        debug!("vsock: port {}: guest has room again ({} bytes)", port, peer_free_buf_size);
++        if let Some(event) = connection.overlapped.get_h_event_ref() {
++            if let Err(e) = event.signal() {
++                error!("vsock: port {}: could not signal the read event: {}", port, e);
++            }
++        }
++        if let Err(e) = self.connection_event.signal() {
++            error!("vsock: port {}: could not signal the connection event: {}", port, e);
++        }
++    }
++
+     async fn handle_vsock_guest_data(
+         &self,
+         header: virtio_vsock_hdr,
+@@ -848,6 +1115,7 @@ impl Worker {
+                 // Update peer buffer/recv counters
+                 connection.peer_recv_cnt = header.fwd_cnt.to_native() as usize;
+                 connection.peer_buf_alloc = header.buf_alloc.to_native() as usize;
++                self.wake_if_credit_returned(port, connection);
+ 
+                 let pipe = &mut connection.pipe;
+                 // We have to provide a OVERLAPPED struct to write to the pipe.
+@@ -1107,10 +1375,32 @@ impl Worker {
+                 );
+             }
+             vsock_op::VIRTIO_VSOCK_OP_RESPONSE => {
+-                // TODO(b/237811512): Implement this for host-initiated connections
++                // The guest accepted a host-initiated connection.
++                let pending = self.pending.lock().unwrap().remove(&port);
++                match pending {
++                    Some(pipe) => {
++                        if !self.accept_host_connection(port, pipe, &header).await {
++                            self.send_vsock_reset(send_queue, rx_queue_evt, header).await;
++                            is_open = false;
++                        }
++                    }
++                    None => {
++                        warn!("vsock: port {}: unexpected connection response", port);
++                        is_open = false;
++                    }
++                }
+             }
+             vsock_op::VIRTIO_VSOCK_OP_RST => {
+-                // TODO(b/237811512): Implement this for host-initiated connections
++                if self.pending.lock().unwrap().remove(&port).is_some() {
++                    // Dropping the pipe tells the host application: refused.
++                    info!("vsock: port {}: guest refused host connection", port);
++                } else if self.connections.lock().await.remove(&port).is_some() {
++                    self.connection_event
++                        .signal()
++                        .expect("vsock: failed to write to event");
++                    info!("vsock: port {}: reset by the guest", port);
++                }
++                is_open = false;
+             }
+             vsock_op::VIRTIO_VSOCK_OP_SHUTDOWN => {
+                 // While the header provides flags to specify tx/rx-specific shutdown,
+@@ -1187,6 +1477,7 @@ impl Worker {
+                 if let Some(connection) = connections.get_mut(&port) {
+                     connection.peer_recv_cnt = header.fwd_cnt.to_native() as usize;
+                     connection.peer_buf_alloc = header.buf_alloc.to_native() as usize;
++                    self.wake_if_credit_returned(port, connection);
+                 } else {
+                     error!("vsock: port {}: got credit update on unknown port", port);
+                     is_open = false;
+@@ -1316,6 +1607,48 @@ impl Worker {
+         self.write_bytes_to_queue_inner(queue, avail_desc, bytes)
+     }
+ 
++    /// Writes `data` as RW packets with `header`, splitting it so every packet
++    /// fits the guest's rx buffer (Linux posts buffers a little under 4 KiB).
++    async fn write_data_to_queue(
++        &self,
++        queue: &mut Queue,
++        queue_evt: &mut EventAsync,
++        header: virtio_vsock_hdr,
++        data: &[u8],
++    ) -> Result<()> {
++        const HEADER_SIZE: usize = std::mem::size_of::<virtio_vsock_hdr>();
++        let mut offset = 0;
++        while offset < data.len() {
++            let mut desc_chain = match queue.next_async(queue_evt).await {
++                Ok(d) => d,
++                Err(e) => {
++                    error!("vsock: failed to read descriptor {}", e);
++                    return Err(VsockError::AwaitQueue(e));
++                }
++            };
++            let room = desc_chain.writer.available_bytes().saturating_sub(HEADER_SIZE);
++            if room == 0 {
++                error!("vsock: guest rx buffer too small for a packet");
++                return Err(VsockError::WriteQueue(std::io::Error::other("rx buffer too small")));
++            }
++            let len = room.min(data.len() - offset);
++            let mut packet_header = header;
++            packet_header.len = Le32::from(len as u32);
++            let writer = &mut desc_chain.writer;
++            if let Err(e) = writer
++                .write_all(packet_header.as_bytes())
++                .and_then(|()| writer.write_all(&data[offset..offset + len]))
++            {
++                error!("vsock: failed to write {} bytes to queue, err: {:?}", len, e);
++                return Err(VsockError::WriteQueue(e));
++            }
++            queue.add_used(desc_chain);
++            queue.trigger_interrupt();
++            offset += len;
++        }
++        Ok(())
++    }
++
+     async fn write_bytes_to_queue_interruptable(
+         &self,
+         queue: &mut Queue,
+@@ -1454,6 +1787,7 @@ impl Worker {
+             let tx_handler = tx_handler.fuse();
+             pin_mut!(tx_handler);
+ 
++            let rx_queue_evt_for_host = rx_queue_evt.try_clone().map_err(VsockError::CloneDescriptor)?;
+             let stop_rx = create_stop_oneshot(&mut stop_queue_oneshots);
+             let packet_handler =
+                 self.process_tx_packets(&rx_queue_arc, rx_queue_evt, recv, &ex, stop_rx);
+@@ -1468,6 +1802,16 @@ impl Worker {
+                 &ex,
+             )
+             .expect("Failed to set up the event queue event");
++            let stop_rx = create_stop_oneshot(&mut stop_queue_oneshots);
++            let host_connection_handler = self.process_host_connections(
++                &rx_queue_arc,
++                rx_queue_evt_for_host.try_clone().map_err(VsockError::CloneDescriptor)?,
++                &ex,
++                stop_rx,
++            );
++            let host_connection_handler = host_connection_handler.fuse();
++            pin_mut!(host_connection_handler);
++
+             let stop_rx = create_stop_oneshot(&mut stop_queue_oneshots);
+             let event_handler = self.process_event_queue(
+                 event_queue,
+@@ -1500,6 +1844,7 @@ impl Worker {
+                     _ = tx_handler => return Err(anyhow!("tx_handler stop unexpectedly.")),
+                     _ = packet_handler => return Err(anyhow!("packet_handler stop unexpectedly.")),
+                     _ = event_handler => return Err(anyhow!("event_handler stop unexpectedly.")),
++                    _ = host_connection_handler => return Err(anyhow!("host connection handler stopped unexpectedly.")),
+                 }
+                 // kill_evt has fired
+ 
+@@ -1511,6 +1856,7 @@ impl Worker {
+ 
+                 rx_handler.await.context("Failed to stop rx handler.")?;
+                 packet_handler.await;
++                host_connection_handler.await;
+ 
+                 Ok((
+                     tx_handler.await.context("Failed to stop tx handler.")?,
+@@ -1600,6 +1946,11 @@ impl PausedQueues {
+     }
+ }
+ 
++/// Pipe the host application connects to for guest port `port` (host-initiated).
++fn get_connect_pipe_name(guid: &str, port: u32) -> String {
++    format!("\\\\.\\pipe\\{guid}\\vsock-connect-{port}")
++}
++
+ fn get_pipe_name(guid: &str, pipe: u32) -> String {
+     format!("\\\\.\\pipe\\{guid}\\vsock-{pipe}")
+ }

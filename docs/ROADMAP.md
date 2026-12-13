@@ -1,0 +1,151 @@
+# NekoPlayer roadmap
+
+## Phase 0 – Engine test ✅
+
+Tested Google's Android Emulator (WHPX on Windows) with Azur Lane as a
+reference game. Each run measured map 14-4, 60 FPS in-game, with 4 cores and
+4 GB RAM.
+
+| Setup | Port | Battle (avg FPS) |
+|---|---|---|
+| Android 14 (Google ARM translation) | ~60 | ~30 |
+| Android 16 (Google ARM translation) | 61.8 | 46.6 |
+| Android 17 (Google ARM translation) | 61.8 | 44.8 |
+| BlueStacks 5 (Android 9, licensed Intel libhoudini) | 61.1 | 56.2 |
+
+What we learned:
+
+- Google's x86_64 system images include ARM translation (`arm64-v8a` only)
+  from **Android 14** onwards. Older images cannot run ARM games.
+- Upgrading an instance to a newer Android version keeps its apps and data.
+  This was tested for 14 → 16 and 14 → 17.
+- Intel libhoudini from ChromeOS images refuses to run outside Chromebooks
+  ("for Google Chromebook Only", commercial license). NekoPlayer does not use
+  it and does not try to bypass that check.
+
+## Phase 1 – NekoPlayer runs Android in its own window ✅
+
+1. **Embedding.** The emulator's window becomes a frameless child window of
+   the player's screen area: it renders straight on the GPU, with no frame copy.
+2. **`neko-engine` crate.**
+   - Generates the instance configuration (replaces the Phase 0 scripts).
+   - Starts and stops the emulator and reports boot status.
+   - Controls: back, home, recent apps, GPS, screenshot, APK install, files
+     and in-app (Android) volume go through NekoPlayer's own ADB server
+     (port 5038), because the emulator console no longer delivers keys to
+     Android. Shake uses the emulator console. Rotation moves to the own
+     engine (Phase 4).
+3. **Player.**
+   - Shows the emulator in the screen area and follows moves and resizes.
+   - Boot screen: the kitty rotates ("Kitty is rotating...") until Android is
+     ready.
+4. **Instance layout.** Each instance lives in `data\instances\<id>\`, so
+   NekoPlayer starts it directly.
+
+**Next: Phase 4.** The own engine comes before Phases 2 and 3, so that
+settings and controls are built once, on the engine that stays.
+
+## Phase 2 – Tuning and gaming features
+
+- Graphics renderer: OpenGL · DirectX · Vulkan
+- ASTC textures: off · software · hardware
+- CPU cores, RAM, FPS limit, VSync, resolution, DPI
+- Android version per instance: 14 · 16 · 17, upgrade only. On the own engine
+  only Android 17 is tested; 14 and 16 are offered as "experimental (not
+  tested on this engine)" until they are.
+- Audio buffer: low · normal · high (the own engine keeps 80 ms of audio in
+  the Windows buffer today, which rides out short hiccups of Android's audio)
+- Key mapping, gamepad, shortcuts (none set by default)
+- Several instances
+- **Storage:** `/data` is a sparse disk with a default limit; only what Android
+  stores takes space on the PC. A "Storage" setting raises the limit (the file
+  grows, then Android grows its encrypted file system from inside). Space freed
+  in Android is given back through TRIM, otherwise a "Free up space" button.
+- **Preinstalled apps:** a settings list to switch Google's preinstalled apps
+  on and off per instance (unneeded ones are off by default on first start).
+- **Play Store** ✅ (2026-12-12): NekoPlayer runs Google's image with Google
+  Play (no root; decided: no root variant). crosvm plays the emulator's Wi-Fi
+  access point, Android's language is set with `cmd locale`, so nothing needs
+  root.
+- **All-in-one download for players:** a release zip with NekoPlayer, crosvm
+  (built from Google's open source with NekoPlayer's patches) and the open
+  libraries it needs, plus their licenses. On the first start a setup
+  assistant shows Google's Android SDK license, and only after the user
+  accepts it downloads Google's parts straight from Google (emulator package
+  for the graphics, platform tools, the Android image with Google Play),
+  with sizes shown before. Nothing licensed is shipped by NekoPlayer.
+  Setup assistant ✅ (2026-12-13): SHA-1 checked, cancel and resume, only
+  93 MB of the 1 GB emulator package unpacked, makes NekoPlayer's ADB key.
+- **Android updates:** Google's emulator images get no OTA updates; security
+  patches come with new image revisions (Android 17 is at r08, patch level
+  2026-08-05). NekoPlayer checks Google's catalog, shows "Android update
+  available (size)", downloads the new image and swaps it; the instance's
+  data and games stay (same path as the 14 → 17 upgrade tested in Phase 0).
+- **Discord bridge** ✅ (setting, off by default): Discord shows "NekoPlayer"
+  and the game in the foreground, through NekoPlayer's own Discord app.
+  Modded games show only "Modded · N Mods", never mod names.
+
+## Phase 3 – Own Android setup
+
+- **NekoHome:** our own home launcher, written in Rust (egui on Android),
+  with the same look as the player.
+- One image: Google Play, no root (decided 2026-12-12).
+- Import from BlueStacks (☰ menu): APK with split APKs, OBB and Android/data,
+  straight from BlueStacks into the instance, nothing stored in between ✅
+- Custom themes; pure dark by default.
+
+## Phase 4 – Own backend
+
+- crosvm (Rust) and gfxstream running inside the NekoPlayer process, so the
+  Android screen is rendered natively.
+- Steps: 1. crosvm builds and boots Linux ✅ · 2. Google's Android image boots
+  on crosvm ✅ · 3. GPU through gfxstream ✅ · 4. touch and keyboard through
+  virtio-input ✅ · 5. embedded in the player window ✅ · 6. host agent for
+  sensors, GPS and buttons ✅, private line to Android's adbd for volume,
+  APKs, files and clean shutdown ✅, network (own Wi-Fi access point, no
+  root) ✅, sound ✅, optional ADB switch (127.0.0.1:5555, off by default) ✅,
+  Google Play image ✅ · 7. Android 14 / 16 offered as experimental · 8. the
+  user's instance moved over ✅ (2026-12-13: own engine is the default; the
+  Phase 1 emulator instance and the Google APIs image are deleted).
+- Controls go through virtual devices and the own agent, like BlueStacks; ADB
+  stays only as an optional switch for modding.
+- Portrait apps: for now Android shows them upright in the middle of the
+  landscape screen ✅. The rotate button switches all of Android to portrait
+  (`wm size`), upright in the middle with bars at the sides ✅. It uses only
+  the middle part of the 1280×720 picture, so it is less sharp. A sharp
+  portrait window like BlueStacks needs the picture turned on the Windows
+  side, see "Own gfxstream build".
+
+## Next big step: own gfxstream build
+
+gfxstream (the Android graphics bridge, Apache-2.0) currently comes as a
+finished DLL from Google's Android Emulator. Building it ourselves from
+Google's open sources would:
+
+- turn the picture on the Windows side, so portrait apps get a portrait window
+  (tested 2026-12-13: Android's display driver in the image ignores size
+  changes of the main screen, and unplugging the main screen crashes Android's
+  SurfaceFlinger, so Android cannot do it alone);
+- let NekoPlayer ship the DLL itself, so the all-in-one release no longer needs
+  the emulator download for it;
+- open the graphics path for performance work.
+
+Quick start through snapshots is not planned: too much work for what it saves.
+
+## Long-term research
+
+- **Own ARM translation.** Azur Lane and most games ship ARM64 code only, so
+  they run through Google's ARM translation (`libndk_translation`). In battle
+  this is the main gap to BlueStacks, which uses Intel's licensed libhoudini
+  (measured 2026-12-13, map 14-4: NekoPlayer ~44–46 FPS, BlueStacks 56.2).
+  Writing our own translator from scratch is allowed; copying or taking apart
+  libhoudini is not. Two hurdles: a translator faster than Google's or Intel's
+  is a multi-year effort, and Android picks its translator through a read-only
+  system property (`ro.dalvik.vm.native.bridge`), which only a changed system
+  image can switch — that would lose the Google Play image. Revisit if an open
+  translator faster than Google's appears.
+
+## Not planned
+
+- Workarounds for anti-cheat or Play Integrity checks.
+- Shipping or bypassing proprietary components such as libhoudini or GApps.

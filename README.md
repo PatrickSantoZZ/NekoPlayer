@@ -1,0 +1,136 @@
+<p align="center">
+  <img src="assets/branding/nekoplayer-512.png" alt="NekoPlayer kitty logo" width="128">
+</p>
+
+<h1 align="center">NekoPlayer</h1>
+
+<p align="center">
+  An open-source Android player for Windows, made for gacha games and other mobile games.<br>
+  No ads, no telemetry, everything in one folder.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Android-17%20with%20Google%20Play-3ddc84" alt="Android 17 with Google Play">
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-ff7abe" alt="PolyForm Noncommercial license"></a>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/player.png" alt="NekoPlayer running Android 17 with Google Play" width="860">
+</p>
+
+> **Status: early, but it runs.** NekoPlayer boots Android 17 with Google Play
+> on its own engine and plays real games (the reference game is Azur Lane).
+> Expect rough edges; key mapping and some settings are still in the works.
+
+## What it does
+
+- **Its own Android engine.** Android runs in a light virtual machine
+  ([crosvm](https://chromium.googlesource.com/crosvm/crosvm) on the Windows
+  Hypervisor Platform) with GPU graphics through Google's gfxstream. No
+  QEMU, no Qt window, no background services.
+- **Android 17 with Google Play**, straight from Google. No root, nothing
+  modified.
+- **Setup on the first start.** NekoPlayer shows what it needs from Google and
+  Google's license, then downloads it from Google (about 2.7 GB). Downloads are
+  checked, and a cancelled download picks up where it stopped.
+- **Move over from BlueStacks.** Pick your apps and NekoPlayer copies them
+  over, with split APKs, OBB files and game data (`Android/data`).
+- **Tools at hand:** back, home and recent apps; fullscreen; in-app volume;
+  screenshots; install APKs and copy files (also by drag and drop);
+  clipboard in both directions; rotate to portrait; shake; GPS location;
+  a performance overlay (FPS, CPU, RAM).
+- **Settings you know from other players:** CPU cores, RAM, priority,
+  resolution, DPI and refresh rate.
+- **Portable.** Everything lives in the NekoPlayer folder. Move it, copy it,
+  or delete it to uninstall.
+- **German and English.**
+
+## Requirements
+
+| What | Why |
+|---|---|
+| Windows 10 or 11, 64-bit | Only platform for now |
+| CPU virtualization on (AMD SVM / Intel VT-x, in the BIOS/UEFI) | Android runs in a virtual machine |
+| **Windows Hypervisor Platform** turned on | See [how to turn it on](BUILDING.md#enable-windows-hypervisor-platform) |
+| 8 GB RAM or more | Android gets 4 GB by default (you can change it) |
+| About 4 GB free disk space, plus room for your games | Android and the graphics parts |
+| Internet on the first start | Google's parts are downloaded from Google |
+
+## Getting started
+
+1. Download the latest zip from [Releases](https://github.com/PatrickSantoZZ/NekoPlayer/releases).
+2. Unpack it into an empty folder, for example `D:\NekoPlayer`
+   (not into `C:\Program Files`).
+3. Start `NekoPlayer.exe`.
+4. Read Google's license in the setup assistant, agree, and click
+   **Download**. Android starts by itself when it is done.
+5. Sign in to Google Play and install your games, or move them over from
+   BlueStacks (☰ menu → **Import from BlueStacks**).
+
+## Good to know
+
+- **ARM games run through Google's ARM translation.** Most games ship ARM code
+  only. Google's translation is free to use but slower than the licensed one
+  BlueStacks uses, so heavy scenes can run at a lower frame rate (Azur Lane
+  battles: about 45 FPS instead of 56).
+- **Key mapping is not there yet.** Gamepad and shortcuts come later.
+- **Portrait mode** shows Android upright in the middle of the window, with
+  bars at the sides. A real portrait window is planned.
+- **Games with strict anti-cheat or Play Integrity checks are not
+  supported**, and NekoPlayer does not try to get around those checks.
+
+What comes next is in the [roadmap](docs/ROADMAP.md).
+
+## Principles
+
+- **Clean:** no ads, no telemetry, no background services, no bundled store.
+- **Portable:** nothing outside the NekoPlayer folder, no registry entries.
+- **Open source, legally clean:** this repository contains only NekoPlayer's
+  own code. Licensed third-party parts (Android Emulator parts, system
+  images, Google apps) are downloaded by you, from the official source,
+  under their own licenses.
+- **Modding-friendly:** ADB can be turned on in the settings. It is off by
+  default and only reachable from `127.0.0.1`.
+
+## Languages
+
+German and English. Translations are plain
+[Fluent](https://projectfluent.org) files in `crates/neko-i18n/locales/`.
+Adding a language means adding one file.
+
+## Building from source
+
+See [BUILDING.md](BUILDING.md). In short: Rust and Visual Studio Build Tools
+build NekoPlayer and its engine; the setup assistant fetches Google's parts.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Support
+
+NekoPlayer is free and stays free. If you want to support it, you can buy
+me a coffee on Ko-fi. This is completely voluntary; NekoPlayer has no paid
+features.
+
+[![Support NekoPlayer on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/nekonekowo)
+
+## License
+
+NekoPlayer is **source-available** under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+- ✅ Use it, study it, change it, fork it and share it, for any
+  noncommercial purpose.
+- ❌ Selling it, or using it in a paid product or service, is not allowed.
+  That includes paid downloads, subscriptions, and versions with ads.
+
+See [NOTICE.md](NOTICE.md) for the copyright notice. The licenses of the
+open-source parts inside the release are in its `licenses` folder.
+
+## Name and logo
+
+"NekoPlayer" and the NekoPlayer kitty logo identify this project. The
+license above does not cover them. Forks must use a different name and logo,
+and must not present themselves as the official NekoPlayer.

@@ -1,0 +1,119 @@
+//! Global launcher settings (`data\settings.toml`) and per-instance config
+//! (`data\instances\<id>\instance.toml`), both inside the portable folder.
+
+use neko_engine::AndroidSpec;
+use neko_i18n::Language;
+use serde::{Deserialize, Serialize};
+
+/// Until the instance manager exists there is exactly one instance.
+pub const DEFAULT_INSTANCE: &str = "main";
+pub const INSTANCE_FILE: &str = "instance.toml";
+pub const MAX_INSTANCE_NAME_CHARS: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageChoice {
+    #[default]
+    System,
+    De,
+    En,
+}
+
+impl LanguageChoice {
+    pub fn resolve(self) -> Language {
+        match self {
+            LanguageChoice::System => Language::system(),
+            LanguageChoice::De => Language::German,
+            LanguageChoice::En => Language::English,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub language: LanguageChoice,
+    /// Keep the player window above all other windows.
+    pub always_on_top: bool,
+    /// Prevent resizing the player window by dragging its edges.
+    pub lock_window_size: bool,
+    /// ADB access for the user's tools on 127.0.0.1:5555 (off by default).
+    pub adb_access: bool,
+    /// Discord status: NekoPlayer, the app in front, time open (off by default).
+    pub discord_status: bool,
+    /// Where the window was when NekoPlayer was closed (restored on start).
+    pub window: Option<WindowGeometry>,
+}
+
+/// Window position and size in egui points. While maximized, the last normal
+/// position and size are kept, so "restore" goes back to them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceConfig {
+    /// Shown in the title bar and taskbar. Empty = localized default ("Instanz 1").
+    pub name: String,
+    /// Android version and virtual hardware (`[android]` table in instance.toml).
+    pub android: AndroidSpec,
+}
+
+impl InstanceConfig {
+    /// The name to show, or `None` if the user has not set one.
+    pub fn display_name(&self) -> Option<&str> {
+        let name = self.name.trim();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+    use std::fs;
+
+    #[test]
+    fn round_trip_defaults_and_broken_files() {
+        let dir = std::env::temp_dir().join(format!("neko-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let settings_path = dir.join("settings.toml");
+        let instance_path = dir.join("instances").join(DEFAULT_INSTANCE).join(INSTANCE_FILE);
+
+        assert_eq!(store::load::<Settings>(&settings_path), Settings::default());
+
+        let settings = Settings {
+            language: LanguageChoice::De,
+            always_on_top: true,
+            lock_window_size: false,
+            adb_access: true,
+            discord_status: true,
+            window: Some(WindowGeometry { x: -1800.0, y: 40.0, width: 1300.0, height: 760.0, maximized: true }),
+        };
+        store::save(&settings, &settings_path).unwrap();
+        assert_eq!(store::load::<Settings>(&settings_path), settings);
+        assert!(fs::read_to_string(&settings_path).unwrap().contains("language = \"de\""));
+
+        let instance = InstanceConfig { name: "Meine Instanz".into(), ..Default::default() };
+        store::save(&instance, &instance_path).unwrap(); // creates the instance folder
+        assert_eq!(store::load::<InstanceConfig>(&instance_path), instance);
+
+        fs::write(&settings_path, "language = 42").unwrap();
+        assert_eq!(store::load::<Settings>(&settings_path), Settings::default());
+        assert!(settings_path.with_extension("toml.broken").exists());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blank_instance_name_falls_back() {
+        assert_eq!(InstanceConfig { name: "   ".into(), ..Default::default() }.display_name(), None);
+        assert_eq!(InstanceConfig { name: " Neko ".into(), ..Default::default() }.display_name(), Some("Neko"));
+    }
+}
