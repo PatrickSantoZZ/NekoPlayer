@@ -62,12 +62,10 @@ jobs:
           Invoke-WebRequest "https://raw.githubusercontent.com/avaneev/r8brain-free-src/master/LICENSE" -OutFile "$licenses\r8brain.txt"
 
           # Rust crates compiled into the two programs (accepted licenses: about.toml).
-          cargo about generate --workspace --config about.toml --manifest-path Cargo.toml about.hbs |
-              Set-Content -Encoding utf8 "$licenses\NekoPlayer-crates.html"
+          cargo about generate --workspace --config about.toml --manifest-path Cargo.toml -o "$licenses\NekoPlayer-crates.html" about.hbs
           if ($LASTEXITCODE -ne 0) { throw "cargo about failed for NekoPlayer" }
           $features = (Select-String '^\$Features = "(.*)"' engine\crosvm\build.ps1).Matches[0].Groups[1].Value
-          cargo about generate --config about.toml --manifest-path target\crosvm\src\Cargo.toml --features $features about.hbs |
-              Set-Content -Encoding utf8 "$licenses\crosvm-crates.html"
+          cargo about generate --config about.toml --manifest-path target\crosvm\src\Cargo.toml --features $features -o "$licenses\crosvm-crates.html" about.hbs
           if ($LASTEXITCODE -ne 0) { throw "cargo about failed for crosvm" }
 
           $zip = "NekoPlayer-$version-windows-x64.zip"

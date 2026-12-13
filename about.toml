@@ -23,6 +23,8 @@ accepted = [
 targets = ["x86_64-pc-windows-msvc"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+# NekoPlayer's own crates (publish = false) are not third-party.
+private = { ignore = true }
 
 # libslirp-sys (in crosvm) names only a license file; it is the MIT license.
 [libslirp-sys.clarify]
