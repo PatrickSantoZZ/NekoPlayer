@@ -23,7 +23,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust toolchain
         run: |
@@ -75,7 +75,7 @@ jobs:
           "ZIP=$zip" | Out-File -Append $env:GITHUB_ENV
 
       - name: Keep the zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ZIP }}
           path: ${{ env.ZIP }}
