@@ -15,6 +15,7 @@ mod agent;
 mod bootconfig;
 mod disks;
 mod foreground;
+mod modem;
 mod stats;
 mod vbmeta;
 
@@ -34,6 +35,7 @@ pub use adb_access::ADB_ACCESS_PORT;
 pub use adbd::{AdbKey, Adbd, AdbdLink, StreamReader};
 pub(crate) use adbd::safe_path as safe_shell_path;
 pub use agent::Agent;
+use modem::Modem;
 pub use foreground::{Foreground, ForegroundWatcher};
 pub use stats::{GuestStats, StatsSampler};
 
@@ -111,6 +113,9 @@ const AUDIO_BUFFER_MS: u32 = 80;
 
 /// Part of the virtual Wi-Fi card's MAC address (the emulator uses its console port).
 const WIFI_MAC_PREFIX: u32 = 5554;
+/// Device file of the modem's port in Android (see `modem`): port 0 of the third
+/// virtio device, after the two consoles.
+const MODEM_PORT: &str = "/dev/vport2p0";
 /// How long to wait for Android to take the shutdown command before ending crosvm.
 const SHUTDOWN_ASK_TIMEOUT: Duration = Duration::from_secs(3);
 /// First trim after the boot (not during it, to keep the start fast on HDDs),
@@ -140,6 +145,7 @@ pub fn crosvm_ready(layout: &Layout) -> bool {
 pub struct Vm {
     child: Child,
     agent: Agent,
+    _modem: Modem,
     /// Private line to Android's helper service (volume, APKs, files, shutdown).
     adbd: Option<std::sync::Arc<AdbdLink>>,
     log: PathBuf,
@@ -220,6 +226,7 @@ impl Vm {
             format!("qemu.sf.lcd_density={}", spec.dpi),
             // Android's network script needs it to create its simulated Wi-Fi radio.
             format!("vendor.net.wifi_mac_prefix={WIFI_MAC_PREFIX}"),
+            format!("vendor.qemu.vport.modem={MODEM_PORT}"),
         ];
         // Android's clock in the Windows time zone (Android's init turns this into
         // persist.sys.timezone, as with Google's emulator).
@@ -228,6 +235,8 @@ impl Vm {
         }
         let verbose = crate::verbose_logs();
         let agent = Agent::start(&host_guid, properties, verbose.then_some(agent_log.as_path()));
+        let modem_log = layout.logs().join(format!("{instance_id}-modem.log"));
+        let modem = Modem::start(&host_guid, verbose.then_some(modem_log.as_path()));
 
         let path = std::env::join_paths(
             [emulator.clone(), emulator.join("lib64")]
@@ -280,6 +289,7 @@ impl Vm {
         Ok(Self {
             child,
             agent,
+            _modem: modem,
             adbd,
             log,
             logcat,
@@ -478,6 +488,13 @@ impl Vm {
             self.keep_crash_log();
         }
         true
+    }
+
+    /// Android powered off or rebooted by itself: crosvm ended without an error
+    /// and without being asked to. (crosvm does not restart Android; it ends
+    /// in both cases.)
+    pub fn ended_by_android(&mut self) -> bool {
+        !self.stopping && matches!(self.child.try_wait(), Ok(Some(status)) if status.success())
     }
 
     /// crosvm ended on its own with an error: keeps its log (warnings and
@@ -740,6 +757,11 @@ fn arguments(
             Some((_, logcat)) => format!("type=file,path={},hardware=virtio-console,num=2", p(logcat)),
             None => "type=sink,hardware=virtio-console,num=2".into(),
         },
+        // The modem's port (see `modem`).
+        "--serial".into(),
+        "hardware=virtio-console,num=3,multiport".into(),
+        "--virtio-console-port".into(),
+        format!("type=namedpipe,path={},name=modem", modem::pipe_name(host_guid)),
         // Fixed slots: Android's fstab names system (03) and metadata (06) by PCI address,
         // and /data is the third virtio disk.
         "--block".into(),

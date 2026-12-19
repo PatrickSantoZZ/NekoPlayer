@@ -66,6 +66,14 @@ impl Backend {
         }
     }
 
+    /// Android ended the engine by itself, without an error (own engine only).
+    fn ended_by_android(&mut self) -> bool {
+        match self {
+            Backend::Emulator(_) => false,
+            Backend::Vm(v) => v.ended_by_android(),
+        }
+    }
+
     fn fatal_error(&self) -> Option<String> {
         match self {
             Backend::Emulator(e) => e.fatal_error(),
@@ -174,6 +182,10 @@ pub struct EngineHost {
     /// Kept when Google's parts are missing: the setup assistant fetches them,
     /// then [`start_after_setup`](Self::start_after_setup) starts Android.
     setup_launch: Option<Launch>,
+    /// The last start, to repeat it when Android reboots while it is starting.
+    last_launch: Option<Launch>,
+    /// How often that has happened.
+    boot_restarts: u32,
     #[cfg(windows)]
     embed: EmbedHandle,
     /// Last rectangle / visibility sent to the window thread.
@@ -216,6 +228,9 @@ struct StatsRun {
     samples: Arc<Mutex<VecDeque<GuestStats>>>,
 }
 
+/// Reboots during the start that are followed before it counts as failed.
+const MAX_BOOT_RESTARTS: u32 = 3;
+
 /// Samples kept for the graphs (one a second).
 pub const STATS_HISTORY: usize = 60;
 
@@ -235,6 +250,8 @@ impl EngineHost {
             engine: None,
             launch: Some(Launch { kind, layout: layout.clone(), instance_id: instance_id.to_owned(), spec: spec.clone() }),
             setup_launch: None,
+            last_launch: None,
+            boot_restarts: 0,
             #[cfg(windows)]
             embed: EmbedHandle::spawn(),
             #[cfg(windows)]
@@ -262,6 +279,7 @@ impl EngineHost {
 
     fn launch_now(&mut self, window: Option<InitialWindow>) {
         let Some(launch) = self.launch.take() else { return };
+        self.last_launch = Some(launch.clone());
         self.started = Instant::now();
         let started = match launch.kind {
             EngineKind::Emulator => {
@@ -475,6 +493,21 @@ impl EngineHost {
         };
 
         if engine.has_exited() {
+            // Android may reboot while it starts, e.g. after system updates from
+            // Google Play; the engine ends then, so it is started again.
+            if self.state == EngineState::Booting
+                && self.boot_restarts < MAX_BOOT_RESTARTS
+                && engine.ended_by_android()
+            {
+                self.boot_restarts += 1;
+                self.engine = None;
+                self.booted_at = None;
+                self.launch = self.last_launch.take();
+                if self.owner.is_none() {
+                    self.launch_now(None);
+                }
+                return finished;
+            }
             self.state = match self.state {
                 EngineState::Booting => EngineState::Failed(
                     engine.fatal_error().unwrap_or_else(|| "Android engine exited".into()),
