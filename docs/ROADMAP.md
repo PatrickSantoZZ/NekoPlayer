@@ -84,6 +84,14 @@ settings and controls are built once, on the engine that stays.
   2026-08-05). NekoPlayer checks Google's catalog, shows "Android update
   available (size)", downloads the new image and swaps it; the instance's
   data and games stay (same path as the 14 → 17 upgrade tested in Phase 0).
+- **NekoPlayer updates:** a "Check for updates" button in Settings → About.
+  Only that button contacts GitHub: no automatic check at start, no background
+  check, no nagging. It reads the latest release on GitHub, shows the new
+  version, its notes and download size, and only after the user confirms it
+  downloads the release zip, checks it, and replaces NekoPlayer's own files
+  (NekoPlayer.exe, data\engine\crosvm) after closing Android cleanly; the
+  instances, settings and Google's parts stay untouched. Today the same is
+  done by hand: unpack the new zip over the NekoPlayer folder.
 - **Discord bridge** ✅ (setting, off by default): Discord shows "NekoPlayer"
   and the game in the foreground, through NekoPlayer's own Discord app.
   Modded games show only "Modded · N Mods", never mod names.
