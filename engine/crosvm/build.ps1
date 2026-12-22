@@ -71,6 +71,8 @@ if ($head -ne $Commit) { throw "$src is at $head, expected $Commit (delete $Work
 
 Step "Applying NekoPlayer's patches"
 Run git -C $src checkout --quiet -- .
+# Files the patches add (left from the last build) would make them fail.
+Run git -C $src clean --quiet --force -d
 foreach ($patch in Get-ChildItem (Join-Path $PSScriptRoot "patches\*.patch") | Sort-Object Name) {
     Write-Host "    $($patch.Name)"
     Run git -C $src apply --whitespace=nowarn $patch.FullName

@@ -55,7 +55,8 @@ impl EngineKind {
 /// The running engine.
 enum Backend {
     Emulator(Emulator),
-    Vm(Vm),
+    // Boxed: much larger than the emulator variant.
+    Vm(Box<Vm>),
 }
 
 impl Backend {
@@ -291,7 +292,7 @@ impl EngineHost {
                 Emulator::start(&launch.layout, &launch.instance_id, &launch.spec, CONSOLE_PORT, window)
                     .map(Backend::Emulator)
             }
-            EngineKind::Crosvm => Vm::start(&launch.layout, &launch.instance_id, &launch.spec).map(Backend::Vm),
+            EngineKind::Crosvm => Vm::start(&launch.layout, &launch.instance_id, &launch.spec).map(|vm| Backend::Vm(Box::new(vm))),
         };
         self.state = match started {
             Ok(engine) => {

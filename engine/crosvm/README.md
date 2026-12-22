@@ -21,7 +21,7 @@ See [BUILDING.md](../../BUILDING.md#own-engine-crosvm) for the requirements.
 ## The patches
 
 Most of them fix crosvm on Windows hosts, where upstream crosvm is used less
-than on Linux; the last one adds a device:
+than on Linux; `0007` adds a device, `0008` helps NekoPlayer's boot readahead:
 
 | Patch | Fixes / adds |
 |---|---|
@@ -32,6 +32,7 @@ than on Linux; the last one adds a device:
 | `0005-windows-battery` | Goldfish battery on Windows (was skipped) |
 | `0006-windows-audio` | Audio paced by the Windows audio engine (it ran at 2x speed with a growing delay); audio reserve against short guest hiccups |
 | `0007-wifi` | New device: Wi-Fi (`--wifi`). The guest's simulated Wi-Fi radio (virtio mac80211_hwsim) gets the Android Emulator's open access point "AndroidWifi", with the internet behind it through libslirp. Needs no root in Android, so Play Store images get online too |
+| `0008-disk-read-trace` | Boot readahead: records where the guest reads its disks (`CROSVM_DISK_TRACE`), so NekoPlayer can read those parts ahead of the next cold boot; locked writable disks allow other readers (a second writer is still refused) |
 
 Fixes that are bugs in crosvm itself are candidates to send upstream; each one
 accepted there makes this folder smaller.

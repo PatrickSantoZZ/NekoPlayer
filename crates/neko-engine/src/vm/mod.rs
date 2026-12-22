@@ -17,6 +17,7 @@ mod boost;
 mod disks;
 mod foreground;
 mod modem;
+mod readahead;
 mod stats;
 mod vbmeta;
 
@@ -25,7 +26,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use neko_paths::Layout;
 
@@ -65,13 +67,14 @@ const KEEP_LANDSCAPE: &str = "wm set-ignore-orientation-request true";
 /// Connects Android to its Wi-Fi. crosvm (`--wifi`) plays the open access
 /// point "AndroidWifi" of Google's emulator for the image's simulated Wi-Fi
 /// radio, with the internet behind it through crosvm's NAT. Android remembers
-/// the network after the first time and usually reconnects by itself, so this
-/// mostly just waits (every half second) and nudges only now and then. Needs no
-/// root, so it works on Play Store images.
+/// the network after the first time and reconnects by itself, but only after
+/// its own scan some 10 s after the boot; so this asks for a scan and the
+/// connection right away and every 2 s until connected (checked every half
+/// second). Needs no root, so it works on Play Store images.
 const NETWORK_SETUP: &str = "for try in $(seq 1 40); do \
         cmd wifi status | grep -q 'is disabled' && cmd wifi set-wifi-enabled enabled; \
         cmd wifi status | grep -q 'connected to' && break; \
-        [ $((try % 8)) -eq 4 ] && { cmd wifi start-scan; cmd wifi connect-network AndroidWifi open >/dev/null; }; \
+        [ $((try % 4)) -eq 1 ] && { cmd wifi start-scan; cmd wifi connect-network AndroidWifi open >/dev/null; }; \
         sleep 0.5; \
     done; cmd wifi status | grep 'Wifi is' | tail -1";
 
@@ -171,6 +174,25 @@ pub struct Vm {
     crash_saved: bool,
     /// Full diagnostic logs are written (see `crate::verbose_logs`).
     verbose: bool,
+    /// Boot timing and readahead (see `readahead`).
+    boot: BootTimes,
+}
+
+/// When this start reached which point, measured from crosvm's start.
+struct BootTimes {
+    /// `Vm::start` was called (before the first readahead).
+    called: Instant,
+    /// crosvm was started.
+    started: Instant,
+    /// Android reported its boot as finished.
+    booted: Option<Duration>,
+    /// Android is set up (network): the player is ready to use.
+    ready: Arc<Mutex<Option<Duration>>>,
+    readahead: readahead::SharedReport,
+    readahead_mode: readahead::Mode,
+    /// crosvm records the disk reads of this boot.
+    recording: bool,
+    image_dir: PathBuf,
 }
 
 impl Vm {
@@ -267,7 +289,15 @@ impl Vm {
             None => path,
         };
 
+        let called = Instant::now();
+        let recording = readahead::recording_dir(&dir, &image);
+        let readahead_mode = readahead::Mode::from_env();
+        let readahead = readahead::start(readahead_mode, &dir, &image, &programs_to_read(&exe, &emulator, &image));
+
         let mut command = Command::new(&exe);
+        if let Some(trace) = &recording {
+            command.envs(readahead::recording_env(trace));
+        }
         if let Some(platform) = angle {
             command.env("ANDROID_EGL_ON_EGL", "1").env("ANGLE_DEFAULT_PLATFORM", platform);
         }
@@ -289,6 +319,7 @@ impl Vm {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        let started = Instant::now();
         let child = command.spawn()?;
         let boost_log = verbose.then(|| layout.logs().join(format!("{instance_id}-priority.log")));
         let boost = boost::Booster::start(child.id(), spec.priority, boost_log);
@@ -310,7 +341,22 @@ impl Vm {
             adb_access: None,
             crash_saved: false,
             verbose,
+            boot: BootTimes {
+                called,
+                started,
+                booted: None,
+                ready: Arc::default(),
+                readahead,
+                readahead_mode,
+                recording: recording.is_some(),
+                image_dir: image,
+            },
         })
+    }
+
+    /// Time from crosvm's start until Android was set up and ready, once it is.
+    pub fn ready_after(&self) -> Option<Duration> {
+        *self.boot.ready.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Switches the user's ADB access on 127.0.0.1:5555 on or off. Fails if
@@ -337,6 +383,9 @@ impl Vm {
     pub fn boot_completed(&mut self) -> bool {
         if !self.booted {
             self.booted = self.agent.boot_completed() || self.scan_logcat();
+            if self.booted {
+                self.boot.booted = Some(self.boot.started.elapsed());
+            }
         }
         self.booted
     }
@@ -380,6 +429,17 @@ impl Vm {
             |n| n.to_string_lossy().replace("-vm.log", "-setup.log"),
         ));
         let verbose = self.verbose;
+        let timing = BootReport {
+            vm_dir: self.dir.clone(),
+            image_dir: self.boot.image_dir.clone(),
+            started: self.boot.started,
+            before_crosvm: self.boot.started - self.boot.called,
+            booted: self.boot.booted,
+            ready: self.boot.ready.clone(),
+            readahead: self.boot.readahead.clone(),
+            readahead_mode: self.boot.readahead_mode,
+            recording: self.boot.recording,
+        };
         // Its own connection: the volume slider and the like must not wait for this.
         let link = link.another();
         thread::spawn(move || {
@@ -403,10 +463,14 @@ impl Vm {
             if let Err(e) = setup_shell(&link, KEEP_LANDSCAPE) {
                 text.push_str(&format!("keeping landscape failed: {e}\n"));
             }
+            text.push_str(&format!("{:.1} s: first setup command done\n", timing.started.elapsed().as_secs_f64()));
             text.push_str(&match setup_shell(&link, NETWORK_SETUP) {
                 Ok(out) => format!("network ready\n{}", out.trim()),
                 Err(e) => format!("network setup failed: {e}"),
             });
+            let ready = timing.started.elapsed();
+            text.push_str(&format!("\n{:.1} s: network ready\n", ready.as_secs_f64()));
+            *timing.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(ready);
             if !marker.exists() {
                 let mut script: String =
                     DEBLOAT_PACKAGES.iter().map(|p| format!("pm disable-user --user 0 {p} >/dev/null 2>&1; ")).collect();
@@ -428,6 +492,7 @@ impl Vm {
             if verbose {
                 let _ = fs::write(log, text);
             }
+            timing.finish(ready);
             trim_regularly(&link);
         });
     }
@@ -554,6 +619,61 @@ impl Drop for Vm {
         }
         if !self.has_exited() {
             kill_tree(self.child.id());
+        }
+    }
+}
+
+/// Files crosvm loads first, read whole before it starts: crosvm and its
+/// libraries, Google's graphics libraries and the kernel.
+fn programs_to_read(exe: &Path, emulator: &Path, image: &Path) -> Vec<PathBuf> {
+    let is_program = |p: &Path| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"))
+    };
+    let mut files = vec![exe.to_path_buf()];
+    for dir in [exe.parent().map(Path::to_path_buf), Some(emulator.to_path_buf()), Some(emulator.join("lib64"))].into_iter().flatten() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        files.extend(entries.flatten().map(|e| e.path()).filter(|p| is_program(p) && p.as_path() != exe));
+    }
+    files.push(image.join("kernel-ranchu"));
+    files
+}
+
+/// Boot timing of one start, written to `vm\last-boot.txt` once Android is
+/// set up; finishes a readahead recording.
+struct BootReport {
+    vm_dir: PathBuf,
+    image_dir: PathBuf,
+    started: Instant,
+    before_crosvm: Duration,
+    booted: Option<Duration>,
+    ready: Arc<Mutex<Option<Duration>>>,
+    readahead: readahead::SharedReport,
+    readahead_mode: readahead::Mode,
+    recording: bool,
+}
+
+impl BootReport {
+    fn finish(self, ready: Duration) {
+        let secs = |d: Duration| format!("{:.1} s", d.as_secs_f64());
+        let ahead = self.readahead.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let readahead = match (self.readahead_mode, ahead.done) {
+            (readahead::Mode::Off, _) => "off".to_owned(),
+            (mode, true) => format!("{} MB in {} ({mode:?})", ahead.bytes / 1_000_000, secs(ahead.took)),
+            (mode, false) => format!("still running ({mode:?})"),
+        };
+        let text = format!(
+            "before crosvm (readahead of programs): {}\nAndroid booted: {}\nready (network): {}\nreadahead: {readahead}\nrecording: {}\n",
+            secs(self.before_crosvm),
+            self.booted.map_or_else(|| "?".to_owned(), secs),
+            secs(ready),
+            if self.recording { "yes" } else { "no" },
+        );
+        let _ = fs::write(self.vm_dir.join("last-boot.txt"), text);
+        if self.recording {
+            // crosvm writes its records at most once a second: give it time.
+            thread::sleep(Duration::from_secs(3));
+            // A little past "ready": what the home screen reads right after.
+            let _ = readahead::finish_recording(&self.vm_dir, &self.image_dir, ready + Duration::from_secs(5));
         }
     }
 }

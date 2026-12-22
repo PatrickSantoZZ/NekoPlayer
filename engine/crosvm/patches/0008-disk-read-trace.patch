@@ -1,0 +1,203 @@
+Boot readahead support for NekoPlayer.
+
+Disk read trace: with CROSVM_DISK_TRACE=<folder> every virtio-blk disk writes
+<folder>\<image name>.reads, one line per guest read ("<ms since start> <offset>
+<length>"), for CROSVM_DISK_TRACE_SECS seconds (default 180). Off without the
+variable.
+
+Locked writable disks (Windows) allow other readers (FILE_SHARE_READ instead of
+no sharing): NekoPlayer reads the parts the boot needs into the file cache while
+the guest boots. A second writer is still refused.
+
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index fc7b11d..2247c00 100644
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -223,6 +223,8 @@ struct DiskState {
+     /// A DiskState is owned by each worker's executor and cannot be shared by workers, thus
+     /// `worker_shared_state` holds the state shared by workers in Arc.
+     worker_shared_state: Arc<AsyncRwLock<WorkerSharedState>>,
++    /// NekoPlayer: where the guest reads, see `read_trace`.
++    read_trace: Option<Arc<crate::read_trace::ReadTrace>>,
+ }
+ 
+ /// Disk state which can be modified by other worker threads
+@@ -671,6 +673,7 @@ pub struct BlockAsync {
+     pci_address: Option<PciAddress>,
+     dontcache_read: bool,
+     dontcache_write: bool,
++    read_trace: Option<Arc<crate::read_trace::ReadTrace>>,
+ }
+ 
+ impl BlockAsync {
+@@ -790,6 +793,7 @@ impl BlockAsync {
+             pci_address: disk_option.pci_address,
+             dontcache_read,
+             dontcache_write,
++            read_trace: crate::read_trace::ReadTrace::from_env(&disk_option.path),
+         })
+     }
+ 
+@@ -877,6 +881,9 @@ impl BlockAsync {
+                     .checked_shl(u32::from(SECTOR_SHIFT))
+                     .ok_or(ExecuteError::OutOfRange)?;
+                 check_range(offset, data_len as u64, disk_size)?;
++                if let Some(trace) = &disk_state.read_trace {
++                    trace.record(offset, data_len);
++                }
+                 let disk_image = &disk_state.disk_image;
+                 writer
+                     .write_all_from_at_fut(
+@@ -1075,6 +1082,7 @@ impl BlockAsync {
+         let sparse = self.sparse;
+         let id = self.id;
+         let worker_shared_state = self.shared_state.clone();
++        let read_trace = self.read_trace.clone();
+ 
+         let (worker_tx, worker_rx) = mpsc::unbounded();
+         let worker_thread = WorkerThread::start("virtio_blk", move |kill_evt| {
+@@ -1094,6 +1102,7 @@ impl BlockAsync {
+                 dontcache_read,
+                 dontcache_write,
+                 worker_shared_state,
++                read_trace,
+             }));
+ 
+             if let Err(err_string) = ex
+@@ -1520,6 +1529,7 @@ mod tests {
+             worker_shared_state: Arc::new(AsyncRwLock::new(WorkerSharedState {
+                 disk_size: Arc::new(AtomicU64::new(disk_size)),
+             })),
++            read_trace: None,
+         }
+     }
+ 
+diff --git a/devices/device_virtio_block/src/lib.rs b/devices/device_virtio_block/src/lib.rs
+index 7ce5757..25de9ea 100644
+--- a/devices/device_virtio_block/src/lib.rs
++++ b/devices/device_virtio_block/src/lib.rs
+@@ -21,6 +21,7 @@ use vm_control::AnyControlTube;
+ 
+ pub mod asynchronous;
+ mod interrupt_coalescer;
++mod read_trace;
+ pub mod sys;
+ pub mod vhost_user;
+ 
+diff --git a/devices/device_virtio_block/src/read_trace.rs b/devices/device_virtio_block/src/read_trace.rs
+new file mode 100644
+index 0000000..e2254aa
+--- /dev/null
++++ b/devices/device_virtio_block/src/read_trace.rs
+@@ -0,0 +1,94 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Records where the guest reads a disk image, for the host to read the same
++//! places ahead of the next boot (a cold boot from a hard disk otherwise waits
++//! on thousands of scattered reads).
++//!
++//! Switched on by `CROSVM_DISK_TRACE=<folder>`: every disk writes
++//! `<folder>\<image file name>.reads`, one line per guest read,
++//! "<ms since start> <byte offset> <length>", for `CROSVM_DISK_TRACE_SECS`
++//! seconds (default 180), then stops.
++
++use std::fs::File;
++use std::io::BufWriter;
++use std::io::Write;
++use std::path::Path;
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::sync::Mutex;
++use std::time::Duration;
++use std::time::Instant;
++
++const DEFAULT_SECS: u64 = 180;
++
++pub struct ReadTrace {
++    start: Instant,
++    until: Duration,
++    out: Mutex<Option<Writer>>,
++}
++
++struct Writer {
++    file: BufWriter<File>,
++    /// Second (since start) of the last flush: flushed at most once a second,
++    /// so the host can read the file while the guest still runs.
++    flushed_at: u64,
++}
++
++impl ReadTrace {
++    /// A trace for the disk image `image`, if tracing is switched on.
++    pub fn from_env(image: &Path) -> Option<Arc<ReadTrace>> {
++        let dir = PathBuf::from(std::env::var_os("CROSVM_DISK_TRACE")?);
++        let name = image.file_name()?;
++        let mut path = dir.join(name);
++        path.as_mut_os_string().push(".reads");
++        let secs = std::env::var("CROSVM_DISK_TRACE_SECS")
++            .ok()
++            .and_then(|s| s.parse().ok())
++            .unwrap_or(DEFAULT_SECS);
++        let file = match File::create(&path) {
++            Ok(f) => f,
++            Err(e) => {
++                base::warn!("disk read trace {}: {e}", path.display());
++                return None;
++            }
++        };
++        Some(Arc::new(ReadTrace {
++            start: Instant::now(),
++            until: Duration::from_secs(secs),
++            out: Mutex::new(Some(Writer {
++                file: BufWriter::with_capacity(64 * 1024, file),
++                flushed_at: 0,
++            })),
++        }))
++    }
++
++    /// The guest reads `len` bytes at `offset`.
++    pub fn record(&self, offset: u64, len: usize) {
++        let elapsed = self.start.elapsed();
++        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
++        if elapsed > self.until {
++            // Time is up: write the rest and close the file.
++            if let Some(mut writer) = out.take() {
++                let _ = writer.file.flush();
++            }
++            return;
++        }
++        let Some(writer) = out.as_mut() else { return };
++        let _ = writeln!(writer.file, "{} {offset} {len}", elapsed.as_millis());
++        let second = elapsed.as_secs();
++        if second != writer.flushed_at {
++            writer.flushed_at = second;
++            let _ = writer.file.flush();
++        }
++    }
++}
++
++impl Drop for ReadTrace {
++    fn drop(&mut self) {
++        if let Some(mut writer) = self.out.lock().unwrap_or_else(|e| e.into_inner()).take() {
++            let _ = writer.file.flush();
++        }
++    }
++}
+diff --git a/disk/src/sys/windows.rs b/disk/src/sys/windows.rs
+index 0a4d7a8..2adad95 100644
+--- a/disk/src/sys/windows.rs
++++ b/disk/src/sys/windows.rs
+@@ -36,8 +36,10 @@ pub fn open_raw_disk_image(params: &DiskFileParams) -> Result<File> {
+             // Shared read-only file access.
+             options.share_mode(FILE_SHARE_READ);
+         } else {
+-            // Exclusive file access.
+-            options.share_mode(0);
++            // Exclusive write access. Others may read (NekoPlayer reads the parts the
++            // boot needs into the file cache ahead of the guest); a second writer is
++            // still refused.
++            options.share_mode(FILE_SHARE_READ);
+         }
+     }
+ 
