@@ -65,3 +65,5 @@ by Google's ARM translation (`libndk_translation`), see the roadmap.
 | 2026-12-22 | Prefetch thread in Windows' background mode | starved next to the guest: 3 MB/s, game start 92.7 s |
 | 2026-12-22 | Own physical core per vCPU (`--cpu-affinity`) | no FPS gain within run-to-run spread, no effect on boot |
 | 2026-12-22 | No power throttling for crosvm, 0.5 ms timer granted | boot 26 s → 55–61 s |
+| 2026-12-22 | App read-ahead in time sections (0–20 s, 20–50 s, 50–120 s) and through gaps < 1 MB | game start 64.0 s (vs 47.7 s): the first section crawled at 3.5 MB/s while Android booted |
+| 2026-12-22 | Same, but sent only after Android booted | game start 61.3 s: 1.9 MB/s, Android's own post-boot reads (Play services, Play Store) keep the hard disk busy |

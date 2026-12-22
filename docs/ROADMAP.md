@@ -112,9 +112,12 @@ settings and controls are built once, on the engine that stays.
   - App read-ahead ✅ (0.1.3): what a game reads in the first two minutes after
     its start is recorded the first time and read ahead the next times, and
     after a boot for the game played last. Azur Lane start 74–88 s → 48 s.
-    Next: read it in time order (first 20 s, then 20–50 s, then the rest) and
-    through small gaps, so it is finished before the game needs it (20 s when
-    it is).
+    When it is finished before the game starts, the start takes 20 s instead
+    of 48 s, but on a hard disk it only runs fast while Android itself reads
+    nothing: next to Android's own reads it crawls (2–4 MB/s), however it is
+    split or timed (see benchmarks). Open idea: read the game's first part into
+    Windows' cache before Android starts, and let crosvm copy it into its own
+    cache before Android's first write empties Windows' cache.
   - Priority ✅ (0.1.3): Android runs above normal, also on the graphics card,
     and Windows no longer throttles it while another game is in front.
 
