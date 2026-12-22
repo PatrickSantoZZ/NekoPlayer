@@ -81,7 +81,7 @@
 - **Games with strict anti-cheat or Play Integrity checks are not
   supported**, and NekoPlayer does not try to get around those checks.
 
-What comes next is in the [roadmap](docs/ROADMAP.md).
+What comes next is in the [roadmap](docs/ROADMAP.md); all speed measurements, with method and versions, are in the [benchmarks](docs/BENCHMARKS.md).
 
 ## Principles
 

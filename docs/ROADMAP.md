@@ -13,6 +13,8 @@ reference game. Each run measured map 14-4, 60 FPS in-game, with 4 cores and
 | Android 17 (Google ARM translation) | 61.8 | 44.8 |
 | BlueStacks 5 (Android 9, licensed Intel libhoudini) | 61.1 | 56.2 |
 
+All measurements since then, with method and versions: [benchmarks](BENCHMARKS.md).
+
 What we learned:
 
 - Google's x86_64 system images include ARM translation (`arm64-v8a` only)
@@ -61,7 +63,9 @@ settings and controls are built once, on the engine that stays.
   new instances get a 512 GB limit but take only what Android stores (a fresh
   instance about 2.5 GB). Space freed in Android goes back to Windows: NekoPlayer
   asks Android for a trim 2 minutes after the start and then every 10 minutes
-  (`sm fstrim`, no root). The limit of an existing instance cannot grow:
+  (`sm fstrim`, no root); since 0.1.3 crosvm keeps the freed ranges and gives
+  them back when Android shuts down (from 1 GB on), because giving space back
+  makes Windows drop its whole cache of the disk file. The limit of an existing instance cannot grow:
   Android encrypts the whole file system, so Windows cannot resize it, and
   Android has no root to do it itself.
 - **Preinstalled apps:** a settings list to switch Google's preinstalled apps
@@ -95,6 +99,24 @@ settings and controls are built once, on the engine that stays.
 - **Discord bridge** ✅ (setting, off by default): Discord shows "NekoPlayer"
   and the game in the foreground, through NekoPlayer's own Discord app.
   Modded games show only "Modded · N Mods", never mod names.
+- **Speed** (numbers in [benchmarks](BENCHMARKS.md)):
+  - Boot read-ahead ✅ (0.1.3): the parts of the disks Android reads while
+    booting are recorded once and read ahead in one sorted sweep at every
+    start. Cold start after a PC restart 101 s → 27–29 s; Wi-Fi is connected
+    right after the boot.
+  - Disk read cache ✅ (0.1.3): Windows drops its cache of a sparse disk file on
+    every write, so crosvm keeps its own read cache (1/16 of the PC's memory,
+    at most 4 GB), sends larger disk requests and no longer empties the cache
+    on discards. Far fewer "app isn't responding" stalls; games are no longer
+    killed while they start.
+  - App read-ahead ✅ (0.1.3): what a game reads in the first two minutes after
+    its start is recorded the first time and read ahead the next times, and
+    after a boot for the game played last. Azur Lane start 74–88 s → 48 s.
+    Next: read it in time order (first 20 s, then 20–50 s, then the rest) and
+    through small gaps, so it is finished before the game needs it (20 s when
+    it is).
+  - Priority ✅ (0.1.3): Android runs above normal, also on the graphics card,
+    and Windows no longer throttles it while another game is in front.
 
 ## Phase 3 – Own Android setup
 
@@ -148,13 +170,19 @@ Quick start through snapshots is not planned: too much work for what it saves.
 - **Own ARM translation.** Azur Lane and most games ship ARM64 code only, so
   they run through Google's ARM translation (`libndk_translation`). In battle
   this is the main gap to BlueStacks, which uses Intel's licensed libhoudini
-  (measured 2026-12-13, map 14-4: NekoPlayer ~44–46 FPS, BlueStacks 56.2).
-  Writing our own translator from scratch is allowed; copying or taking apart
-  libhoudini is not. Two hurdles: a translator faster than Google's or Intel's
-  is a multi-year effort, and Android picks its translator through a read-only
-  system property (`ro.dalvik.vm.native.bridge`), which only a changed system
-  image can switch — that would lose the Google Play image. Revisit if an open
-  translator faster than Google's appears.
+  (map 14-4: NekoPlayer 42–46 FPS, BlueStacks 56.2; host-side levers such as
+  own cores per vCPU or a finer timer did not change it, see
+  [benchmarks](BENCHMARKS.md)). Writing our own translator is allowed; copying
+  or taking apart libhoudini is not. A full translator faster than Google's or
+  Intel's is a multi-year effort. A narrower idea: translate one game library
+  (Unity's `libil2cpp.so`, where the game logic lives) ahead of time into x86-64,
+  like Apple's Rosetta 2, locally on the player's PC and again after each game
+  update. It could be loaded without root and without touching the verified
+  system image: NekoPlayer builds Android's boot ramdisk itself and could put
+  its library over Google's file there early in the boot. Still months of work.
+  Using third-party copies of libhoudini (e.g. extracted from Chromebook or
+  Google Play Games images) is not an option: unlicensed, and the newer ones
+  only run after patching Intel's code.
 
 ## Not planned
 

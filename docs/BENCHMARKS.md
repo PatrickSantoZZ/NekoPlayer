@@ -1,0 +1,67 @@
+# NekoPlayer benchmarks
+
+Every measurement we take goes here: what was measured, how, on which
+version, and what came out. Results that did not help are kept too, so
+nobody has to try the same thing again.
+
+## How we measure
+
+- **Test PC:** AMD Ryzen 7 5800X (8 cores / 16 threads), NVIDIA RTX 5060 Ti,
+  64 GB RAM, Windows 11. NekoPlayer and its instance on a SATA hard disk
+  (Toshiba DT01ACA100), on purpose: BlueStacks ran on the same disk.
+- **Reference game:** Azur Lane, map 14-4, 60 FPS set in the game.
+- **Battle FPS:** 6 minutes of normal play, frames counted by Android's
+  SurfaceFlinger once per second (`examples/adbd_record`, the same numbers as
+  the performance overlay; the overlay itself is off). Loading screens and
+  transitions are part of every recording, so they pull all averages down a
+  little in the same way.
+- **Boot:** from crosvm's start until Android reports "boot completed"
+  (`vm\last-boot.txt`, `examples/boot_time`). "Cold" means Windows' file cache
+  was emptied first, as after a PC restart.
+- **Game start:** from Azur Lane's process start until Unity's first status
+  line in Android's log (`SystemInfo CPU = ...`), measured with
+  `examples/startup_probe`.
+
+## Battle FPS, map 14-4
+
+| Date | Setup | Avg | Median | Worst 10 % | Worst 5 % |
+|---|---|---|---|---|---|
+| 2026-12-11 | Google's Android Emulator, Android 14 | ~30 | | | |
+| 2026-12-11 | Google's Android Emulator, Android 16 | 46.6 | | | |
+| 2026-12-11 | Google's Android Emulator, Android 17 | 44.8 | | | |
+| 2026-12-12 | **BlueStacks 5** (Android 9, licensed Intel libhoudini) | **56.2** | | | |
+| 2026-12-13 | NekoPlayer own engine (crosvm), Android 17, OpenGL, 4 cores / 5 GB | 44.0 | 46 | | |
+| 2026-12-13 | same, Vulkan (ANGLE) | 46.2 | 49 | | |
+| 2026-12-22 | **NekoPlayer 0.1.3**, OpenGL, 4 cores / 5 GB | **42.6** | 42.1 | 30.1 | 25.4 |
+| 2026-12-22 | 0.1.3 + own cores per vCPU + 0.5 ms timer (experiment, dropped) | 44.3 | 44.8 | 31.0 | 24.6 |
+
+One recording per row; runs of the same setup differ by about 2 FPS, because
+no two battles play out the same. In battle Azur Lane's main thread is bound
+by Google's ARM translation (`libndk_translation`), see the roadmap.
+
+## Boot (Android 17, Azur Lane installed, hard disk)
+
+| Date | Version | Cold | Warm |
+|---|---|---|---|
+| 2026-12-22 | before boot read-ahead | 101 s (ready with Wi-Fi: 104 s) | ~23 s |
+| 2026-12-22 | 0.1.3 (boot read-ahead, Wi-Fi fix) | 27–29 s | 17–27 s (ready: +1 s) |
+
+## Game start (Azur Lane, process start → Unity's first status line)
+
+| Date | Setup | Time | Killed by Android |
+|---|---|---|---|
+| 2026-12-22 | before the disk fixes | 74–88 s | 3 of 6 starts ("failed to complete startup") |
+| 2026-12-22 | disk read cache, larger requests, no cache-emptying discards | 60.6 s | no |
+| 2026-12-22 | **0.1.3** (+ app read-ahead after the boot) | **47.7 s** | no |
+| 2026-12-22 | app read-ahead already finished when the game starts (seen by chance) | 20.2 s | no |
+
+## Tried and dropped
+
+| Date | What | Result |
+|---|---|---|
+| 2026-12-13 | Real-time priority for the vCPUs (MMCSS) | 45.0 FPS vs 44.0 / 46.3: no gain on an idle PC |
+| 2026-12-13 | gfxstream `GlDirectMem` | crashes crosvm once Azur Lane renders |
+| 2026-12-13 | DirectX renderer (ANGLE on D3D11) | crosvm crashes ~20 s after the start |
+| 2026-12-22 | Prefetch thread in Windows' background mode | starved next to the guest: 3 MB/s, game start 92.7 s |
+| 2026-12-22 | Own physical core per vCPU (`--cpu-affinity`) | no FPS gain within run-to-run spread, no effect on boot |
+| 2026-12-22 | No power throttling for crosvm, 0.5 ms timer granted | boot 26 s → 55–61 s |
