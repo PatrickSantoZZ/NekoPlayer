@@ -27,6 +27,8 @@ fn main() -> eframe::Result {
     // A read-only folder (e.g. inside Program Files) is reported in the UI instead of crashing.
     let storage_error = layout.ensure().err();
     keep_crash_logs(layout.logs());
+    // Windows must not slow the player down while a game is in front.
+    neko_engine::vm::unthrottle_self();
     let settings: Settings = if storage_error.is_none() { store::load(&layout.settings_file()) } else { Settings::default() };
 
     let mut viewport = egui::ViewportBuilder::default()

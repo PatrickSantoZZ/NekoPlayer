@@ -188,6 +188,10 @@ pub struct NekoApp {
     /// The "Import from BlueStacks" window; the import keeps running when it is closed.
     import_open: bool,
     import: Option<crate::import::Import>,
+    /// "Quit NekoPlayer?" is shown (X, Alt+F4, taskbar); nobody closes it by accident.
+    close_confirm_open: bool,
+    /// The user confirmed (or Android has ended): the next close request goes through.
+    close_confirmed: bool,
     /// First-start assistant, while Google's parts are missing.
     setup: Option<crate::setup::Setup>,
     /// Volume slider shown under the volume button in the sidebar.
@@ -294,6 +298,8 @@ impl NekoApp {
             settings_page: SettingsPage::Preferences,
             location_open: false,
             import_open: false,
+            close_confirm_open: false,
+            close_confirmed: false,
             import: None,
             setup: None,
             volume_open: false,
@@ -433,6 +439,7 @@ impl NekoApp {
         }
         // Android has ended (closed or crashed): close the player as well.
         if was_running && *self.engine.state() == EngineState::Stopped {
+            self.close_confirmed = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         // Files dropped onto the window: install APKs, copy everything else.
@@ -505,13 +512,24 @@ impl NekoApp {
         }
     }
 
+    /// One of our dialogs or menus is open: the Android window (always on top
+    /// of the player's own drawing) must step aside.
+    #[cfg(windows)]
+    fn dialog_open(&self, ctx: &egui::Context) -> bool {
+        self.settings_open
+            || self.location_open
+            || self.import_open
+            || self.close_confirm_open
+            || egui::Popup::is_any_open(ctx)
+    }
+
     /// Moves the Android window over the screen area, or hides it while one of
     /// our dialogs or menus would be underneath it.
     fn place_android(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         {
             use crate::engine_host::PixelRect;
-            let covered = self.settings_open || self.location_open || self.import_open || egui::Popup::is_any_open(ctx);
+            let covered = self.dialog_open(ctx);
             let (inner, outer, minimized) =
                 ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect, i.viewport().minimized.unwrap_or(false)));
             let ppp = ctx.pixels_per_point();
@@ -629,7 +647,7 @@ impl NekoApp {
                     self.snap_to_aspect = true;
                 }
                 if icon_button(ui, Icon::Close, &self.tr("title-close"), button, CLOSE_HOVER).clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.close_confirm_open = true;
                 }
                 let (max_icon, max_key) = if maximized {
                     (Icon::Restore, "title-restore")
@@ -722,7 +740,7 @@ impl NekoApp {
         self.engine.set_stats(self.perf_open);
         #[cfg(windows)]
         {
-            let covered = self.settings_open || self.location_open || self.import_open || egui::Popup::is_any_open(ctx);
+            let covered = self.dialog_open(ctx);
             let visible = self.perf_open && !covered && self.engine.is_running();
             let window = ctx.input(|i| i.viewport().inner_rect);
             let (Some(overlay), Some(follow)) = (self.perf_overlay.as_mut(), self.follow.as_ref()) else { return };
@@ -1334,6 +1352,44 @@ impl NekoApp {
         }
     }
 
+    // -------------------------------------------------------------------- close
+
+    /// Every way of closing (X, Alt+F4, taskbar) asks first; Esc or a click
+    /// beside the dialog keeps NekoPlayer open.
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            // Closed from the taskbar while minimized: the question must be seen.
+            if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.close_confirm_open = true;
+        }
+        if !self.close_confirm_open {
+            return;
+        }
+        let (mut quit, mut cancel) = (false, false);
+        let response = egui::Modal::new(Id::unique("close-confirm")).frame(dialog_frame()).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading(self.tr("close-confirm-title"));
+            ui.add_space(4.0);
+            ui.label(self.tr("close-confirm-text"));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                quit = ui.button(self.tr("close-confirm-quit")).clicked();
+                cancel = ui.button(self.tr("close-confirm-cancel")).clicked();
+            });
+        });
+        if quit {
+            self.close_confirmed = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if quit || cancel || response.should_close() {
+            self.close_confirm_open = false;
+        }
+    }
+
     // ------------------------------------------------------- BlueStacks import
 
     /// Opens the import window; looks for BlueStacks unless an import is running.
@@ -1513,6 +1569,7 @@ impl eframe::App for NekoApp {
         self.settings_dialog(&ctx);
         self.location_dialog(&ctx);
         self.import_dialog(&ctx);
+        self.close_dialog(&ctx);
         self.toast(&ctx);
         self.place_android(&ctx);
         self.show_perf_overlay(&ctx);
@@ -1815,6 +1872,24 @@ mod ui_tests {
         assert!(!harness.state().settings_open, "☰ must open the dropdown, not the settings");
         harness.get_by_label("Oben anpinnen");
         harness.get_by_label("Fenstergröße sperren");
+    }
+
+    #[test]
+    fn close_button_asks_first() {
+        let (mut harness, _) = harness("close");
+        harness.get_by_label("Schließen").click();
+        harness.run();
+        assert!(harness.state().close_confirm_open, "X must ask before closing");
+        assert!(!harness.state().close_confirmed);
+        harness.get_by_label("Abbrechen").click();
+        harness.run();
+        assert!(!harness.state().close_confirm_open);
+        assert!(!harness.state().close_confirmed, "cancel keeps NekoPlayer open");
+        harness.get_by_label("Schließen").click();
+        harness.run();
+        harness.get_by_label("Beenden").click();
+        harness.run();
+        assert!(harness.state().close_confirmed, "quit closes NekoPlayer");
     }
 
     #[test]

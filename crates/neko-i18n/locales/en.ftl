@@ -10,6 +10,10 @@ title-minimize = Minimize
 title-maximize = Maximize
 title-restore = Restore
 title-close = Close
+close-confirm-title = Quit NekoPlayer?
+close-confirm-text = Android will be shut down.
+close-confirm-quit = Quit
+close-confirm-cancel = Cancel
 sidebar-collapse = Collapse sidebar
 sidebar-expand = Expand sidebar
 

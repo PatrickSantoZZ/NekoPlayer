@@ -13,6 +13,7 @@ mod adbd;
 pub mod bundle;
 mod agent;
 mod bootconfig;
+mod boost;
 mod disks;
 mod foreground;
 mod modem;
@@ -35,6 +36,7 @@ pub use adb_access::ADB_ACCESS_PORT;
 pub use adbd::{AdbKey, Adbd, AdbdLink, StreamReader};
 pub(crate) use adbd::safe_path as safe_shell_path;
 pub use agent::Agent;
+pub use boost::unthrottle_self;
 use modem::Modem;
 pub use foreground::{Foreground, ForegroundWatcher};
 pub use stats::{GuestStats, StatsSampler};
@@ -146,6 +148,8 @@ pub struct Vm {
     child: Child,
     agent: Agent,
     _modem: Modem,
+    /// Keeps crosvm's processes at a higher priority (see `boost`).
+    _boost: boost::Booster,
     /// Private line to Android's helper service (volume, APKs, files, shutdown).
     adbd: Option<std::sync::Arc<AdbdLink>>,
     log: PathBuf,
@@ -286,10 +290,13 @@ impl Vm {
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let child = command.spawn()?;
+        let boost_log = verbose.then(|| layout.logs().join(format!("{instance_id}-priority.log")));
+        let boost = boost::Booster::start(child.id(), spec.priority, boost_log);
         Ok(Self {
             child,
             agent,
             _modem: modem,
+            _boost: boost,
             adbd,
             log,
             logcat,

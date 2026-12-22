@@ -62,11 +62,13 @@ pub enum ArmTranslation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
-    /// Normal priority: Android shares the PC fairly with other programs.
+    /// crosvm runs "above normal" and unthrottled, also on the graphics card,
+    /// so a game beside it does not make Android stutter (see `vm::boost`).
     #[default]
     Balanced,
-    /// Android's virtual CPUs run at real-time priority (Windows' multimedia
-    /// scheduler): other programs wait when Android needs the CPU.
+    /// As Balanced, plus: Android's virtual CPUs run at real-time priority
+    /// (Windows' multimedia scheduler) and crosvm gets high priority on the
+    /// graphics card: other programs wait when Android needs the PC.
     Game,
 }
 
