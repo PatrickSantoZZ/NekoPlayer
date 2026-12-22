@@ -1,0 +1,326 @@
+Prefetch requests from the host into the chunk cache (CROSVM_DISK_CONTROL).
+
+With CROSVM_DISK_CONTROL=<folder>, a disk with a chunk cache watches for
+<folder>\<image name>.prefetch ("<offset> <length>" lines: what an app read
+when it started before, recorded by NekoPlayer) and reads those chunks into
+its cache, sorted, in runs of up to 4 MiB, at normal priority (NekoPlayer
+asks right after its boot read-ahead). Writes during a fetch make the cache drop the
+chunk, as for guest reads. Done: <image name>.prefetched ("<bytes> <ms>").
+The read trace stops at CROSVM_DISK_TRACE_MAX_MB (default 256).
+
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index 163bec1..f36f88c 100644
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index 163bec1..f36f88c 100644
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -927,6 +927,11 @@ impl BlockAsync {
+             }
+         }
+ 
++        let chunk_cache = chunk_cache_from_env(read_only);
++        if let Some(cache) = &chunk_cache {
++            crate::prefetch::spawn_from_env(&disk_option.path, cache.clone(), cache.capacity_bytes());
++        }
++
+         Ok(BlockAsync {
+             disk_image: Some(disk_image),
+             disk_size,
+@@ -953,7 +958,7 @@ impl BlockAsync {
+             // Only on Windows, where punching a hole empties the file cache.
+             deferred_discards: (cfg!(windows) && sparse && !read_only)
+                 .then(|| Arc::new(crate::deferred_discard::DeferredDiscards::default())),
+-            chunk_cache: chunk_cache_from_env(read_only),
++            chunk_cache,
+         })
+     }
+ 
+diff --git a/devices/device_virtio_block/src/chunk_cache.rs b/devices/device_virtio_block/src/chunk_cache.rs
+index 29ead74..20b6ff7 100644
+--- a/devices/device_virtio_block/src/chunk_cache.rs
++++ b/devices/device_virtio_block/src/chunk_cache.rs
+@@ -59,6 +59,10 @@ impl ChunkCache {
+         self.chunk_size
+     }
+ 
++    pub fn capacity_bytes(&self) -> u64 {
++        self.capacity as u64 * self.chunk_size
++    }
++
+     /// Indices of the chunks covering `[offset, offset + len)`.
+     pub fn chunks_of(&self, offset: u64, len: u64) -> std::ops::Range<u64> {
+         if len == 0 {
+@@ -94,6 +98,11 @@ impl ChunkCache {
+         }
+     }
+ 
++    /// Chunk `index` is cached (no effect on use order or counters).
++    pub fn contains(&self, index: u64) -> bool {
++        self.lock().chunks.contains_key(&index)
++    }
++
+     /// Starts fetching chunk `index`; false if another fetch of it is running
+     /// (then this one must not keep its result).
+     pub fn begin_fetch(&self, index: u64) -> bool {
+diff --git a/devices/device_virtio_block/src/lib.rs b/devices/device_virtio_block/src/lib.rs
+index b399cde..1978ddc 100644
+--- a/devices/device_virtio_block/src/lib.rs
++++ b/devices/device_virtio_block/src/lib.rs
+@@ -23,6 +23,7 @@ pub mod asynchronous;
+ mod chunk_cache;
+ mod deferred_discard;
+ mod interrupt_coalescer;
++mod prefetch;
+ mod read_trace;
+ pub mod sys;
+ pub mod vhost_user;
+diff --git a/devices/device_virtio_block/src/prefetch.rs b/devices/device_virtio_block/src/prefetch.rs
+new file mode 100644
+index 0000000..549556d
+--- /dev/null
++++ b/devices/device_virtio_block/src/prefetch.rs
+@@ -0,0 +1,179 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Prefetch requests from the host into the chunk cache (NekoPlayer).
++//!
++//! With `CROSVM_DISK_CONTROL=<folder>` a disk with a chunk cache watches for
++//! `<folder>\<image name>.prefetch`: lines "<offset> <length>" of the disk that
++//! the guest is about to read (NekoPlayer records them per app: what an app
++//! read the first time it started). The disk reads those chunks into its cache,
++//! sorted by offset and in runs of up to 4 MiB (NekoPlayer asks right after
++//! its boot read-ahead, so this mostly runs while Android boots).
++//! When done it writes `<image name>.prefetched` ("<bytes> <milliseconds>").
++//!
++//! Chunks are fetched like guest reads (`begin_fetch`/`end_fetch`): a write
++//! that touches a chunk while it is being read makes the cache drop it.
++
++use std::fs;
++use std::fs::File;
++use std::io::Read;
++use std::io::Seek;
++use std::io::SeekFrom;
++use std::path::Path;
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::thread;
++use std::time::Duration;
++use std::time::Instant;
++
++use crate::chunk_cache::ChunkCache;
++
++/// Longest run of chunks read at once.
++const MAX_RUN: u64 = 4 << 20;
++/// Prefetch at most this share of the cache (the rest stays for the guest).
++const CACHE_SHARE: (u64, u64) = (3, 4);
++const POLL: Duration = Duration::from_millis(500);
++
++/// Watches for prefetch requests for `image` if `CROSVM_DISK_CONTROL` is set.
++pub fn spawn_from_env(image: &Path, cache: Arc<ChunkCache>, capacity_bytes: u64) {
++    let Some(dir) = std::env::var_os("CROSVM_DISK_CONTROL").map(PathBuf::from) else {
++        return;
++    };
++    let Some(name) = image.file_name().map(|n| n.to_string_lossy().into_owned()) else {
++        return;
++    };
++    let image = image.to_path_buf();
++    let _ = thread::Builder::new()
++        .name(format!("prefetch-{name}"))
++        .spawn(move || {
++            // Normal priority on purpose: in Windows' background mode the disk
++            // scheduler starved this thread next to the guest (3 MB/s measured).
++            let request = dir.join(format!("{name}.prefetch"));
++            let working = dir.join(format!("{name}.prefetching"));
++            let done = dir.join(format!("{name}.prefetched"));
++            loop {
++                thread::sleep(POLL);
++                if fs::rename(&request, &working).is_err() {
++                    continue;
++                }
++                let ranges = fs::read_to_string(&working)
++                    .map(|t| parse(&t))
++                    .unwrap_or_default();
++                let started = Instant::now();
++                let budget = capacity_bytes / CACHE_SHARE.1 * CACHE_SHARE.0;
++                let bytes = prefetch(&image, &cache, &ranges, budget).unwrap_or_else(|e| {
++                    base::warn!("prefetch of {name}: {e}");
++                    0
++                });
++                let ms = started.elapsed().as_millis();
++                base::info!("prefetched {} MiB of {name} in {ms} ms", bytes >> 20);
++                let _ = fs::remove_file(&working);
++                let _ = fs::write(&done, format!("{bytes} {ms}\n"));
++            }
++        });
++}
++
++/// "<offset> <length>" lines; anything else is skipped.
++fn parse(text: &str) -> Vec<(u64, u64)> {
++    text.lines()
++        .filter_map(|line| {
++            let (o, l) = line.trim().split_once(' ')?;
++            Some((o.parse().ok()?, l.trim().parse().ok()?))
++        })
++        .collect()
++}
++
++/// The chunk indices covering `ranges`, sorted and without repeats.
++fn chunk_indices(cache: &ChunkCache, ranges: &[(u64, u64)]) -> Vec<u64> {
++    let mut indices: Vec<u64> = ranges
++        .iter()
++        .flat_map(|&(offset, len)| cache.chunks_of(offset, len))
++        .collect();
++    indices.sort_unstable();
++    indices.dedup();
++    indices
++}
++
++/// Reads the chunks of `ranges` that are not cached yet; returns the bytes read.
++fn prefetch(image: &Path, cache: &ChunkCache, ranges: &[(u64, u64)], budget: u64) -> std::io::Result<u64> {
++    let mut file = File::open(image)?;
++    let file_len = file.metadata()?.len();
++    let chunk = cache.chunk_size();
++    let max_run = (MAX_RUN / chunk).max(1);
++    let indices = chunk_indices(cache, ranges);
++    let mut read = 0u64;
++    let mut i = 0;
++    while i < indices.len() && read < budget {
++        // A run of consecutive chunks that are neither cached nor being fetched.
++        let first = indices[i];
++        let mut run: Vec<u64> = Vec::new();
++        while i < indices.len()
++            && indices[i] == first + run.len() as u64
++            && (run.len() as u64) < max_run
++        {
++            let index = indices[i];
++            i += 1;
++            if index * chunk >= file_len || cache.contains(index) || !cache.begin_fetch(index) {
++                break;
++            }
++            run.push(index);
++        }
++        if run.is_empty() {
++            continue;
++        }
++        let start = first * chunk;
++        let len = (run.len() as u64 * chunk).min(file_len - start) as usize;
++        let mut buf = vec![0u8; len];
++        let result = file.seek(SeekFrom::Start(start)).and_then(|_| file.read_exact(&mut buf));
++        if let Err(e) = result {
++            for &index in &run {
++                cache.abort_fetch(index);
++            }
++            return Err(e);
++        }
++        for (n, &index) in run.iter().enumerate() {
++            let from = n * chunk as usize;
++            let to = (from + chunk as usize).min(len);
++            cache.end_fetch(index, Arc::new(buf[from..to].to_vec()));
++        }
++        read += len as u64;
++    }
++    Ok(read)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_ranges() {
++        assert_eq!(parse("0 4096\nbad\n8192 100\n"), vec![(0, 4096), (8192, 100)]);
++    }
++
++    #[test]
++    fn chunks_are_sorted_and_unique() {
++        let cache = ChunkCache::new(4096, 1 << 20);
++        let indices = chunk_indices(&cache, &[(8192, 4096), (0, 8193), (4096, 10)]);
++        assert_eq!(indices, vec![0, 1, 2]);
++    }
++
++    #[test]
++    fn prefetch_fills_the_cache_with_the_right_bytes() {
++        let dir = std::env::temp_dir().join(format!("crosvm-prefetch-{}", std::process::id()));
++        let _ = fs::create_dir_all(&dir);
++        let path = dir.join("disk.img");
++        let data: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
++        fs::write(&path, &data).unwrap();
++        let cache = ChunkCache::new(4096, 1 << 20);
++        let read = prefetch(&path, &cache, &[(5000, 10), (20000, 9000)], u64::MAX).unwrap();
++        assert_eq!(read, 5 * 4096); // chunks 1, 4, 5, 6, 7
++        for index in [1u64, 4, 5, 6, 7] {
++            let chunk = cache.get(index).unwrap();
++            let at = (index * 4096) as usize;
++            assert_eq!(&chunk[..], &data[at..at + 4096]);
++        }
++        assert!(cache.get(0).is_none());
++        let _ = fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/devices/device_virtio_block/src/read_trace.rs b/devices/device_virtio_block/src/read_trace.rs
+index 6fc7148..8ce37d4 100644
+--- a/devices/device_virtio_block/src/read_trace.rs
++++ b/devices/device_virtio_block/src/read_trace.rs
+@@ -22,15 +22,20 @@ use std::time::Duration;
+ use std::time::Instant;
+ 
+ const DEFAULT_SECS: u64 = 180;
++/// A trace file stops growing at this size (`CROSVM_DISK_TRACE_MAX_MB`).
++const DEFAULT_MAX_MB: u64 = 256;
+ 
+ pub struct ReadTrace {
+     start: Instant,
+     until: Duration,
++    max_bytes: u64,
+     out: Mutex<Option<Writer>>,
+ }
+ 
+ struct Writer {
+     file: BufWriter<File>,
++    /// Bytes written so far.
++    written: u64,
+     /// Second (since start) of the last flush: flushed at most once a second,
+     /// so the host can read the file while the guest still runs.
+     flushed_at: u64,
+@@ -54,11 +59,17 @@ impl ReadTrace {
+                 return None;
+             }
+         };
++        let max_mb = std::env::var("CROSVM_DISK_TRACE_MAX_MB")
++            .ok()
++            .and_then(|s| s.parse().ok())
++            .unwrap_or(DEFAULT_MAX_MB);
+         Some(Arc::new(ReadTrace {
+             start: Instant::now(),
+             until: Duration::from_secs(secs),
++            max_bytes: max_mb << 20,
+             out: Mutex::new(Some(Writer {
+                 file: BufWriter::with_capacity(64 * 1024, file),
++                written: 0,
+                 flushed_at: 0,
+             })),
+         }))
+@@ -68,15 +79,18 @@ impl ReadTrace {
+     pub fn record(&self, offset: u64, len: usize) {
+         let elapsed = self.start.elapsed();
+         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+-        if elapsed > self.until {
+-            // Time is up: write the rest and close the file.
++        let full = out.as_ref().is_some_and(|w| w.written >= self.max_bytes);
++        if elapsed > self.until || full {
++            // Time is up or the file is full: write the rest and close it.
+             if let Some(mut writer) = out.take() {
+                 let _ = writer.file.flush();
+             }
+             return;
+         }
+         let Some(writer) = out.as_mut() else { return };
+-        let _ = writeln!(writer.file, "{} {offset} {len}", elapsed.as_millis());
++        let line = format!("{} {offset} {len}\n", elapsed.as_millis());
++        writer.written += line.len() as u64;
++        let _ = writer.file.write_all(line.as_bytes());
+         let second = elapsed.as_secs();
+         if second != writer.flushed_at {
+             writer.flushed_at = second;

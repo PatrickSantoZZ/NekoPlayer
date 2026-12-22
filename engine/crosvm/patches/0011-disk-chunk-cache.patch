@@ -1,0 +1,506 @@
+Read cache of large chunks for writable disks (CROSVM_DISK_CACHE_MB).
+
+Windows drops its whole file cache of a sparse file on every write, so the
+guest found nothing of its data disk cached and read it back from the hard
+disk, mostly one 4 KiB page per request (an app start: ~1 GiB in ~135,000
+requests, over 90 % directly following the previous one). With
+CROSVM_DISK_CACHE_MB set, crosvm keeps chunks of the disk (CROSVM_DISK_CACHE_CHUNK_KB,
+default 256) in its own memory: a missing chunk is read whole with one disk
+read, the next pages come from memory. Only reads are cached; every change
+(write, discard, write zeroes) drops the chunks it touches before and after,
+and a fetch that overlapped a change is not kept.
+
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index 11140a2..163bec1 100644
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -212,6 +212,112 @@ const ID_LEN: usize = 20;
+ /// in which case the \0 terminator is omitted.
+ type BlockId = [u8; ID_LEN];
+ 
++/// Reads up to this size go through the chunk cache; larger ones go straight
++/// to the disk (they are efficient already and would only push chunks out).
++const CACHED_READ_MAX: u64 = 2 << 20;
++
++/// The chunk cache, if `CROSVM_DISK_CACHE_MB` asks for one (writable disks only:
++/// Windows keeps read-only images cached by itself).
++fn chunk_cache_from_env(read_only: bool) -> Option<Arc<crate::chunk_cache::ChunkCache>> {
++    if read_only {
++        return None;
++    }
++    let mb: u64 = std::env::var("CROSVM_DISK_CACHE_MB").ok()?.parse().ok().filter(|&m| m > 0)?;
++    let chunk_kb: u64 = std::env::var("CROSVM_DISK_CACHE_CHUNK_KB")
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .unwrap_or(256);
++    info!("disk read cache: {mb} MiB in {chunk_kb} KiB chunks");
++    Some(Arc::new(crate::chunk_cache::ChunkCache::new(chunk_kb << 10, mb << 20)))
++}
++
++/// Drops the chunks of a change from the cache once the change is done (also
++/// when it fails half-way).
++struct InvalidateOnDrop<'a>(&'a crate::chunk_cache::ChunkCache, u64, u64);
++
++impl Drop for InvalidateOnDrop<'_> {
++    fn drop(&mut self) {
++        self.0.invalidate(self.1, self.2);
++    }
++}
++
++/// Serves a read through the chunk cache: missing chunks are fetched whole
++/// with one disk read each.
++async fn read_cached(
++    cache: &crate::chunk_cache::ChunkCache,
++    disk: &dyn AsyncDisk,
++    writer: &mut Writer,
++    offset: u64,
++    len: usize,
++    disk_size: u64,
++) -> disk::Result<()> {
++    let chunk_size = cache.chunk_size();
++    let end = offset + len as u64;
++    for index in cache.chunks_of(offset, len as u64) {
++        let chunk_start = index * chunk_size;
++        let data = match cache.get(index) {
++            Some(data) => data,
++            None => {
++                let (hits, misses, chunks) = cache.stats();
++                if misses % 4096 == 0 {
++                    info!("disk read cache: {hits} hits, {misses} misses, {chunks} chunks held");
++                }
++                let fetch_len = chunk_size.min(disk_size - chunk_start) as usize;
++                let keep = cache.begin_fetch(index);
++                match read_full(disk, chunk_start, fetch_len).await {
++                    Ok(data) => {
++                        let data = Arc::new(data);
++                        if keep {
++                            cache.end_fetch(index, data.clone());
++                        }
++                        data
++                    }
++                    Err(e) => {
++                        if keep {
++                            cache.abort_fetch(index);
++                        }
++                        return Err(e);
++                    }
++                }
++            }
++        };
++        let from = (offset.max(chunk_start) - chunk_start) as usize;
++        let to = (end.min(chunk_start + data.len() as u64) - chunk_start) as usize;
++        writer.write_all(&data[from..to]).map_err(disk::Error::ReadingData)?;
++    }
++    Ok(())
++}
++
++/// Reads `len` bytes at `offset` into a new buffer.
++async fn read_full(disk: &dyn AsyncDisk, offset: u64, len: usize) -> disk::Result<Vec<u8>> {
++    let buf = Arc::new(cros_async::VecIoWrapper::from(vec![0u8; len]));
++    let mut done = 0usize;
++    while done < len {
++        let regions = [cros_async::MemRegion {
++            offset: done as u64,
++            len: len - done,
++        }];
++        let n = disk
++            .read_to_mem(
++                offset + done as u64,
++                buf.clone(),
++                cros_async::MemRegionIter::new(&regions),
++                IoOptions { dontcache: false },
++            )
++            .await?;
++        if n == 0 {
++            return Err(disk::Error::ReadingData(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "disk image ended early",
++            )));
++        }
++        done += n;
++    }
++    Arc::try_unwrap(buf).map(Vec::from).map_err(|_| {
++        disk::Error::ReadingData(io::Error::other("read buffer still in use"))
++    })
++}
++
+ /// Writes zeroes as ordinary data (no hole punched: on Windows that empties the
+ /// cache of the whole file, see `deferred_discard`).
+ async fn write_zeroes_cached(disk: &dyn AsyncDisk, offset: u64, length: u64) -> disk::Result<()> {
+@@ -271,6 +377,8 @@ struct DiskState {
+     read_trace: Option<Arc<crate::read_trace::ReadTrace>>,
+     /// NekoPlayer (Windows): discards kept until the disk closes, see `deferred_discard`.
+     deferred_discards: Option<Arc<crate::deferred_discard::DeferredDiscards>>,
++    /// NekoPlayer (Windows): read cache of large chunks, see `chunk_cache`.
++    chunk_cache: Option<Arc<crate::chunk_cache::ChunkCache>>,
+ }
+ 
+ /// Disk state which can be modified by other worker threads
+@@ -721,6 +829,7 @@ pub struct BlockAsync {
+     dontcache_write: bool,
+     read_trace: Option<Arc<crate::read_trace::ReadTrace>>,
+     deferred_discards: Option<Arc<crate::deferred_discard::DeferredDiscards>>,
++    chunk_cache: Option<Arc<crate::chunk_cache::ChunkCache>>,
+ }
+ 
+ impl BlockAsync {
+@@ -844,6 +953,7 @@ impl BlockAsync {
+             // Only on Windows, where punching a hole empties the file cache.
+             deferred_discards: (cfg!(windows) && sparse && !read_only)
+                 .then(|| Arc::new(crate::deferred_discard::DeferredDiscards::default())),
++            chunk_cache: chunk_cache_from_env(read_only),
+         })
+     }
+ 
+@@ -934,6 +1044,19 @@ impl BlockAsync {
+                 if let Some(trace) = &disk_state.read_trace {
+                     trace.record(offset, data_len);
+                 }
++                if let Some(cache) = disk_state
++                    .chunk_cache
++                    .as_ref()
++                    .filter(|_| data_len as u64 <= CACHED_READ_MAX)
++                {
++                    return read_cached(cache, &*disk_state.disk_image, writer, offset, data_len, disk_size)
++                        .await
++                        .map_err(|desc_error| ExecuteError::ReadIo {
++                            length: data_len,
++                            sector,
++                            desc_error,
++                        });
++                }
+                 let disk_image = &disk_state.disk_image;
+                 writer
+                     .write_all_from_at_fut(
+@@ -963,8 +1086,11 @@ impl BlockAsync {
+                 if let Some(deferred) = &disk_state.deferred_discards {
+                     deferred.remove(offset, data_len as u64);
+                 }
++                if let Some(cache) = &disk_state.chunk_cache {
++                    cache.invalidate(offset, data_len as u64);
++                }
+                 let disk_image = &disk_state.disk_image;
+-                reader
++                let written = reader
+                     .read_exact_to_at_fut(
+                         &**disk_image,
+                         data_len,
+@@ -973,8 +1099,12 @@ impl BlockAsync {
+                             dontcache: disk_state.dontcache_write,
+                         },
+                     )
+-                    .await
+-                    .map_err(|desc_error| ExecuteError::WriteIo {
++                    .await;
++                // Again once written: a fetch that ran meanwhile may hold the old data.
++                if let Some(cache) = &disk_state.chunk_cache {
++                    cache.invalidate(offset, data_len as u64);
++                }
++                written.map_err(|desc_error| ExecuteError::WriteIo {
+                         length: data_len,
+                         sector,
+                         desc_error,
+@@ -1041,6 +1171,10 @@ impl BlockAsync {
+                     if let Some(trace) = &disk_state.read_trace {
+                         trace.note(if req_type == VIRTIO_BLK_T_DISCARD { 'D' } else { 'Z' }, offset, length);
+                     }
++                    if let Some(cache) = &disk_state.chunk_cache {
++                        cache.invalidate(offset, length);
++                    }
++                    let _invalidate_after = disk_state.chunk_cache.as_ref().map(|c| InvalidateOnDrop(c, offset, length));
+                     if let Some(deferred) = &disk_state.deferred_discards {
+                         // Windows: punching a hole empties the cache of the whole file;
+                         // see `deferred_discard`.
+@@ -1160,6 +1294,7 @@ impl BlockAsync {
+         let worker_shared_state = self.shared_state.clone();
+         let read_trace = self.read_trace.clone();
+         let deferred_discards = self.deferred_discards.clone();
++        let chunk_cache = self.chunk_cache.clone();
+ 
+         let (worker_tx, worker_rx) = mpsc::unbounded();
+         let worker_thread = WorkerThread::start("virtio_blk", move |kill_evt| {
+@@ -1181,11 +1316,16 @@ impl BlockAsync {
+                 worker_shared_state,
+                 read_trace,
+                 deferred_discards,
++                chunk_cache,
+             }));
+ 
+             if let Err(err_string) = ex
+                 .run_until(async {
+                     let r = run_worker(&ex, &disk_state, &async_control, worker_rx, kill_evt).await;
++                    if let Some(cache) = &disk_state.lock().await.chunk_cache {
++                        let (hits, misses, chunks) = cache.stats();
++                        info!("disk read cache: {hits} hits, {misses} misses, {chunks} chunks held");
++                    }
+                     punch_deferred_discards(&*disk_state.lock().await).await;
+                     // Flush any in-memory disk image state to file.
+                     if let Err(e) = disk_state.lock().await.disk_image.flush().await {
+@@ -1610,6 +1750,7 @@ mod tests {
+             })),
+             read_trace: None,
+             deferred_discards: None,
++            chunk_cache: None,
+         }
+     }
+ 
+diff --git a/devices/device_virtio_block/src/chunk_cache.rs b/devices/device_virtio_block/src/chunk_cache.rs
+new file mode 100644
+index 0000000..29ead74
+--- /dev/null
++++ b/devices/device_virtio_block/src/chunk_cache.rs
+@@ -0,0 +1,242 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Read cache of large chunks for a writable disk (NekoPlayer, Windows).
++//!
++//! Windows drops its whole file cache of a sparse file on every write to it,
++//! so a guest that writes now and then finds nothing of its disk cached and
++//! reads everything from the hard disk again, mostly in single 4 KiB pages
++//! (measured: an app start read ~1 GiB as ~135,000 requests, over 90 % of them
++//! directly following the previous one). This cache keeps chunks of the disk
++//! (default 256 KiB) in crosvm's own memory: a read that misses fetches the
++//! whole chunk with one disk read, and the next pages come from memory.
++//!
++//! Only reads are cached; writes go to the disk as before. Anything that
++//! changes the disk (write, discard, write zeroes) drops the chunks it touches
++//! before it starts and again when it is done, and marks chunks that are being
++//! fetched at that moment, so a fetch that may have read the old data is not
++//! kept. The guest may still get old or new data for a read that overlaps a
++//! write in flight, as with any device (in-flight requests have no order).
++
++use std::collections::BTreeMap;
++use std::collections::HashMap;
++use std::sync::Arc;
++use std::sync::Mutex;
++
++pub struct ChunkCache {
++    chunk_size: u64,
++    capacity: usize,
++    inner: Mutex<Inner>,
++}
++
++#[derive(Default)]
++struct Inner {
++    /// Chunk index -> (data, last use).
++    chunks: HashMap<u64, (Arc<Vec<u8>>, u64)>,
++    /// Last use -> chunk index, oldest first.
++    lru: BTreeMap<u64, u64>,
++    tick: u64,
++    /// Chunks being fetched; `true` once a change touched them meanwhile.
++    fetching: HashMap<u64, bool>,
++    pub hits: u64,
++    pub misses: u64,
++}
++
++impl ChunkCache {
++    /// A cache of up to `capacity_bytes` in chunks of `chunk_size` bytes
++    /// (a power of two, at least 4 KiB).
++    pub fn new(chunk_size: u64, capacity_bytes: u64) -> ChunkCache {
++        let chunk_size = chunk_size.max(4096).next_power_of_two();
++        ChunkCache {
++            chunk_size,
++            capacity: (capacity_bytes / chunk_size).max(1) as usize,
++            inner: Mutex::new(Inner::default()),
++        }
++    }
++
++    pub fn chunk_size(&self) -> u64 {
++        self.chunk_size
++    }
++
++    /// Indices of the chunks covering `[offset, offset + len)`.
++    pub fn chunks_of(&self, offset: u64, len: u64) -> std::ops::Range<u64> {
++        if len == 0 {
++            return 0..0;
++        }
++        offset / self.chunk_size..(offset + len - 1) / self.chunk_size + 1
++    }
++
++    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
++        self.inner.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// The cached data of chunk `index`, if any.
++    pub fn get(&self, index: u64) -> Option<Arc<Vec<u8>>> {
++        let mut inner = self.lock();
++        inner.tick += 1;
++        let tick = inner.tick;
++        let found = inner.chunks.get_mut(&index).map(|(data, used)| {
++            let old = std::mem::replace(used, tick);
++            (data.clone(), old)
++        });
++        match found {
++            Some((data, old)) => {
++                inner.lru.remove(&old);
++                inner.lru.insert(tick, index);
++                inner.hits += 1;
++                Some(data)
++            }
++            None => {
++                inner.misses += 1;
++                None
++            }
++        }
++    }
++
++    /// Starts fetching chunk `index`; false if another fetch of it is running
++    /// (then this one must not keep its result).
++    pub fn begin_fetch(&self, index: u64) -> bool {
++        let mut inner = self.lock();
++        if inner.fetching.contains_key(&index) {
++            return false;
++        }
++        inner.fetching.insert(index, false);
++        true
++    }
++
++    /// Ends a fetch started with [`begin_fetch`](Self::begin_fetch) and keeps
++    /// `data` unless a change touched the chunk meanwhile.
++    pub fn end_fetch(&self, index: u64, data: Arc<Vec<u8>>) {
++        let mut inner = self.lock();
++        let touched = inner.fetching.remove(&index).unwrap_or(true);
++        if touched {
++            return;
++        }
++        inner.tick += 1;
++        let tick = inner.tick;
++        if let Some((_, old)) = inner.chunks.insert(index, (data, tick)) {
++            inner.lru.remove(&old);
++        }
++        inner.lru.insert(tick, index);
++        while inner.chunks.len() > self.capacity {
++            let Some((&oldest, &victim)) = inner.lru.iter().next() else { break };
++            inner.lru.remove(&oldest);
++            inner.chunks.remove(&victim);
++        }
++    }
++
++    /// A fetch failed: forget it.
++    pub fn abort_fetch(&self, index: u64) {
++        self.lock().fetching.remove(&index);
++    }
++
++    /// `[offset, offset + len)` changes (call before and after the change).
++    pub fn invalidate(&self, offset: u64, len: u64) {
++        let range = self.chunks_of(offset, len);
++        let mut inner = self.lock();
++        if range.end - range.start > inner.chunks.len() as u64 + inner.fetching.len() as u64 {
++            // A huge range (a whole-disk discard): walk what is cached instead.
++            let hit: Vec<u64> = inner.chunks.keys().copied().filter(|i| range.contains(i)).collect();
++            for index in hit {
++                if let Some((_, used)) = inner.chunks.remove(&index) {
++                    inner.lru.remove(&used);
++                }
++            }
++            for (index, touched) in inner.fetching.iter_mut() {
++                if range.contains(index) {
++                    *touched = true;
++                }
++            }
++            return;
++        }
++        for index in range {
++            if let Some((_, used)) = inner.chunks.remove(&index) {
++                inner.lru.remove(&used);
++            }
++            if let Some(touched) = inner.fetching.get_mut(&index) {
++                *touched = true;
++            }
++        }
++    }
++
++    /// (hits, misses, chunks cached).
++    pub fn stats(&self) -> (u64, u64, usize) {
++        let inner = self.lock();
++        (inner.hits, inner.misses, inner.chunks.len())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn data(byte: u8) -> Arc<Vec<u8>> {
++        Arc::new(vec![byte; 4096])
++    }
++
++    #[test]
++    fn chunk_ranges() {
++        let c = ChunkCache::new(4096, 1 << 20);
++        assert_eq!(c.chunks_of(0, 4096), 0..1);
++        assert_eq!(c.chunks_of(4095, 2), 0..2);
++        assert_eq!(c.chunks_of(8192, 1), 2..3);
++        assert_eq!(c.chunks_of(100, 0), 0..0);
++    }
++
++    #[test]
++    fn fetched_chunks_are_kept_and_found() {
++        let c = ChunkCache::new(4096, 1 << 20);
++        assert!(c.get(5).is_none());
++        assert!(c.begin_fetch(5));
++        c.end_fetch(5, data(7));
++        assert_eq!(c.get(5).unwrap()[0], 7);
++    }
++
++    #[test]
++    fn a_change_during_the_fetch_drops_the_result() {
++        let c = ChunkCache::new(4096, 1 << 20);
++        assert!(c.begin_fetch(3));
++        c.invalidate(3 * 4096 + 10, 1); // the guest writes into chunk 3 meanwhile
++        c.end_fetch(3, data(1)); // may hold the old data: must not be kept
++        assert!(c.get(3).is_none());
++    }
++
++    #[test]
++    fn changes_drop_cached_chunks() {
++        let c = ChunkCache::new(4096, 1 << 20);
++        for i in 0..4 {
++            assert!(c.begin_fetch(i));
++            c.end_fetch(i, data(i as u8));
++        }
++        c.invalidate(4096, 8192); // chunks 1 and 2
++        assert!(c.get(0).is_some());
++        assert!(c.get(1).is_none() && c.get(2).is_none());
++        assert!(c.get(3).is_some());
++        c.invalidate(0, u64::MAX / 2); // huge range takes the other path
++        assert!(c.get(0).is_none() && c.get(3).is_none());
++    }
++
++    #[test]
++    fn a_second_fetch_of_the_same_chunk_is_not_kept() {
++        let c = ChunkCache::new(4096, 1 << 20);
++        assert!(c.begin_fetch(9));
++        assert!(!c.begin_fetch(9));
++        c.end_fetch(9, data(2));
++        assert!(c.get(9).is_some());
++    }
++
++    #[test]
++    fn oldest_chunks_go_first() {
++        let c = ChunkCache::new(4096, 3 * 4096);
++        for i in 0..3 {
++            assert!(c.begin_fetch(i));
++            c.end_fetch(i, data(i as u8));
++        }
++        c.get(0); // 0 is used again: 1 is now the oldest
++        assert!(c.begin_fetch(3));
++        c.end_fetch(3, data(3));
++        assert!(c.get(1).is_none());
++        assert!(c.get(0).is_some() && c.get(2).is_some() && c.get(3).is_some());
++    }
++}
+diff --git a/devices/device_virtio_block/src/lib.rs b/devices/device_virtio_block/src/lib.rs
+index ef46c53..b399cde 100644
+--- a/devices/device_virtio_block/src/lib.rs
++++ b/devices/device_virtio_block/src/lib.rs
+@@ -20,6 +20,7 @@ use serde::Serializer;
+ use vm_control::AnyControlTube;
+ 
+ pub mod asynchronous;
++mod chunk_cache;
+ mod deferred_discard;
+ mod interrupt_coalescer;
+ mod read_trace;

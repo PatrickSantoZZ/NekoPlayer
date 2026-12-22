@@ -1,0 +1,33 @@
+Windows disks: more than one memory segment per request.
+
+crosvm told the guest seg_max = 1 on Windows ("vectored I/O is not implemented"),
+but the Windows disk backends already read and write a request's regions one
+after the other. With one segment per request the guest kernel could only send
+a single 4 KiB page per request: an app reading a file from start to end made
+thousands of tiny requests, each a full trip through the VM (measured: Azur
+Lane's start read ~10 MB/s even from Windows' file cache, 91 % of the 4 KiB
+reads directly following the previous one). seg_max is now what the queue
+allows, as on Linux.
+
+diff --git a/devices/device_virtio_block/src/sys/windows.rs b/devices/device_virtio_block/src/sys/windows.rs
+index 03cd605..fe13c3d 100644
+--- a/devices/device_virtio_block/src/sys/windows.rs
++++ b/devices/device_virtio_block/src/sys/windows.rs
+@@ -11,9 +11,14 @@ use crate::asynchronous::BlockAsync;
+ use crate::DiskFormat;
+ use crate::DiskOption;
+ 
+-pub fn get_seg_max(_queue_size: u16) -> u32 {
+-    // Allow a single segment per request, since vectored I/O is not implemented for Windows yet.
+-    1
++pub fn get_seg_max(queue_size: u16) -> u32 {
++    // The Windows disk backends read and write a request's memory regions one
++    // after the other (no vectored I/O needed), so several segments per request
++    // work. With a single segment the guest could only send one page (4 KiB) per
++    // request: even reading a file from start to end became thousands of tiny
++    // requests, each a full trip through the VM. As on Linux: as many segments as
++    // the queue has room for (header and status take a descriptor each).
++    u32::from(queue_size).saturating_sub(2).max(1)
+ }
+ 
+ pub fn check_dontcache_support(_fd: RawDescriptor, _write: bool) -> bool {

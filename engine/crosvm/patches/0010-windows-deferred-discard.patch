@@ -1,0 +1,355 @@
+Windows: discards no longer empty the file cache of the whole disk.
+
+Punching a hole (FSCTL_SET_ZERO_DATA) makes NTFS drop the cache of the whole
+file, not just of the range. Every guest discard (trim, deleted file) threw
+away everything Windows had cached of the data disk; apps then waited on the
+hard disk so long that Android reported them as not responding.
+
+Discards are now kept as a list (writes cut their range out again first) and
+punched when the disk closes, if they add up to at least 1 GiB. Write-zeroes
+writes real zeroes instead of punching. Trace lines for both kinds of request
+("<ms> D|Z <offset> <length>") when CROSVM_DISK_TRACE is set.
+
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index 2247c00..11140a2 100644
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -212,6 +212,50 @@ const ID_LEN: usize = 20;
+ /// in which case the \0 terminator is omitted.
+ type BlockId = [u8; ID_LEN];
+ 
++/// Writes zeroes as ordinary data (no hole punched: on Windows that empties the
++/// cache of the whole file, see `deferred_discard`).
++async fn write_zeroes_cached(disk: &dyn AsyncDisk, offset: u64, length: u64) -> disk::Result<()> {
++    const CHUNK: usize = 1 << 20;
++    let zeroes: Arc<cros_async::VecIoWrapper> = Arc::new(vec![0u8; CHUNK.min(length as usize)].into());
++    let mut done = 0u64;
++    while done < length {
++        let len = (length - done).min(CHUNK as u64) as usize;
++        let regions = [cros_async::MemRegion { offset: 0, len }];
++        let written = disk
++            .write_from_mem(
++                offset + done,
++                zeroes.clone(),
++                cros_async::MemRegionIter::new(&regions),
++                IoOptions { dontcache: false },
++            )
++            .await?;
++        if written == 0 {
++            return Err(disk::Error::WritingData(io::Error::new(
++                io::ErrorKind::WriteZero,
++                "failed to write zeroes",
++            )));
++        }
++        done += written as u64;
++    }
++    Ok(())
++}
++
++/// The disk closes: gives the space of the discards kept until now back to the
++/// host, if they add up to enough to be worth it (see `deferred_discard`).
++async fn punch_deferred_discards(disk_state: &DiskState) {
++    let Some(deferred) = &disk_state.deferred_discards else { return };
++    let total = deferred.total();
++    if total < crate::deferred_discard::PUNCH_AT_CLOSE_MIN {
++        info!("keeping {} MiB of discards unpunched (below the minimum)", total >> 20);
++        return;
++    }
++    let ranges = deferred.take();
++    for &(offset, length) in &ranges {
++        let _ = disk_state.disk_image.punch_hole(offset, length).await;
++    }
++    info!("punched {} discarded ranges ({} MiB) at close", ranges.len(), total >> 20);
++}
++
+ /// Tracks the state of an anynchronous disk.
+ struct DiskState {
+     disk_image: Box<dyn AsyncDisk>,
+@@ -225,6 +269,8 @@ struct DiskState {
+     worker_shared_state: Arc<AsyncRwLock<WorkerSharedState>>,
+     /// NekoPlayer: where the guest reads, see `read_trace`.
+     read_trace: Option<Arc<crate::read_trace::ReadTrace>>,
++    /// NekoPlayer (Windows): discards kept until the disk closes, see `deferred_discard`.
++    deferred_discards: Option<Arc<crate::deferred_discard::DeferredDiscards>>,
+ }
+ 
+ /// Disk state which can be modified by other worker threads
+@@ -674,6 +720,7 @@ pub struct BlockAsync {
+     dontcache_read: bool,
+     dontcache_write: bool,
+     read_trace: Option<Arc<crate::read_trace::ReadTrace>>,
++    deferred_discards: Option<Arc<crate::deferred_discard::DeferredDiscards>>,
+ }
+ 
+ impl BlockAsync {
+@@ -794,6 +841,9 @@ impl BlockAsync {
+             dontcache_read,
+             dontcache_write,
+             read_trace: crate::read_trace::ReadTrace::from_env(&disk_option.path),
++            // Only on Windows, where punching a hole empties the file cache.
++            deferred_discards: (cfg!(windows) && sparse && !read_only)
++                .then(|| Arc::new(crate::deferred_discard::DeferredDiscards::default())),
+         })
+     }
+ 
+@@ -910,6 +960,9 @@ impl BlockAsync {
+                     .checked_shl(u32::from(SECTOR_SHIFT))
+                     .ok_or(ExecuteError::OutOfRange)?;
+                 check_range(offset, data_len as u64, disk_size)?;
++                if let Some(deferred) = &disk_state.deferred_discards {
++                    deferred.remove(offset, data_len as u64);
++                }
+                 let disk_image = &disk_state.disk_image;
+                 reader
+                     .read_exact_to_at_fut(
+@@ -985,7 +1038,30 @@ impl BlockAsync {
+                         .ok_or(ExecuteError::OutOfRange)?;
+                     check_range(offset, length, disk_size)?;
+ 
+-                    if req_type == VIRTIO_BLK_T_DISCARD {
++                    if let Some(trace) = &disk_state.read_trace {
++                        trace.note(if req_type == VIRTIO_BLK_T_DISCARD { 'D' } else { 'Z' }, offset, length);
++                    }
++                    if let Some(deferred) = &disk_state.deferred_discards {
++                        // Windows: punching a hole empties the cache of the whole file;
++                        // see `deferred_discard`.
++                        if req_type == VIRTIO_BLK_T_DISCARD {
++                            deferred.add(offset, length);
++                        } else {
++                            deferred.remove(offset, length);
++                            write_zeroes_cached(&*disk_state.disk_image, offset, length)
++                                .await
++                                .map_err(|e| ExecuteError::DiscardWriteZeroes {
++                                    ioerr: Some(e),
++                                    sector,
++                                    num_sectors,
++                                    flags,
++                                })?;
++                            if flags & VIRTIO_BLK_DISCARD_WRITE_ZEROES_FLAG_UNMAP != 0 {
++                                // The guest allows the space to be given back.
++                                deferred.add(offset, length);
++                            }
++                        }
++                    } else if req_type == VIRTIO_BLK_T_DISCARD {
+                         // Since Discard is just a hint and some filesystems may not implement
+                         // FALLOC_FL_PUNCH_HOLE, ignore punch_hole errors.
+                         let _ = disk_state.disk_image.punch_hole(offset, length).await;
+@@ -1083,6 +1159,7 @@ impl BlockAsync {
+         let id = self.id;
+         let worker_shared_state = self.shared_state.clone();
+         let read_trace = self.read_trace.clone();
++        let deferred_discards = self.deferred_discards.clone();
+ 
+         let (worker_tx, worker_rx) = mpsc::unbounded();
+         let worker_thread = WorkerThread::start("virtio_blk", move |kill_evt| {
+@@ -1103,11 +1180,13 @@ impl BlockAsync {
+                 dontcache_write,
+                 worker_shared_state,
+                 read_trace,
++                deferred_discards,
+             }));
+ 
+             if let Err(err_string) = ex
+                 .run_until(async {
+                     let r = run_worker(&ex, &disk_state, &async_control, worker_rx, kill_evt).await;
++                    punch_deferred_discards(&*disk_state.lock().await).await;
+                     // Flush any in-memory disk image state to file.
+                     if let Err(e) = disk_state.lock().await.disk_image.flush().await {
+                         error!("failed to flush disk image when stopping worker: {e:?}");
+@@ -1530,6 +1609,7 @@ mod tests {
+                 disk_size: Arc::new(AtomicU64::new(disk_size)),
+             })),
+             read_trace: None,
++            deferred_discards: None,
+         }
+     }
+ 
+diff --git a/devices/device_virtio_block/src/deferred_discard.rs b/devices/device_virtio_block/src/deferred_discard.rs
+new file mode 100644
+index 0000000..34685b3
+--- /dev/null
++++ b/devices/device_virtio_block/src/deferred_discard.rs
+@@ -0,0 +1,148 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Discards kept until the disk closes (Windows).
++//!
++//! On Windows a hole is punched with FSCTL_SET_ZERO_DATA, and NTFS then drops
++//! the file cache of the *whole* file, not just of the range (measured: zeroing
++//! the last MiB of a 1 GiB file made re-reading its first 256 MiB go to the disk
++//! again). Every guest discard (a trim, a deleted file) therefore threw away
++//! everything Windows had cached of the data disk; the guest then read it back
++//! from the hard disk in small pieces, so much that apps stalled ("app isn't
++//! responding").
++//!
++//! So a discard only notes its range here. A write to a noted range removes it
++//! again first (the range holds data again), so a range still noted when the
++//! disk closes was freed by the guest and never written since: punching it
++//! then is safe. Until then the guest may read the old data there, which a
++//! discard allows. Ranges are punched at close only when they add up to
++//! [`PUNCH_AT_CLOSE_MIN`]; smaller amounts are not worth emptying the cache
++//! for (the guest's next trim reports them again).
++
++use std::collections::BTreeMap;
++use std::sync::Mutex;
++
++/// Noted ranges are punched when the disk closes only from this total on.
++pub const PUNCH_AT_CLOSE_MIN: u64 = 1 << 30;
++
++#[derive(Default)]
++pub struct DeferredDiscards {
++    /// Non-overlapping, non-adjacent ranges: start -> end (exclusive).
++    ranges: Mutex<BTreeMap<u64, u64>>,
++}
++
++impl DeferredDiscards {
++    /// Notes `[offset, offset + len)` as freed by the guest.
++    pub fn add(&self, offset: u64, len: u64) {
++        if len == 0 {
++            return;
++        }
++        let (mut start, mut end) = (offset, offset.saturating_add(len));
++        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
++        // Every range that overlaps or touches [start, end) merges into it.
++        let touching: Vec<(u64, u64)> = ranges
++            .range(..=end)
++            .rev()
++            .take_while(|(_, &e)| e >= start)
++            .map(|(&s, &e)| (s, e))
++            .collect();
++        for (s, e) in touching {
++            ranges.remove(&s);
++            start = start.min(s);
++            end = end.max(e);
++        }
++        ranges.insert(start, end);
++    }
++
++    /// The guest writes `[offset, offset + len)`: that part is no longer free.
++    pub fn remove(&self, offset: u64, len: u64) {
++        if len == 0 {
++            return;
++        }
++        let (start, end) = (offset, offset.saturating_add(len));
++        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
++        if ranges.is_empty() {
++            return;
++        }
++        let overlapping: Vec<(u64, u64)> = ranges
++            .range(..end)
++            .rev()
++            .take_while(|(_, &e)| e > start)
++            .map(|(&s, &e)| (s, e))
++            .collect();
++        for (s, e) in overlapping {
++            ranges.remove(&s);
++            if s < start {
++                ranges.insert(s, start);
++            }
++            if e > end {
++                ranges.insert(end, e);
++            }
++        }
++    }
++
++    /// Bytes noted in total.
++    pub fn total(&self) -> u64 {
++        let ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
++        ranges.iter().map(|(s, e)| e - s).sum()
++    }
++
++    /// Takes all noted ranges as (offset, length).
++    pub fn take(&self) -> Vec<(u64, u64)> {
++        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
++        std::mem::take(&mut *ranges)
++            .into_iter()
++            .map(|(s, e)| (s, e - s))
++            .collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn list(d: &DeferredDiscards) -> Vec<(u64, u64)> {
++        d.ranges
++            .lock()
++            .unwrap()
++            .iter()
++            .map(|(&s, &e)| (s, e))
++            .collect()
++    }
++
++    #[test]
++    fn adds_merge_overlapping_and_touching_ranges() {
++        let d = DeferredDiscards::default();
++        d.add(100, 50); // 100..150
++        d.add(200, 50); // 200..250
++        d.add(150, 10); // touches the first: 100..160
++        assert_eq!(list(&d), vec![(100, 160), (200, 250)]);
++        d.add(120, 100); // 120..220 bridges both
++        assert_eq!(list(&d), vec![(100, 250)]);
++        assert_eq!(d.total(), 150);
++    }
++
++    #[test]
++    fn writes_cut_ranges_out() {
++        let d = DeferredDiscards::default();
++        d.add(0, 1000);
++        d.remove(100, 100); // middle
++        assert_eq!(list(&d), vec![(0, 100), (200, 1000)]);
++        d.remove(0, 50); // start
++        d.remove(950, 100); // end and beyond
++        assert_eq!(list(&d), vec![(50, 100), (200, 950)]);
++        d.remove(40, 1000); // covers everything
++        assert!(list(&d).is_empty());
++    }
++
++    #[test]
++    fn a_written_range_is_never_punched() {
++        let d = DeferredDiscards::default();
++        d.add(4096, 8192);
++        d.remove(8192, 4096); // the guest reuses the middle block
++        let punched = d.take();
++        assert_eq!(punched, vec![(4096, 4096)]);
++        assert_eq!(d.total(), 0);
++    }
++}
+diff --git a/devices/device_virtio_block/src/lib.rs b/devices/device_virtio_block/src/lib.rs
+index 25de9ea..ef46c53 100644
+--- a/devices/device_virtio_block/src/lib.rs
++++ b/devices/device_virtio_block/src/lib.rs
+@@ -20,6 +20,7 @@ use serde::Serializer;
+ use vm_control::AnyControlTube;
+ 
+ pub mod asynchronous;
++mod deferred_discard;
+ mod interrupt_coalescer;
+ mod read_trace;
+ pub mod sys;
+diff --git a/devices/device_virtio_block/src/read_trace.rs b/devices/device_virtio_block/src/read_trace.rs
+index e2254aa..6fc7148 100644
+--- a/devices/device_virtio_block/src/read_trace.rs
++++ b/devices/device_virtio_block/src/read_trace.rs
+@@ -85,6 +85,18 @@ impl ReadTrace {
+     }
+ }
+ 
++impl ReadTrace {
++    /// Another kind of request (`D` discard, `Z` write zeroes), on its own line
++    /// "<ms> <kind> <offset> <length>" (readers of the read lines skip it).
++    pub fn note(&self, kind: char, offset: u64, len: u64) {
++        let elapsed = self.start.elapsed();
++        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(writer) = out.as_mut() {
++            let _ = writeln!(writer.file, "{} {kind} {offset} {len}", elapsed.as_millis());
++        }
++    }
++}
++
+ impl Drop for ReadTrace {
+     fn drop(&mut self) {
+         if let Some(mut writer) = self.out.lock().unwrap_or_else(|e| e.into_inner()).take() {

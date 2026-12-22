@@ -73,7 +73,7 @@ const KEEP_LANDSCAPE: &str = "wm set-ignore-orientation-request true";
 /// second). Needs no root, so it works on Play Store images.
 const NETWORK_SETUP: &str = "for try in $(seq 1 40); do \
         cmd wifi status | grep -q 'is disabled' && cmd wifi set-wifi-enabled enabled; \
-        cmd wifi status | grep -q 'connected to' && break; \
+        cmd wifi status | grep -q 'connected to' && { echo connected at check $try; break; }; \
         [ $((try % 4)) -eq 1 ] && { cmd wifi start-scan; cmd wifi connect-network AndroidWifi open >/dev/null; }; \
         sleep 0.5; \
     done; cmd wifi status | grep 'Wifi is' | tail -1";
@@ -176,6 +176,8 @@ pub struct Vm {
     verbose: bool,
     /// Boot timing and readahead (see `readahead`).
     boot: BootTimes,
+    /// Read-ahead for the apps the user starts.
+    apps: std::sync::Arc<readahead::AppReadahead>,
 }
 
 /// When this start reached which point, measured from crosvm's start.
@@ -290,14 +292,21 @@ impl Vm {
         };
 
         let called = Instant::now();
-        let recording = readahead::recording_dir(&dir, &image);
+        let boot_list_due = readahead::boot_list_due(&dir, &image);
+        let trace = readahead::prepare_trace(&dir)?;
+        let control = readahead::prepare_control(&dir)?;
         let readahead_mode = readahead::Mode::from_env();
-        let readahead = readahead::start(readahead_mode, &dir, &image, &programs_to_read(&exe, &emulator, &image));
+        // After the boot read-ahead, the game played last (likely started next).
+        let apps = readahead::AppReadahead::new(&dir, &image, Instant::now());
+        let next = apps.clone();
+        let readahead = readahead::start(readahead_mode, &dir, &image, &programs_to_read(&exe, &emulator, &image), move || {
+            next.prefetch_last()
+        });
 
         let mut command = Command::new(&exe);
-        if let Some(trace) = &recording {
-            command.envs(readahead::recording_env(trace));
-        }
+        // crosvm records every disk read of this start (boot and app read-ahead
+        // lists are cut from it) and takes prefetch requests (crosvm patches 0008, 0012).
+        command.envs(readahead::recording_env(&trace)).env("CROSVM_DISK_CONTROL", &control);
         if let Some(platform) = angle {
             command.env("ANDROID_EGL_ON_EGL", "1").env("ANGLE_DEFAULT_PLATFORM", platform);
         }
@@ -309,6 +318,9 @@ impl Vm {
             // Audio reserve in the Windows playback buffer: rides out short hiccups
             // of Android's audio, at the cost of this much extra delay.
             .env("CROSVM_AUDIO_BUFFER_MS", AUDIO_BUFFER_MS.to_string())
+            // crosvm's own read cache for the data disk (crosvm patch 0011): Windows
+            // drops its cache of a sparse file on every write to it.
+            .env("CROSVM_DISK_CACHE_MB", disk_cache_mb().to_string())
             // Lets NekoPlayer connect to adbd inside Android (see `adbd`).
             .env("CROSVM_VSOCK_CONNECT_PORTS", adbd::ADBD_PORT.to_string())
             .stdin(Stdio::null())
@@ -321,6 +333,7 @@ impl Vm {
         }
         let started = Instant::now();
         let child = command.spawn()?;
+        apps.set_started(started);
         let boost_log = verbose.then(|| layout.logs().join(format!("{instance_id}-priority.log")));
         let boost = boost::Booster::start(child.id(), spec.priority, boost_log);
         Ok(Self {
@@ -341,6 +354,7 @@ impl Vm {
             adb_access: None,
             crash_saved: false,
             verbose,
+            apps,
             boot: BootTimes {
                 called,
                 started,
@@ -348,7 +362,7 @@ impl Vm {
                 ready: Arc::default(),
                 readahead,
                 readahead_mode,
-                recording: recording.is_some(),
+                recording: boot_list_due,
                 image_dir: image,
             },
         })
@@ -440,6 +454,7 @@ impl Vm {
             readahead_mode: self.boot.readahead_mode,
             recording: self.boot.recording,
         };
+        let apps = self.apps.clone();
         // Its own connection: the volume slider and the like must not wait for this.
         let link = link.another();
         thread::spawn(move || {
@@ -493,6 +508,7 @@ impl Vm {
                 let _ = fs::write(log, text);
             }
             timing.finish(ready);
+            watch_app_starts(link.another(), apps);
             trim_regularly(&link);
         });
     }
@@ -621,6 +637,50 @@ impl Drop for Vm {
             kill_tree(self.child.id());
         }
     }
+}
+
+/// Size of crosvm's read cache for the data disk: a sixteenth of the PC's
+/// memory, between 256 MiB and 4 GiB (Windows' own cache cannot be relied on
+/// for a sparse file, see crosvm patch 0011).
+fn disk_cache_mb() -> u64 {
+    let total_mb = host_memory_mb().unwrap_or(8192);
+    (total_mb / 16).clamp(256, 4096)
+}
+
+#[cfg(windows)]
+fn host_memory_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the struct has its length set as the API requires.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys / (1024 * 1024))
+    }
+}
+
+#[cfg(not(windows))]
+fn host_memory_mb() -> Option<u64> {
+    None
+}
+
+/// Follows Android's event log for app starts and hands them to the app
+/// read-ahead, on a connection and thread of its own (ends with Android).
+fn watch_app_starts(link: AdbdLink, apps: std::sync::Arc<readahead::AppReadahead>) {
+    use std::io::BufRead;
+    let _ = thread::Builder::new().name("neko-app-starts".into()).spawn(move || {
+        let Ok(mut adbd) = link.connect_new() else { return };
+        // Only events from now on (-T <now>): an older start would count again.
+        let command = "exec:sh -c 'logcat -b events -v raw -T $(date +%s).000 -s am_proc_start'";
+        let Ok(reader) = adbd.open_reader(command) else { return };
+        for line in std::io::BufReader::new(reader).lines() {
+            let Ok(line) = line else { break };
+            if let Some(package) = readahead::launched_package(&line)
+                && !package.contains("launcher")
+            {
+                apps.launched(package);
+            }
+        }
+    });
 }
 
 /// Files crosvm loads first, read whole before it starts: crosvm and its

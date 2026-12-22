@@ -17,6 +17,7 @@
 //!   kernel at once (they are loaded first), then the listed parts of the disk
 //!   images on a background thread while Android boots.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -26,13 +27,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The list in the instance's `vm` folder.
 const LIST: &str = "readahead.txt";
-/// crosvm's read records while recording.
+/// crosvm's read records of the running start (all disks, see crosvm patch 0008).
 const TRACE_DIR: &str = "readahead-trace";
+/// Requests to crosvm's disks (crosvm patch 0012).
+const CONTROL_DIR: &str = "disk-control";
+/// One list per app: what it read when it started (see [`AppReadahead`]).
+const APPS_DIR: &str = "app-readahead";
+/// The app started last, read ahead right after the next boot.
+const LAST_APP: &str = "last";
+/// How long after an app's start its reads are recorded.
+const APP_WINDOW: Duration = Duration::from_secs(120);
 const LIST_HEADER: &str = "# NekoPlayer boot readahead 1";
 /// A list older than this is recorded again.
 const REFRESH_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
-/// How long crosvm records (it stops by itself after this).
-const TRACE_SECS: u64 = 300;
+/// How long crosvm records (it stops by itself after this, or at 256 MB).
+const TRACE_SECS: u64 = 3 * 3600;
 /// Pieces closer than this are read as one: reading the gap costs less than
 /// moving the disk head (~10 ms ≈ 1.5 MB at hard disk speed; kept smaller so
 /// the list does not grow much).
@@ -83,9 +92,8 @@ fn image_stamp(image_dir: &Path) -> String {
     format!("{}-{modified}", meta.len())
 }
 
-/// The folder crosvm records into if this start should record, else `None`.
-/// Prepares it (empty).
-pub(crate) fn recording_dir(vm_dir: &Path, image_dir: &Path) -> Option<PathBuf> {
+/// The boot list is missing, old or made for another Android image.
+pub(crate) fn boot_list_due(vm_dir: &Path, image_dir: &Path) -> bool {
     let list = vm_dir.join(LIST);
     let fresh = fs::metadata(&list)
         .and_then(|m| m.modified())
@@ -95,13 +103,23 @@ pub(crate) fn recording_dir(vm_dir: &Path, image_dir: &Path) -> Option<PathBuf> 
     let same_image = parse(&fs::read_to_string(&list).unwrap_or_default())
         .is_some_and(|l| l.stamp == image_stamp(image_dir));
     let forced = std::env::var_os("NEKO_READAHEAD_RECORD").is_some();
-    if fresh && same_image && !forced {
-        return None;
-    }
+    !(fresh && same_image) || forced
+}
+
+/// The folder crosvm records this start's disk reads into (emptied first).
+pub(crate) fn prepare_trace(vm_dir: &Path) -> io::Result<PathBuf> {
     let dir = vm_dir.join(TRACE_DIR);
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The folder for requests to crosvm's disks (left-over requests removed).
+pub(crate) fn prepare_control(vm_dir: &Path) -> io::Result<PathBuf> {
+    let dir = vm_dir.join(CONTROL_DIR);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Environment for crosvm while recording.
@@ -111,32 +129,39 @@ pub(crate) fn recording_env(dir: &Path) -> [(&'static str, std::ffi::OsString); 
 
 /// Turns the recording into the list: the reads of the first `until` of the
 /// boot (from crosvm's start to "Android is set up"), per disk image in the
-/// order the boot first touched it. Removes the records.
+/// order the boot first touched it.
 pub(crate) fn finish_recording(vm_dir: &Path, image_dir: &Path, until: Duration) -> io::Result<()> {
-    let dir = vm_dir.join(TRACE_DIR);
-    let until_ms = until.as_millis() as u64;
+    let list = slice_trace(&vm_dir.join(TRACE_DIR), 0, until.as_millis() as u64, image_stamp(image_dir))?;
+    fs::write(vm_dir.join(LIST), list.to_text())
+}
+
+/// The reads between `from_ms` and `to_ms` (since crosvm's start) of all disks,
+/// per disk image in the order they were first touched.
+fn slice_trace(dir: &Path, from_ms: u64, to_ms: u64, stamp: String) -> io::Result<List> {
     let mut files = Vec::new();
-    for entry in fs::read_dir(&dir)? {
+    for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".reads")) else {
             continue;
         };
-        let (first, ranges) = parse_trace(&fs::read_to_string(&path)?, until_ms);
+        let (first, ranges) = parse_trace_window(&fs::read_to_string(&path)?, from_ms, to_ms);
         if !ranges.is_empty() {
             files.push((first, name.to_owned(), ranges));
         }
     }
     files.sort_by_key(|(first, ..)| *first);
-    let list = List {
-        stamp: image_stamp(image_dir),
-        files: files.into_iter().map(|(_, name, ranges)| (name, ranges)).collect(),
-    };
-    fs::write(vm_dir.join(LIST), list.to_text())?;
-    fs::remove_dir_all(&dir)
+    Ok(List { stamp, files: files.into_iter().map(|(_, name, ranges)| (name, ranges)).collect() })
 }
 
-/// (ms of the first read, merged pieces) of one crosvm record.
+/// (ms of the first read, merged pieces) of one crosvm record, up to `until_ms`.
+#[cfg(test)]
 fn parse_trace(text: &str, until_ms: u64) -> (u64, Vec<(u64, u64)>) {
+    parse_trace_window(text, 0, until_ms)
+}
+
+/// (ms of the first read, merged pieces) of the reads between `from_ms` and
+/// `to_ms` in one crosvm record (other kinds of lines are skipped).
+fn parse_trace_window(text: &str, from_ms: u64, to_ms: u64) -> (u64, Vec<(u64, u64)>) {
     let mut first = u64::MAX;
     let mut pieces = Vec::new();
     for line in text.lines() {
@@ -144,7 +169,7 @@ fn parse_trace(text: &str, until_ms: u64) -> (u64, Vec<(u64, u64)>) {
         let (Some(Ok(ms)), Some(Ok(offset)), Some(Ok(len))) = (parts.next(), parts.next(), parts.next()) else {
             continue; // the last line may be cut off
         };
-        if ms <= until_ms && len > 0 {
+        if (from_ms..=to_ms).contains(&ms) && len > 0 {
             first = first.min(ms);
             pieces.push((offset, len));
         }
@@ -205,11 +230,19 @@ fn parse(text: &str) -> Option<List> {
 
 /// Reads ahead for this start. `programs` are read whole at once (crosvm and
 /// its libraries, the kernel: they are needed first); the listed disk image
-/// parts follow, on a background thread unless `mode` is [`Mode::Wait`].
+/// parts follow, on a background thread unless `mode` is [`Mode::Wait`]; then
+/// `then` runs (the app read-ahead: one sorted sweep after the other).
 /// Image file names are looked up in `vm_dir`, then `image_dir`.
-pub(crate) fn start(mode: Mode, vm_dir: &Path, image_dir: &Path, programs: &[PathBuf]) -> SharedReport {
+pub(crate) fn start(
+    mode: Mode,
+    vm_dir: &Path,
+    image_dir: &Path,
+    programs: &[PathBuf],
+    then: impl FnOnce() + Send + 'static,
+) -> SharedReport {
     let report = SharedReport::default();
     if mode == Mode::Off {
+        then();
         return report;
     }
     let started = Instant::now();
@@ -233,6 +266,7 @@ pub(crate) fn start(mode: Mode, vm_dir: &Path, image_dir: &Path, programs: &[Pat
         move || {
             let bytes = programs_bytes + images.iter().map(|(path, ranges)| read_ranges(path, ranges)).sum::<u64>();
             *report.lock().unwrap_or_else(|e| e.into_inner()) = Report { bytes, took: started.elapsed(), done: true };
+            then();
         }
     };
     if mode == Mode::Wait {
@@ -278,6 +312,117 @@ fn read_ranges(path: &Path, ranges: &[(u64, u64)]) -> u64 {
     total
 }
 
+/// Read-ahead for apps: what an app read in the first [`APP_WINDOW`] after it
+/// started is kept as `vm\app-readahead\<package>.txt` (recorded the first
+/// time and again when older than [`REFRESH_AFTER`]). When the app starts
+/// again, its parts of the data disk go to crosvm as a prefetch request (crosvm
+/// reads them into its own cache, at low disk priority) and its parts of the
+/// read-only images are read into Windows' cache here. After a boot the app
+/// started last is read ahead the same way.
+pub(crate) struct AppReadahead {
+    vm_dir: PathBuf,
+    image_dir: PathBuf,
+    /// crosvm's start: the trace's time zero (set once crosvm runs).
+    started: Mutex<Instant>,
+    /// Apps read ahead or being recorded in this start (each once).
+    handled: Mutex<HashSet<String>>,
+}
+
+impl AppReadahead {
+    pub(crate) fn new(vm_dir: &Path, image_dir: &Path, started: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            vm_dir: vm_dir.to_path_buf(),
+            image_dir: image_dir.to_path_buf(),
+            started: Mutex::new(started),
+            handled: Mutex::default(),
+        })
+    }
+
+    /// crosvm has started now (the time zero of its read records).
+    pub(crate) fn set_started(&self, started: Instant) {
+        *self.started.lock().unwrap_or_else(|e| e.into_inner()) = started;
+    }
+
+    fn list_path(&self, package: &str) -> Option<PathBuf> {
+        let safe = !package.is_empty() && package.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+        safe.then(|| self.vm_dir.join(APPS_DIR).join(format!("{package}.txt")))
+    }
+
+    /// `package` has just started (a process for an activity on screen).
+    pub(crate) fn launched(self: &Arc<Self>, package: &str) {
+        let Some(list) = self.list_path(package) else { return };
+        let _ = fs::create_dir_all(self.vm_dir.join(APPS_DIR));
+        let _ = fs::write(self.vm_dir.join(APPS_DIR).join(LAST_APP), package);
+        if !self.handled.lock().unwrap_or_else(|e| e.into_inner()).insert(package.to_owned()) {
+            return;
+        }
+        let fresh = fs::metadata(&list)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < REFRESH_AFTER);
+        if fresh {
+            self.prefetch(&list);
+        } else {
+            let this = self.clone();
+            let elapsed = self.started.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+            let from_ms = (elapsed.as_millis() as u64).saturating_sub(1000);
+            let _ = thread::Builder::new().name("neko-app-record".into()).spawn(move || {
+                thread::sleep(APP_WINDOW + Duration::from_secs(3)); // crosvm flushes once a second
+                let to_ms = from_ms + APP_WINDOW.as_millis() as u64;
+                if let Ok(list_data) = slice_trace(&this.vm_dir.join(TRACE_DIR), from_ms, to_ms, "app".into()) {
+                    let _ = fs::write(&list, list_data.to_text());
+                }
+            });
+        }
+    }
+
+    /// Reads ahead for the app started last (after a boot).
+    pub(crate) fn prefetch_last(self: &Arc<Self>) {
+        let Ok(package) = fs::read_to_string(self.vm_dir.join(APPS_DIR).join(LAST_APP)) else { return };
+        let package = package.trim();
+        let Some(list) = self.list_path(package).filter(|l| l.is_file()) else { return };
+        self.handled.lock().unwrap_or_else(|e| e.into_inner()).insert(package.to_owned());
+        self.prefetch(&list);
+    }
+
+    /// Data disk parts: a request to crosvm. Read-only images: read here.
+    fn prefetch(&self, list: &Path) {
+        let Some(list) = fs::read_to_string(list).ok().and_then(|t| parse(&t)) else { return };
+        let control = self.vm_dir.join(CONTROL_DIR);
+        let mut host_reads = Vec::new();
+        for (name, ranges) in list.files {
+            if self.vm_dir.join(&name).is_file() {
+                let text: String = ranges.iter().map(|(o, l)| format!("{o} {l}\n")).collect();
+                let tmp = control.join(format!("{name}.prefetch.tmp"));
+                if fs::write(&tmp, text).is_ok() {
+                    let _ = fs::rename(&tmp, control.join(format!("{name}.prefetch")));
+                }
+            } else if self.image_dir.join(&name).is_file() {
+                host_reads.push((self.image_dir.join(&name), ranges));
+            }
+        }
+        if !host_reads.is_empty() {
+            let _ = thread::Builder::new().name("neko-app-readahead".into()).spawn(move || {
+                for (path, ranges) in &host_reads {
+                    read_ranges(path, ranges);
+                }
+            });
+        }
+    }
+}
+
+/// `package` from a line of Android's `am_proc_start` event if that process
+/// was started to show an activity (an app the user opened).
+pub(crate) fn launched_package(event_line: &str) -> Option<&str> {
+    // [user, pid, uid, package, type, component]
+    let fields = event_line.split_once('[')?.1;
+    let mut parts = fields.split(',');
+    let (_user, _pid, uid, package, kind) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let app_uid = uid.trim().parse::<u32>().ok().is_some_and(|u| u % 100_000 >= 10_000);
+    (app_uid && kind.contains("top-activity")).then_some(package.trim())
+}
+
 #[cfg(windows)]
 fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(file, buf, offset)
@@ -311,6 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn app_starts_are_recognised() {
+        let line = "[0,2032,10237,com.YoStarEN.AzurLane,next-top-activity,{com.YoStarEN.AzurLane/com.manjuu.azurlane.PrePermissionActivity}]";
+        assert_eq!(launched_package(line), Some("com.YoStarEN.AzurLane"));
+        // started for a broadcast, or a system process: not an app the user opened
+        assert_eq!(launched_package("[0,3187,10237,com.YoStarEN.AzurLane,broadcast,{x}]"), None);
+        assert_eq!(launched_package("[0,700,1000,com.android.settings,top-activity,{x}]"), None);
+        assert_eq!(launched_package("garbage"), None);
+    }
+
+    #[test]
+    fn trace_windows_pick_the_app_start() {
+        let text = "500 0 4096\n61000 8192 4096\n62000 D 0 4096\n90000 12288 4096\n200000 65536 4096\n";
+        let (first, ranges) = parse_trace_window(text, 60_000, 180_000);
+        assert_eq!(first, 61_000);
+        assert_eq!(ranges, vec![(8192, 8192)]);
+    }
+
+    #[test]
     fn list_round_trip() {
         let list = List {
             stamp: "2704277504-1761068820".into(),
@@ -332,18 +495,18 @@ mod tests {
         fs::write(image.join("system.img"), vec![7u8; 64 * 1024]).unwrap();
         fs::write(vm.join("userdata.img"), vec![1u8; 32 * 1024]).unwrap();
 
-        let trace = recording_dir(&vm, &image).expect("no list yet: record");
+        assert!(boot_list_due(&vm, &image), "no list yet: record");
+        let trace = prepare_trace(&vm).unwrap();
         fs::write(trace.join("system.img.reads"), "3 0 4096\n4 8192 4096\n").unwrap();
-        fs::write(trace.join("userdata.img.reads"), "1 0 512\n70000 4096 4096\n").unwrap();
+        fs::write(trace.join("userdata.img.reads"), "1 0 512\n2 D 0 4096\n70000 4096 4096\n").unwrap();
         finish_recording(&vm, &image, Duration::from_secs(60)).unwrap();
-        assert!(!trace.exists(), "records are removed");
-        assert!(recording_dir(&vm, &image).is_none(), "fresh list: no new recording");
+        assert!(!boot_list_due(&vm, &image), "fresh list: no new recording");
 
         let list = parse(&fs::read_to_string(vm.join(LIST)).unwrap()).unwrap();
         assert_eq!(list.files[0].0, "userdata.img", "first touched first");
         assert_eq!(list.files[1], ("system.img".to_owned(), vec![(0, 12288)]));
 
-        let report = start(Mode::Wait, &vm, &image, &[]);
+        let report = start(Mode::Wait, &vm, &image, &[], || {});
         let report = report.lock().unwrap().clone();
         assert!(report.done);
         assert_eq!(report.bytes, 512 + 12288);

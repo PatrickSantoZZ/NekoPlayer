@@ -33,6 +33,10 @@ than on Linux; `0007` adds a device, `0008` helps NekoPlayer's boot readahead:
 | `0006-windows-audio` | Audio paced by the Windows audio engine (it ran at 2x speed with a growing delay); audio reserve against short guest hiccups |
 | `0007-wifi` | New device: Wi-Fi (`--wifi`). The guest's simulated Wi-Fi radio (virtio mac80211_hwsim) gets the Android Emulator's open access point "AndroidWifi", with the internet behind it through libslirp. Needs no root in Android, so Play Store images get online too |
 | `0008-disk-read-trace` | Boot readahead: records where the guest reads its disks (`CROSVM_DISK_TRACE`), so NekoPlayer can read those parts ahead of the next cold boot; locked writable disks allow other readers (a second writer is still refused) |
+| `0009-windows-block-segments` | Disk requests may carry more than one memory segment on Windows (was 1, so the guest sent every 4 KiB page as its own request; reading files was limited to ~10 MB/s even from the host's file cache) |
+| `0010-windows-deferred-discard` | Guest discards no longer empty Windows' cache of the whole data disk (NTFS drops the cache of the entire file on every punched hole, so apps stalled on the hard disk and Android reported them as not responding): discards are kept, writes cut their ranges out, the rest is punched when the disk closes; write-zeroes writes real zeroes |
+| `0011-disk-chunk-cache` | Read cache of large chunks for writable disks (`CROSVM_DISK_CACHE_MB`, NekoPlayer sets 1/16 of the PC's memory, at most 4 GiB): Windows drops its whole cache of a sparse file on every write, so crosvm keeps read chunks (256 KiB) itself; a missing chunk is one disk read instead of up to 64 single-page requests. Only reads are cached; changes drop the chunks they touch |
+| `0012-disk-prefetch` | Prefetch requests from NekoPlayer (`CROSVM_DISK_CONTROL`): a disk reads the listed parts (what an app read when it started before) into its chunk cache, sorted, in runs of up to 4 MiB; the read trace stops at 256 MB |
 
 Fixes that are bugs in crosvm itself are candidates to send upstream; each one
 accepted there makes this folder smaller.
