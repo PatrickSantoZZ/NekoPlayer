@@ -10,8 +10,6 @@ The read trace stops at CROSVM_DISK_TRACE_MAX_MB (default 256).
 
 diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
 index 163bec1..f36f88c 100644
-diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
-index 163bec1..f36f88c 100644
 --- a/devices/device_virtio_block/src/asynchronous.rs
 +++ b/devices/device_virtio_block/src/asynchronous.rs
 @@ -927,6 +927,11 @@ impl BlockAsync {
