@@ -1063,7 +1063,7 @@ fn each_reg(insn: &Insn, f: &mut impl FnMut(Reg, bool)) {
                     f(Reg::zr(fc.rn as u32), false);
                 }
             }
-            if let Some(Neon { op: NeonOp::Ld1 { post, .. } | NeonOp::LdSt1Lane { post, .. }, rn, .. }) = neon(w) {
+            if let Some(Neon { op: NeonOp::Ld1 { post, .. } | NeonOp::LdSt1Lane { post, .. } | NeonOp::Ld1R { post, .. }, rn, .. }) = neon(w) {
                 let base = if rn == 31 { Reg::Sp } else { Reg::X(rn) };
                 f(base, false);
                 if post {
@@ -1148,6 +1148,8 @@ enum NeonOp {
     /// LD1 / ST1 of one lane (element size log2, lane), no offset or
     /// post-index by the element size.
     LdSt1Lane { load: bool, esize: u8, index: u8, post: bool },
+    /// LD1R: one element loaded into every lane.
+    Ld1R { esize: u8, post: bool },
     /// SCVTF (vector, 32-bit lanes): cvtdq2ps, rounded like A64.
     ScvtfV,
     /// FCVTZS (vector, 32-bit lanes): cvttps2dq; lanes x86 marks invalid
@@ -1419,7 +1421,8 @@ fn neon(w: u32) -> Option<Neon> {
                 2 if size & 1 == 0 => (1, qb << 2 | s << 1 | size >> 1),
                 4 if size == 0 => (2, qb << 1 | s),
                 4 if size == 1 && s == 0 => (3, qb),
-                _ => return None, // LD1R and others
+                6 if load && s == 0 => return Some(Neon { op: NeonOp::Ld1R { esize: size, post }, q, rd, rn, rm }),
+                _ => return None, // LD3R and others
             };
             NeonOp::LdSt1Lane { load, esize, index, post }
         }
@@ -1529,6 +1532,7 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
                 f(n.rd, true);
             }
         }
+        NeonOp::Ld1R { .. } => f(n.rd, true),
         NeonOp::Rev64 { .. }
         | NeonOp::FpAbsNeg { .. }
         | NeonOp::Not
@@ -3281,6 +3285,14 @@ impl Translator {
                 }
                 self.vst_full(rd, 0);
             }
+            Insn::DupGp { q, size, rd, rn } => {
+                let g = self.src(rn, Rax);
+                self.dup_into_xmm0(size, g);
+                if !q {
+                    self.a.movq_xx(0, 0);
+                }
+                self.vst_full(rd, 0);
+            }
             Insn::InsGp { size, rd, index, rn } => {
                 self.vreg_into(rd, 0);
                 let g = self.src(rn, Rax);
@@ -3960,6 +3972,35 @@ impl Translator {
                 }
                 self.post_index(base, m, post_by);
             }
+            NeonOp::Ld1R { esize, post } => {
+                let base = if n.rn == 31 { Reg::Sp } else { Reg::X(n.rn) };
+                let (m, post_by) = self.address(base, if post { Addr::Post(1 << esize) } else { Addr::Offset(0) });
+                self.a.load_m(esize, Rax, m);
+                self.dup_into_xmm0(esize, Rax);
+                if !n.q {
+                    self.a.movq_xx(0, 0);
+                }
+                self.vst_full(n.rd, 0);
+                self.post_index(base, m, post_by);
+            }
+        }
+    }
+
+    /// xmm0 = the low `8 << esize` bits of `g` in every lane (SSE only).
+    fn dup_into_xmm0(&mut self, esize: u8, g: R) {
+        self.a.movd_to_xmm(esize == 3, 0, g);
+        match esize {
+            0 => {
+                self.a.sse(Some(0x66), &[0x60], 0, 0); // punpcklbw: byte twice
+                self.a.sse(Some(0x66), &[0x61], 0, 0); // punpcklwd: four times
+                self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0); // pshufd: everywhere
+            }
+            1 => {
+                self.a.sse_imm(Some(0xf2), &[0x70], 0, 0, 0); // pshuflw: low four words
+                self.a.punpcklqdq(0, 0);
+            }
+            2 => self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0), // pshufd
+            _ => self.a.punpcklqdq(0, 0),
         }
     }
 
@@ -5074,7 +5115,8 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 30 {
+                    let (fixed, free) = match rnd() % 31 {
+                        30 => (0x0e00_0c00, 0x401f_03ff), // DUP (general)
                         29 => (0x0ea1_d800, 0x6000_03ff), // FRECPE / FRSQRTE (vector, single)
                         28 => (0x0e20_1c00, 0x60df_03ff), // AND / BIC / ORR / ORN / EOR / BSL / BIT / BIF
                         27 => (0x0f00_0400, 0x607f_53ff), // SHL / USHR / SSHR / USRA / SSRA (vector)
@@ -5187,11 +5229,11 @@ mod tests {
                         code.push(w);
                     }
                 }
-                // Sometimes LD1 / ST1 of one lane at x28, maybe post-indexed.
+                // Sometimes LD1 / ST1 of one lane, or LD1R, at x28, maybe post-indexed.
                 if rnd() % 6 == 0 {
                     let post = (rnd() % 2) as u32;
                     let rm = if post == 1 { 31 } else { 0 };
-                    let opcode = [0u32, 2, 4][(rnd() % 3) as usize];
+                    let opcode = [0u32, 2, 4, 6][(rnd() % 4) as usize];
                     let w = ((rnd() % 2) as u32) << 30
                         | 0x0d00_0000
                         | post << 23
