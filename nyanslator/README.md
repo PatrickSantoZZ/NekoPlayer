@@ -147,10 +147,17 @@ NaN to 0), FCVTZU (vector, 32-bit lanes; lanes from 2^31 to the interpreter),
 SHL / USHR / SSHR / USRA / SSRA by an immediate (16-, 32-, 64-bit lanes; no
 64-bit SSHR), BSL / BIT / BIF / ORN, FRECPE / FRSQRTE (vector, single:
 A64's estimate tables per lane, bit-exact; zero, negative, subnormal,
-infinite or NaN lanes to the interpreter); scalar FMIN / FMAX natively also for
+infinite or NaN lanes to the interpreter), DUP (general register) and
+LD1R (all lane sizes), USHLL / SSHLL / UXTL / SXTL (pmovzx / pmovsx), FABD
+(scalar); scalar FMIN / FMAX natively also for
 equal operands (+0 / -0). Everything else runs in the
 interpreter, one instruction at a time. Translated code needs SSE4.1 and uses
 FMA3 and AVX2 when the CPU has them.
+
+Flags around x86 flag-destroying instructions (A64's non-S instructions
+leave NZCV alone, x86's do not): when they came from CMP / CMN with an
+immediate whose source is unchanged, the compare runs again before its user
+(2 instructions) instead of lahf / seto / store and load / add / sahf.
 
 Code quality (2026-12-26/27): registers the entry block writes before reading
 them are not loaded at the region entry; write-backs store only registers

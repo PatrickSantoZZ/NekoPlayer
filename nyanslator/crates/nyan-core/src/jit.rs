@@ -1163,6 +1163,9 @@ enum NeonOp {
     /// looked up per lane; lanes whose result is not a normal number (zero,
     /// negative for FRSQRTE, infinity, NaN, subnormal) take the interpreter.
     FpEstimate { rsqrt: bool },
+    /// USHLL / SSHLL (also UXTL / SXTL): the low or (Q) high half widened to
+    /// lanes twice as wide, then shifted left; `es` the source lane size.
+    Shll { signed: bool, es: u8, sh: u8 },
     /// Shift by an immediate, 16-, 32- or 64-bit lanes: SHL, USHR, SSHR, and
     /// USRA / SSRA (shift right, then add to rd).
     ShiftImm { kind: ShiftKind, es: u8, sh: u8 },
@@ -1435,6 +1438,17 @@ fn neon(w: u32) -> Option<Neon> {
             };
             NeonOp::LdSt1Lane { load, esize, index, post }
         }
+        Group::ShiftImm if (w >> 11) & 31 == 0b10100 && (w >> 19) & 15 != 0 && (w >> 19) & 15 < 8 => {
+            // USHLL / SSHLL: immh picks the source lane size (8, 16 or 32 bits).
+            let immh = (w >> 19) & 15;
+            let es = match immh {
+                1 => 8,
+                2..=3 => 16,
+                _ => 32,
+            };
+            let sh = (((w >> 16) & 127) - es) as u8;
+            NeonOp::Shll { signed: !u, es: es as u8, sh }
+        }
         Group::ShiftImm => {
             let immh = (w >> 19) & 15;
             let immhb = (w >> 16) & 127;
@@ -1568,6 +1582,10 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
             if n.q {
                 f(n.rd, false); // XTN2 keeps the low half
             }
+            f(n.rd, true);
+        }
+        NeonOp::Shll { .. } => {
+            f(n.rn, false);
             f(n.rd, true);
         }
         NeonOp::ShiftImm { kind, .. } => {
@@ -3875,6 +3893,33 @@ impl Translator {
                     finish(t, n.q, n.rd);
                 });
             }
+            NeonOp::Shll { signed, es, sh } => {
+                let x = self.vsrc(n.rn, 0);
+                if n.q {
+                    self.a.sse_imm(Some(0x66), &[0x70], 0, x, 0xee); // pshufd: high half down
+                } else if x != 0 {
+                    self.a.movaps(0, x);
+                }
+                // pmovzx/pmovsx bw, wd, dq (SSE4.1)
+                let op = match (signed, es) {
+                    (false, 8) => 0x30,
+                    (false, 16) => 0x33,
+                    (false, _) => 0x35,
+                    (true, 8) => 0x20,
+                    (true, 16) => 0x23,
+                    (true, _) => 0x25,
+                };
+                self.a.sse(Some(0x66), &[0x38, op], 0, 0);
+                if sh != 0 {
+                    let shift = match es {
+                        8 => 0x71,
+                        16 => 0x72,
+                        _ => 0x73,
+                    };
+                    self.a.sse_imm(Some(0x66), &[shift], 6, 0, sh); // psllw/d/q in the wide lanes
+                }
+                self.vst_full(n.rd, 0);
+            }
             NeonOp::ShiftImm { kind, es, sh } => {
                 self.vreg_into(n.rn, 0);
                 // 66 0F 71/72/73 by lane size; /6 left, /2 logical right, /4 arithmetic right.
@@ -5139,7 +5184,8 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 32 {
+                    let (fixed, free) = match rnd() % 33 {
+                        32 => (0x0f00_a400, 0x603f_03ff), // USHLL / SSHLL (2) / UXTL / SXTL
                         31 => (0x7ea0_d400, 0x005f_03ff), // FABD (scalar)
                         30 => (0x0e00_0c00, 0x401f_03ff), // DUP (general)
                         29 => (0x0ea1_d800, 0x6000_03ff), // FRECPE / FRSQRTE (vector, single)
