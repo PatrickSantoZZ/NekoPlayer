@@ -3751,23 +3751,25 @@ impl Translator {
                 // Every lane must give a normal result: FRSQRTE 0 < x < inf
                 // (as signed ints: 0x007fffff < x < 0x7f800000); FRECPE
                 // 0x007fffff < |x| < 0x7e800000 (exponent 1..=252).
+                // Registers only: legacy SSE memory operands must be 16-byte
+                // aligned, and Cpu's fields are not (a pcmpgtd on vtmp crashed
+                // Azur Lane with a general protection fault).
                 self.a.movaps(1, 0);
                 if !rsqrt {
                     self.a.sse_imm(Some(0x66), &[0x72], 6, 1, 1); // pslld 1
                     self.a.sse_imm(Some(0x66), &[0x72], 2, 1, 1); // psrld 1: |x|
                 }
-                self.a.movups_store(Mem::at(R15, OFF_VTMP), 1);
                 let hi = if rsqrt { 0x7f80_0000 } else { 0x7e80_0000 };
                 self.a.mov_ri(Rax, 0x0080_0000);
-                self.a.movd_to_xmm(false, 1, Rax);
-                self.a.sse_imm(Some(0x66), &[0x70], 1, 1, 0); // pshufd: in every lane
-                self.a.sse_mem(Some(0x66), &[0x66], 1, Mem::at(R15, OFF_VTMP)); // pcmpgtd: 0x800000 > v (too small)
-                self.a.sse(None, &[0x50], Rax as u8, 1); // movmskps
+                self.a.movd_to_xmm(false, 0, Rax);
+                self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0); // pshufd: in every lane
+                self.a.sse(Some(0x66), &[0x66], 0, 1); // pcmpgtd: 0x800000 > v (too small)
+                self.a.sse(None, &[0x50], Rax as u8, 0); // movmskps
                 self.a.mov_ri(Rcx, hi);
-                self.a.movd_to_xmm(false, 1, Rcx);
-                self.a.sse_imm(Some(0x66), &[0x70], 1, 1, 0);
-                self.a.sse_mem(Some(0x66), &[0x66], 1, Mem::at(R15, OFF_VTMP)); // pcmpgtd: hi > v (in range)
-                self.a.sse(None, &[0x50], Rcx as u8, 1);
+                self.a.movd_to_xmm(false, 0, Rcx);
+                self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0);
+                self.a.sse(Some(0x66), &[0x66], 0, 1); // pcmpgtd: hi > v (in range)
+                self.a.sse(None, &[0x50], Rcx as u8, 0);
                 self.a.alu_ri(Alu::Xor, false, Rax, 0xf);
                 self.a.alu_rr(Alu::And, false, Rax, Rcx);
                 let all = if n.q { 0xf } else { 0x3 };
@@ -3775,6 +3777,7 @@ impl Translator {
                 self.a.alu_ri(Alu::Cmp, false, Rax, all);
                 let table = if rsqrt { RSQRTE_TABLE.as_ptr() as u64 } else { RECPE_TABLE.as_ptr() as u64 };
                 self.with_slow_path(Cc::Ne, pc, word, |t| {
+                    t.vreg_into(n.rn, 0); // x again (xmm0 held a constant)
                     for i in 0..lanes {
                         t.a.pextrd(Rax, 0, i);
                         t.a.mov_rr(false, Rcx, Rax);

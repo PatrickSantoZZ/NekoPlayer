@@ -12,7 +12,10 @@ use crate::fp;
 /// Architectural state of one ARM64 thread. `repr(C)`: translated code
 /// addresses the fields directly.
 #[derive(Clone, Debug, Default)]
-#[repr(C)]
+// 16-byte aligned: tests and apps then lay it out alike (a legacy SSE memory
+// operand on a field crashed in an app but not in the fuzzer, where the Cpu
+// happened to sit 16-byte aligned).
+#[repr(C, align(16))]
 pub struct Cpu {
     pub x: [u64; 31],
     pub sp: u64,
