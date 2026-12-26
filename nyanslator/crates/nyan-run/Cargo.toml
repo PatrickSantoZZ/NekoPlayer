@@ -1,0 +1,10 @@
+[package]
+name = "nyan-run"
+description = "Runs an ARM64 Linux/Android program through Nyanslator (developer tool for the guest)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nyan-core = { path = "../nyan-core" }

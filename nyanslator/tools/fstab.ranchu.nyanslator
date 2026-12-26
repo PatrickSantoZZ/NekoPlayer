@@ -1,0 +1,9 @@
+# NekoPlayer: Nyanslator as the native bridge (appended to Google's fstab).
+# nyan_lib64 replaces /system_ext/lib64 with copies of its libraries plus
+# libnyanslator.so. On /oem: an overlay layer for /system_dlkm/etc whose
+# build.prop imports the original (mounted again below) and sets
+# ro.dalvik.vm.native.bridge. Google's signed partitions stay as they are.
+/dev/block/pci/pci0000:00/0000:00:11.0/by-name/nyan_lib64 /system_ext/lib64 erofs ro wait,first_stage_mount
+/dev/block/pci/pci0000:00/0000:00:11.0/by-name/nyanslator /oem erofs ro wait,first_stage_mount
+system_dlkm /oem/orig_system_dlkm erofs ro wait,logical,first_stage_mount
+overlay /system_dlkm/etc overlay ro,lowerdir=/oem/system_dlkm_etc:/system_dlkm/etc first_stage_mount

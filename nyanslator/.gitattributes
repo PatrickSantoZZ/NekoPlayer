@@ -1,0 +1,2 @@
+# Scripts and fstab files run inside Android: keep LF line endings on checkout.
+* text=auto eol=lf

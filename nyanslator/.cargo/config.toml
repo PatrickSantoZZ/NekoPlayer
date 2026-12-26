@@ -1,0 +1,12 @@
+# The guest tools are static x86-64 Linux programs (musl), linked with the
+# LLVM linker that ships with Rust, so no Linux toolchain is needed on Windows.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]
+
+# libnyanslator.so (Android x86-64): linked with Rust's LLVM linker against
+# the system libraries pulled from the emulator (sysroot/x86_64: libc, libdl,
+# libm, liblog), so no Android NDK is needed.
+[target.x86_64-linux-android]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-arg=-Lsysroot/x86_64", "-C", "link-arg=-z", "-C", "link-arg=max-page-size=4096"]

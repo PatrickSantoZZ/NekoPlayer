@@ -1,0 +1,9 @@
+[package]
+name = "nyan-core"
+description = "Nyanslator core: ARM64 decoder, reference interpreter and translator (platform independent)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

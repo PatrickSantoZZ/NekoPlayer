@@ -1,0 +1,17 @@
+# Build output
+/target/
+# Built boot files (tools/mkcpio.py, tools/mkdisk.py) and the library copy
+# pulled from the guest for the disk image
+/boot/
+# Bionic libraries pulled from the Android guest to link the bridge against
+# (see README); the stub source stays
+/sysroot/x86_64/
+# Compiled test programs (built from the .c files next to them)
+/tests/arm64/fptest
+/tests/arm64/fptest-x86
+/tests/arm64/selftest
+/tests/arm64/selftest-x86
+/tests/arm64/oracle
+# Load-path probe build output
+/tools/probe.so
+/tools/nyanslator-probe.img
