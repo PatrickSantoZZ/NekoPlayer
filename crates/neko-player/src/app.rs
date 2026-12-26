@@ -209,7 +209,7 @@ pub struct NekoApp {
     #[cfg(windows)]
     perf_overlay: Option<crate::perf_overlay::PerfOverlay>,
     /// Android's audio streams once read, for the audio panel.
-    audio: Option<Vec<AudioRow>>,
+    audio: Option<AudioState>,
     /// When the last shake started (UI time), for the wiggle feedback.
     shake_started: Option<f64>,
     latitude: f64,
@@ -872,50 +872,66 @@ impl NekoApp {
             ui.set_width(380.0);
             ui.heading(self.tr("audio-title"));
             ui.separator();
-            let Some(rows) = self.audio.as_mut() else {
+            let Some(state) = self.audio.as_mut() else {
                 ui.add(egui::Spinner::new().size(16.0));
                 return;
             };
-            if rows.is_empty() {
+            if state.rows.is_empty() {
                 ui.weak(self.i18n.tr("audio-unavailable"));
                 return;
             }
-            egui::Grid::new("audio-streams").num_columns(4).spacing([10.0, 10.0]).show(ui, |ui| {
-                for row in rows.iter_mut() {
-                    let mute_key = if row.muted { "audio-unmute" } else { "audio-mute" };
-                    let mute = ui
-                        .add(egui::Button::new(self.i18n.tr(mute_key)).selected(row.muted).min_size(Vec2::new(64.0, 0.0)));
-                    if mute.clicked() {
-                        row.muted = !row.muted;
-                        actions.push(Action::SetMute { stream: row.stream, muted: row.muted });
+            // While "mute all" is on at the emulator nothing is heard anyway.
+            let master = state.master == Some(true);
+            let rows = &mut state.rows;
+            ui.add_enabled_ui(!master, |ui| {
+                egui::Grid::new("audio-streams").num_columns(4).spacing([10.0, 10.0]).show(ui, |ui| {
+                    for row in rows.iter_mut() {
+                        let mute_key = if row.muted { "audio-unmute" } else { "audio-mute" };
+                        // Android keeps its alarm stream audible (at least 1, no mute).
+                        let mutable = row.stream != ALARM_STREAM;
+                        let mute = ui
+                            .add_enabled(
+                                mutable,
+                                egui::Button::new(self.i18n.tr(mute_key)).selected(row.muted).min_size(Vec2::new(64.0, 0.0)),
+                            )
+                            .on_disabled_hover_text(self.i18n.tr("audio-alarm-no-mute"));
+                        if mute.clicked() {
+                            row.muted = !row.muted;
+                            actions.push(Action::SetMute { stream: row.stream, muted: row.muted });
+                        }
+                        ui.label(self.i18n.tr(stream_key(row.stream)));
+                        ui.spacing_mut().slider_width = AUDIO_SLIDER_WIDTH;
+                        let slider = ui.add_enabled(
+                            !row.muted,
+                            egui::Slider::new(&mut row.percent, 0..=100).show_value(false),
+                        );
+                        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                            row.level = percent_to_level(row.percent, row.max);
+                            actions.push(Action::SetVolume { stream: row.stream, level: row.level });
+                        }
+                        let shown = if row.muted { "–".to_owned() } else { format!("{} %", row.percent) };
+                        ui.label(RichText::new(shown).color(ICON));
+                        ui.end_row();
                     }
-                    ui.label(self.i18n.tr(stream_key(row.stream)));
-                    ui.spacing_mut().slider_width = AUDIO_SLIDER_WIDTH;
-                    let slider = ui.add_enabled(
-                        !row.muted,
-                        egui::Slider::new(&mut row.percent, 0..=100).show_value(false),
-                    );
-                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-                        row.level = percent_to_level(row.percent, row.max);
-                        actions.push(Action::SetVolume { stream: row.stream, level: row.level });
-                    }
-                    let shown = if row.muted { "–".to_owned() } else { format!("{} %", row.percent) };
-                    ui.label(RichText::new(shown).color(ICON));
-                    ui.end_row();
-                }
+                });
             });
             ui.add_space(8.0);
             ui.separator();
-            let all_muted = rows.iter().all(|r| r.muted);
+            // The own engine mutes at the emulator (also the alarm); other
+            // engines only have Android's streams.
+            let all_muted = state.master.unwrap_or_else(|| state.rows.iter().all(|r| r.muted || r.stream == ALARM_STREAM));
             let key = if all_muted { "audio-unmute-all" } else { "audio-mute-all" };
             if ui.add(egui::Button::new(self.i18n.tr(key)).selected(all_muted)).clicked() {
-                for row in rows.iter_mut() {
+                for row in state.rows.iter_mut().filter(|r| r.stream != ALARM_STREAM) {
                     row.muted = !all_muted;
+                }
+                if state.master.is_some() {
+                    state.master = Some(!all_muted);
                 }
                 actions.push(Action::MuteAll(!all_muted));
             }
             ui.add_space(4.0);
-            ui.weak(self.i18n.tr("audio-hint"));
+            ui.weak(self.i18n.tr(if master { "audio-master-hint" } else { "audio-hint" }));
         });
         for action in actions {
             self.engine_action(ctx, action, "tool-volume");
@@ -1702,6 +1718,17 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// Android's alarm stream (`AudioManager.STREAM_ALARM`): it cannot be muted.
+const ALARM_STREAM: u32 = 4;
+
+/// What the audio panel shows.
+#[derive(Debug, Clone, PartialEq)]
+struct AudioState {
+    rows: Vec<AudioRow>,
+    /// The emulator-wide mute (own engine only).
+    master: Option<bool>,
+}
+
 /// One Android audio stream in the audio panel.
 #[derive(Debug, Clone, PartialEq)]
 struct AudioRow {
@@ -1713,16 +1740,18 @@ struct AudioRow {
     percent: u32,
 }
 
-/// The lines "<stream> <level> <max> <0|1>" of [Action::ReadVolume].
-fn parse_audio(answer: &str) -> Vec<AudioRow> {
-    answer
+/// The lines "<stream> <level> <max> <0|1>" and "master <0|1>" of [Action::ReadVolume].
+fn parse_audio(answer: &str) -> AudioState {
+    let master = answer.lines().find_map(|l| l.trim().strip_prefix("master ")).map(|v| v.trim() == "1");
+    let rows = answer
         .lines()
         .filter_map(|line| {
             let mut n = line.split_whitespace().map(|v| v.parse::<u32>().ok());
             let (stream, level, max, muted) = (n.next()??, n.next()??, n.next()??, n.next()??);
             Some(AudioRow { stream, level, max, muted: muted != 0, percent: level_to_percent(level, max) })
         })
-        .collect()
+        .collect();
+    AudioState { rows, master }
 }
 
 /// Text key of an Android audio stream's name.
@@ -1987,7 +2016,10 @@ mod tests {
 
     #[test]
     fn audio_answer_becomes_rows() {
-        let rows = parse_audio("3 0 15 1\n2 5 7 0\nbroken\n");
+        let state = parse_audio("3 0 15 1\n2 5 7 0\nbroken\nmaster 1\n");
+        assert_eq!(state.master, Some(true));
+        assert_eq!(parse_audio("3 0 15 1\n").master, None);
+        let rows = state.rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], AudioRow { stream: 3, level: 0, max: 15, muted: true, percent: 0 });
         assert_eq!(rows[1].percent, 71);

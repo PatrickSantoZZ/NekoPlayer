@@ -42,6 +42,7 @@ than on Linux; `0007` adds a device, `0008` helps NekoPlayer's boot readahead:
 | `0015-windows-audio-silence` | Silence is not sent to Windows: after a second of silence from Android (volume 0, a paused or idle stream) crosvm releases its Windows audio stream, so Windows' audio engine no longer mixes and resamples it (with a 192 kHz output and a demanding game beside it, that made every program's sound crack); the first sound brings the stream back |
 | `0016-disk-chunk-cache-shared-fetch` | A read of a chunk that is being fetched waits for that fetch instead of reading the chunk again: the guest's read-ahead sends both halves of a chunk at once, so every byte was read twice from the disk (measured 180 MB asked, 358 MB read; now x1.01, parallel reads 23 → 33 MB/s) |
 | `0017-disk-prefetch-one-handle` | The prefetch opens the image once and keeps it open: Windows drops its whole file cache of a sparse file whenever a second handle to it is closed, even one that only read, so a handle per prefetch request emptied the cache of the whole data disk |
+| `0018-windows-audio-mute` | Emulator-wide mute: while the file named by `CROSVM_AUDIO_MUTE_FILE` exists, playback is silence (and the Windows stream is released after a second). Android cannot silence everything itself: its alarm stream keeps a volume of at least 1 and ignores mute |
 
 Fixes that are bugs in crosvm itself are candidates to send upstream; each one
 accepted there makes this folder smaller.

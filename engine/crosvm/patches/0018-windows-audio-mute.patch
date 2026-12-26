@@ -1,0 +1,76 @@
+Windows audio: emulator-wide mute. CROSVM_AUDIO_MUTE_FILE names a file;
+while it exists playback is silence, so the Windows stream is released after
+a second (patch 0015). Android cannot silence everything itself: its alarm
+stream keeps a volume of at least 1 and ignores mute. NekoPlayer's "mute
+all" creates the file.
+
+diff --git a/win_audio/src/win_audio_impl/async_stream.rs b/win_audio/src/win_audio_impl/async_stream.rs
+index fe0264e..2f7bc61 100644
+--- a/win_audio/src/win_audio_impl/async_stream.rs
++++ b/win_audio/src/win_audio_impl/async_stream.rs
+@@ -312,6 +312,11 @@ impl AsyncBufferCommit for DeviceRendererWrapper {
+         // engine no longer mixes and resamples it for nothing. The `Noop` stream
+         // paces the guest meanwhile; the first period with sound brings the
+         // Windows stream back.
++        // Emulator-wide mute (NekoPlayer, see `mute`): the guest's audio becomes
++        // silence, which also releases the Windows stream after a second.
++        if super::mute::muted() {
++            self.intermediate_buffer.fill(0);
++        }
+         let silent = self.intermediate_buffer.iter().all(|&b| b == 0);
+         if let RendererStream::Noop(noop_renderer) = &self.renderer_stream {
+             if self.asleep && !silent && self.wake_period.is_none() {
+diff --git a/win_audio/src/win_audio_impl/mod.rs b/win_audio/src/win_audio_impl/mod.rs
+index 18df239..cda5fec 100644
+--- a/win_audio/src/win_audio_impl/mod.rs
++++ b/win_audio/src/win_audio_impl/mod.rs
+@@ -7,6 +7,7 @@
+ pub mod async_stream;
+ mod completion_handler;
+ mod device_notification;
++mod mute;
+ mod wave_format;
+ 
+ use std::convert::From;
+diff --git a/win_audio/src/win_audio_impl/mute.rs b/win_audio/src/win_audio_impl/mute.rs
+new file mode 100644
+index 0000000..9ffb066
+--- /dev/null
++++ b/win_audio/src/win_audio_impl/mute.rs
+@@ -0,0 +1,36 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Emulator-wide mute (NekoPlayer). `CROSVM_AUDIO_MUTE_FILE` names a file:
++//! while it exists, playback is silence, so the Windows audio stream is
++//! released after a second (see the silence handling in `async_stream`).
++//! Android itself cannot silence everything (its alarm stream keeps a volume
++//! of at least 1 and ignores mute), so the host mutes instead.
++
++use std::path::PathBuf;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
++use std::sync::Once;
++use std::time::Duration;
++
++/// How often the file is looked for.
++const POLL: Duration = Duration::from_millis(200);
++
++static MUTED: AtomicBool = AtomicBool::new(false);
++static WATCH: Once = Once::new();
++
++/// Whether playback is muted right now.
++pub(crate) fn muted() -> bool {
++    WATCH.call_once(|| {
++        let Some(path) = std::env::var_os("CROSVM_AUDIO_MUTE_FILE").map(PathBuf::from) else {
++            return;
++        };
++        MUTED.store(path.exists(), Ordering::Relaxed);
++        let _ = std::thread::Builder::new().name("audio-mute".into()).spawn(move || loop {
++            std::thread::sleep(POLL);
++            MUTED.store(path.exists(), Ordering::Relaxed);
++        });
++    });
++    MUTED.load(Ordering::Relaxed)
++}

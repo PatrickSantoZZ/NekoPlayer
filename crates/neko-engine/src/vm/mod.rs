@@ -325,6 +325,8 @@ impl Vm {
         // crosvm records every disk read of this start (boot and app read-ahead
         // lists are cut from it) and takes prefetch requests (crosvm patches 0008, 0012).
         command.envs(readahead::recording_env(&trace)).env("CROSVM_DISK_CONTROL", &control);
+        // Emulator-wide mute: while this file exists crosvm plays silence (patch 0018).
+        command.env("CROSVM_AUDIO_MUTE_FILE", dir.join(AUDIO_MUTE_FILE));
         if let Some(platform) = angle {
             command.env("ANDROID_EGL_ON_EGL", "1").env("ANGLE_DEFAULT_PLATFORM", platform);
         }
@@ -436,6 +438,25 @@ impl Vm {
     }
 
     /// Access to Android's helper service; None without NekoPlayer's ADB key.
+    /// Mutes or unmutes everything Android plays, at the emulator (Android
+    /// cannot silence its alarm stream). Kept until changed, also across restarts.
+    pub fn set_audio_muted(&self, muted: bool) -> io::Result<()> {
+        let file = self.dir.join(AUDIO_MUTE_FILE);
+        if muted {
+            fs::write(file, b"")
+        } else {
+            match fs::remove_file(file) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
+        }
+    }
+
+    /// Whether the emulator-wide mute is on.
+    pub fn audio_muted(&self) -> bool {
+        self.dir.join(AUDIO_MUTE_FILE).exists()
+    }
+
     pub fn adbd(&self) -> Option<std::sync::Arc<AdbdLink>> {
         self.adbd.clone()
     }
@@ -638,6 +659,9 @@ impl Vm {
         }
     }
 }
+
+/// Marker file in the instance's `vm` folder: crosvm plays silence while it exists.
+const AUDIO_MUTE_FILE: &str = "audio-muted";
 
 impl Drop for Vm {
     /// crosvm never outlives its Vm: a shut-down Android gets [`SHUTDOWN_WAIT`]

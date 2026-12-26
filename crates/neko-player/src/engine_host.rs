@@ -146,7 +146,8 @@ pub enum Action {
     /// Files dropped onto the window: APKs are installed, everything else is copied.
     Dropped(Vec<PathBuf>),
     /// Reads Android's audio streams for the audio panel; the outcome is one
-    /// "<stream> <level> <max> <0|1 muted>" per line (see [`volumes_text`]).
+    /// "<stream> <level> <max> <0|1 muted>" per line (see [`volumes_text`]),
+    /// with the own engine also "master <0|1>" (the emulator-wide mute).
     ReadVolume,
     /// Sets one audio stream's level (Android's own steps; not the Windows mixer).
     SetVolume { stream: u32, level: u32 },
@@ -654,9 +655,21 @@ impl EngineHost {
                 // Everything else goes through NekoPlayer's private line to adbd.
                 _ => {
                     let Some(link) = vm.adbd() else { return false };
+                    // "Mute all" also mutes at the emulator: Android cannot
+                    // silence its alarm stream.
+                    if let Action::MuteAll(muted) = &action
+                        && let Err(e) = vm.set_audio_muted(*muted)
+                    {
+                        let _ = self.tx.send(ActionOutcome { action, result: Err(Some(e.to_string())) });
+                        return true;
+                    }
+                    let master = vm.audio_muted();
                     let (tx, waker) = (self.tx.clone(), self.waker.clone());
                     thread::spawn(move || {
-                        let result = perform_adbd(&action, &link);
+                        let mut result = perform_adbd(&action, &link);
+                        if let (Action::ReadVolume, Ok(text)) = (&action, &mut result) {
+                            text.push_str(&format!("master {}\n", u8::from(master)));
+                        }
                         let _ = tx.send(ActionOutcome { action, result });
                         if let Some(ctx) = waker {
                             ctx.request_repaint();
