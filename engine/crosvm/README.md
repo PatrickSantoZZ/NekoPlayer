@@ -39,6 +39,7 @@ than on Linux; `0007` adds a device, `0008` helps NekoPlayer's boot readahead:
 | `0012-disk-prefetch` | Prefetch requests from NekoPlayer (`CROSVM_DISK_CONTROL`): a disk reads the listed parts (what an app read when it started before) into its chunk cache, sorted, in runs of up to 4 MiB; the read trace stops at 256 MB |
 | `0013-mouse-wheel-and-back` | Mouse wheel (and tilt wheel) scrolls in touchscreen mode: a second finger is moved at an even pace with easing, so Android's scroll prediction does not overshoot; right button and the back side button send Back; side buttons are told apart correctly |
 | `0014-clean-shutdown` | Shutdown no longer ends in a forced kill (exit 0xe000007c): disks flush before punching their deferred discards, punch only whole 64 KiB units, largest first, within 2 s; the generic metrics process is killed at once instead of after a 3 s wait |
+| `0015-windows-audio-silence` | Silence is not sent to Windows: after a second of silence from Android (volume 0, a paused or idle stream) crosvm releases its Windows audio stream, so Windows' audio engine no longer mixes and resamples it (with a 192 kHz output and a demanding game beside it, that made every program's sound crack); the first sound brings the stream back |
 
 Fixes that are bugs in crosvm itself are candidates to send upstream; each one
 accepted there makes this folder smaller.

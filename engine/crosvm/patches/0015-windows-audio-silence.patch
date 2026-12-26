@@ -1,0 +1,113 @@
+Windows audio: no silence to Windows. After a second of silence from the
+guest (volume 0, a paused or idle stream) the Windows audio stream is
+released, so Windows' audio engine no longer mixes and resamples it for
+nothing (with a 192 kHz output and a demanding game beside it, that load made
+every program's sound crack). The Noop stream paces the guest meanwhile; the
+first period with sound recreates the Windows stream and is played first.
+
+diff --git a/win_audio/src/win_audio_impl/async_stream.rs b/win_audio/src/win_audio_impl/async_stream.rs
+index 01d21c9..fe0264e 100644
+--- a/win_audio/src/win_audio_impl/async_stream.rs
++++ b/win_audio/src/win_audio_impl/async_stream.rs
+@@ -200,13 +200,27 @@ impl AsyncPlaybackBufferStream for WinAudioRenderer {
+                 .is_device_available
+                 .fetch_and(false, Ordering::SeqCst)
+             {
++                let woke = std::mem::replace(&mut self.device.asleep, false);
+                 match self.unregister_notification_client_and_make_new_device_renderer(ex) {
+-                    Ok(()) => {}
+-                    Err(e) => warn!(
+-                        "Making a new DeviceRenderer failed in the middle of playback. \
++                    Ok(()) => {
++                        if woke {
++                            base::info!("Guest plays sound again: Windows audio stream restarted");
++                        }
++                        // The period with sound that woke the stream is played first.
++                        if let (Some(period), RendererStream::Device((_, playback_resampler_buffer))) =
++                            (self.device.wake_period.take(), &mut self.device.renderer_stream)
++                        {
++                            playback_resampler_buffer.convert_and_add(&period);
++                        }
++                    }
++                    Err(e) => {
++                        self.device.wake_period = None;
++                        warn!(
++                            "Making a new DeviceRenderer failed in the middle of playback. \
+                             Will continue using NoopStream and listening for new devices: {}",
+-                        e
+-                    ),
++                            e
++                        )
++                    }
+                 };
+             }
+         }
+@@ -293,6 +307,40 @@ impl AsyncBufferCommit for DeviceRendererWrapper {
+             );
+         }
+ 
++        // Silence is not sent to Windows: after a second of it (guest volume 0, a
++        // paused or idle stream) the Windows stream is released, so the audio
++        // engine no longer mixes and resamples it for nothing. The `Noop` stream
++        // paces the guest meanwhile; the first period with sound brings the
++        // Windows stream back.
++        let silent = self.intermediate_buffer.iter().all(|&b| b == 0);
++        if let RendererStream::Noop(noop_renderer) = &self.renderer_stream {
++            if self.asleep && !silent && self.wake_period.is_none() {
++                self.wake_period = Some(self.intermediate_buffer.clone());
++                noop_renderer.is_device_available.store(true, Ordering::SeqCst);
++            }
++            return;
++        }
++        self.silent_frames = if silent { self.silent_frames + nframes } else { 0 };
++        if self.silent_frames >= self.guest_frame_rate as usize {
++            match Self::create_noop_stream_with_device_notification(
++                self.num_channels,
++                self.guest_frame_rate,
++                self.incoming_buffer_size_in_frames,
++            ) {
++                Ok(noop) => {
++                    base::info!("Guest plays only silence: Windows audio stream released");
++                    self.renderer_stream = noop;
++                    self.asleep = true;
++                    self.silent_frames = 0;
++                    return;
++                }
++                Err(e) => {
++                    warn!("Could not release the Windows audio stream during silence: {}", e);
++                    self.silent_frames = 0;
++                }
++            }
++        }
++
+         match &mut self.renderer_stream {
+             RendererStream::Device((device_renderer, playback_resampler_buffer)) => {
+                 // `intermediate_buffer` will contain audio samples from CrosVm's emulated audio
+diff --git a/win_audio/src/win_audio_impl/mod.rs b/win_audio/src/win_audio_impl/mod.rs
+index 782cb40..18df239 100644
+--- a/win_audio/src/win_audio_impl/mod.rs
++++ b/win_audio/src/win_audio_impl/mod.rs
+@@ -401,6 +401,13 @@ pub(crate) struct DeviceRendererWrapper {
+     guest_frame_rate: u32,
+     // incoming buffer size from the guest per period.
+     incoming_buffer_size_in_frames: usize,
++    // Frames of silence the guest has played in a row on the device.
++    silent_frames: usize,
++    // The device stream was released because the guest played only silence; the
++    // `Noop` stream paces the guest until it plays sound again.
++    asleep: bool,
++    // The first period with sound while asleep, played once the device is back.
++    wake_period: Option<Vec<u8>>,
+ }
+ 
+ impl DeviceRendererWrapper {
+@@ -458,6 +465,9 @@ impl DeviceRendererWrapper {
+             guest_bit_depth,
+             guest_frame_rate,
+             incoming_buffer_size_in_frames,
++            silent_frames: 0,
++            asleep: false,
++            wake_period: None,
+         })
+     }
+ 
