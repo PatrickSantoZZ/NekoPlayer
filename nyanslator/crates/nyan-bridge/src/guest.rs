@@ -413,8 +413,11 @@ pub fn start_wallprof() {
         return;
     }
     std::thread::spawn(|| {
-        // tid -> (name, (place, running) -> samples)
-        let mut stats: HashMap<i32, (String, HashMap<(u64, bool), u64>)> = HashMap::new();
+        // tid -> (name, (place, state, kernel wait) -> samples). State: R
+        // running, S asleep, D uninterruptible (disk); the kernel function a
+        // sleeping thread waits in comes from wchan (an app's /proc files
+        // belong to root, so the owner-only syscall file is not readable).
+        let mut stats: HashMap<i32, (String, HashMap<(u64, u8, String), u64>)> = HashMap::new();
         let mut last = std::time::Instant::now();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -437,28 +440,44 @@ pub fn start_wallprof() {
                 }
                 // Field 3 of stat: R running, S/D sleeping.
                 let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap_or_default();
-                let running = stat.rsplit(')').next().and_then(|r| r.trim_start().chars().next()) == Some('R');
-                *e.1.entry((host, running)).or_default() += 1;
+                let state = stat.rsplit(')').next().and_then(|r| r.trim_start().bytes().next()).unwrap_or(b'?');
+                let wait = if state == b'R' {
+                    String::new()
+                } else {
+                    std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan")).unwrap_or_default()
+                };
+                *e.1.entry((host, state, wait)).or_default() += 1;
             }
             if last.elapsed().as_secs() >= 15 {
                 last = std::time::Instant::now();
                 let mut list: Vec<_> = stats.iter().filter(|(_, (_, m))| !m.is_empty()).collect();
-                // Busiest first (every thread gets the same number of samples).
+                // Busiest first: samples where the thread really ran (every
+                // thread gets the same number of samples). Asleep inside an x86
+                // function does not count: several threads share the name
+                // UnityMain and a sleeping one pushed the main thread out.
                 list.sort_by_key(|(_, (_, m))| {
-                    std::cmp::Reverse(m.iter().filter(|((h, r), _)| *r || *h != 0).map(|(_, c)| *c).sum::<u64>())
+                    std::cmp::Reverse(m.iter().filter(|((_, st, _), _)| *st == b'R').map(|(_, c)| *c).sum::<u64>())
                 });
                 log::info("wallprof: wall-clock time of the Unity threads (last 15 s)");
                 for (tid, (name, m)) in list.iter().take(10) {
                     let total: u64 = m.values().sum();
-                    let run: u64 = m.iter().filter(|((_, r), _)| *r).map(|(_, c)| c).sum();
+                    let run: u64 = m.iter().filter(|((_, st, _), _)| *st == b'R').map(|(_, c)| c).sum();
                     let mut v: Vec<_> = m.iter().collect();
                     v.sort_by_key(|x| std::cmp::Reverse(*x.1));
                     let parts: Vec<String> = v
                         .iter()
-                        .take(8)
-                        .map(|((h, r), c)| {
+                        .take(10)
+                        .map(|((h, st, wchan), c)| {
                             let place = if *h == 0 { "ARM code".to_owned() } else { short_name(&thunks::name_at(*h)) };
-                            format!("{:.1}% {}{}", 100.0 * **c as f64 / total as f64, place, if *r { "" } else { " (asleep)" })
+                            let wait = match *st {
+                                b'R' => String::new(),
+                                st => format!(
+                                    " ({} {})",
+                                    if st == b'D' { "disk" } else { "asleep" },
+                                    if wchan.is_empty() || wchan == "0" { "?" } else { wchan.as_str() }
+                                ),
+                            };
+                            format!("{:.1}% {}{}", 100.0 * **c as f64 / total as f64, place, wait)
                         })
                         .collect();
                     log::info(&format!(
