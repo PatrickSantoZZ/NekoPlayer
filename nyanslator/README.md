@@ -142,8 +142,11 @@ SMAXP / SMINP / UMAXP / UMINP (32-bit lanes), LD1 / ST1 (1-4 registers, and
 one lane), LDXR / STXR (monitor in `Cpu`, `lock cmpxchg`), BFI / BFXIL, MRS
 TPIDR_EL0, IC IVAU (drops the translations of the line), FCVTZS / FCVTZU /
 SCVTF / UCVTF with fractional bits (general register), SCVTF / FCVTZS
-(vector, 32-bit lanes; invalid lanes to the interpreter); scalar FMIN / FMAX
-natively also for equal operands (+0 / -0). Everything else runs in the
+(vector, 32-bit lanes, FCVTZS saturating natively: x >= 2^31 to 0x7fffffff,
+NaN to 0), FCVTZU (vector, 32-bit lanes; lanes from 2^31 to the interpreter),
+SHL / USHR / SSHR / USRA / SSRA by an immediate (16-, 32-, 64-bit lanes; no
+64-bit SSHR), BSL / BIT / BIF / ORN; scalar FMIN / FMAX natively also for
+equal operands (+0 / -0). Everything else runs in the
 interpreter, one instruction at a time. Translated code needs SSE4.1 and uses
 FMA3 and AVX2 when the CPU has them.
 

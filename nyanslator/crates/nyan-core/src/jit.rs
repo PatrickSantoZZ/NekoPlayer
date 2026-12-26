@@ -1153,6 +1153,11 @@ enum NeonOp {
     /// FCVTZS (vector, 32-bit lanes): cvttps2dq; lanes x86 marks invalid
     /// (0x80000000: out of range or NaN) go to the interpreter.
     FcvtzsV,
+    /// FCVTZU (vector, single precision): float to unsigned, rounding to zero.
+    FcvtzuV,
+    /// Shift by an immediate, 16-, 32- or 64-bit lanes: SHL, USHR, SSHR, and
+    /// USRA / SSRA (shift right, then add to rd).
+    ShiftImm { kind: ShiftKind, es: u8, sh: u8 },
 }
 
 /// LDXR / STXR and BFI / BFXIL in native code (developer switch
@@ -1343,6 +1348,7 @@ fn neon(w: u32) -> Option<Neon> {
                 (0b10010, false) if size < 3 => NeonOp::Xtn { size },
                 (0b11101, false) if size == 0 => NeonOp::ScvtfV,
                 (0b11011, false) if size == 2 => NeonOp::FcvtzsV,
+                (0b11011, true) if size == 2 => NeonOp::FcvtzuV,
                 (0b01100..=0b01110, _) if size >= 2 && (size == 2 || q) => {
                     let (pred, zero_first) = match ((w >> 12) & 31, u) {
                         (0b01100, false) => (1, true),  // gt: 0 < n
@@ -1412,6 +1418,32 @@ fn neon(w: u32) -> Option<Neon> {
             };
             NeonOp::LdSt1Lane { load, esize, index, post }
         }
+        Group::ShiftImm => {
+            let immh = (w >> 19) & 15;
+            let immhb = (w >> 16) & 127;
+            let es = match immh {
+                0 => return None,
+                1 => return None, // bytes: x86 has no byte shifts
+                2..=3 => 16,
+                4..=7 => 32,
+                _ => 64,
+            };
+            if es == 64 && !q {
+                return None; // reserved
+            }
+            let right = (2 * es - immhb) as u8; // 1..=es
+            let kind = match ((w >> 11) & 31, u) {
+                (0b01010, false) => {
+                    return Some(Neon { op: NeonOp::ShiftImm { kind: ShiftKind::Shl, es: es as u8, sh: (immhb - es) as u8 }, q, rd, rn, rm: 0 });
+                }
+                (0b00000, true) => ShiftKind::Ushr,
+                (0b00000, false) if es < 64 => ShiftKind::Sshr, // no 64-bit arithmetic shift on x86
+                (0b00010, true) => ShiftKind::Usra,
+                (0b00010, false) if es < 64 => ShiftKind::Ssra,
+                _ => return None,
+            };
+            NeonOp::ShiftImm { kind, es: es as u8, sh: right }
+        }
         Group::LdStMulti => {
             let post = bit(23);
             if post && rm != 31 {
@@ -1432,6 +1464,16 @@ fn neon(w: u32) -> Option<Neon> {
         _ => return None,
     };
     Some(Neon { op, q, rd, rn, rm })
+}
+
+/// The vector shifts by an immediate done natively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShiftKind {
+    Shl,
+    Ushr,
+    Sshr,
+    Usra,
+    Ssra,
 }
 
 /// Guest vector registers a natively translated SIMD instruction uses.
@@ -1463,7 +1505,8 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
         | NeonOp::FpCmpZero { .. }
         | NeonOp::ScalarScvtf { .. }
         | NeonOp::ScvtfV
-        | NeonOp::FcvtzsV => {
+        | NeonOp::FcvtzsV
+        | NeonOp::FcvtzuV => {
             f(n.rn, false);
             f(n.rd, true);
         }
@@ -1477,6 +1520,13 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
             f(n.rn, false);
             if n.q {
                 f(n.rd, false); // XTN2 keeps the low half
+            }
+            f(n.rd, true);
+        }
+        NeonOp::ShiftImm { kind, .. } => {
+            f(n.rn, false);
+            if matches!(kind, ShiftKind::Usra | ShiftKind::Ssra) {
+                f(n.rd, false);
             }
             f(n.rd, true);
         }
@@ -1859,7 +1909,7 @@ fn insn_class(insn: &Insn) -> Class {
                     | NeonOp::FpMinMax { .. }
                     | NeonOp::FpAddPair { .. }
                     | NeonOp::ScalarMulElem { .. }
-                    | NeonOp::FcvtzsV,
+                    | NeonOp::FcvtzuV,
                 ..
             }) => Class::Control,
             Some(_) => Class::Plain,
@@ -1877,9 +1927,6 @@ fn insn_class(insn: &Insn) -> Class {
         | Insn::InsGp { .. }
         | Insn::InsElem { .. }
         | Insn::MovToGp { .. } => Class::Control,
-        Insn::VecLogic { op, .. } if !matches!(op, VecLogic::And | VecLogic::Orr | VecLogic::Eor | VecLogic::Bic) => {
-            Class::Control
-        }
         Insn::OneSrc { op, sf, .. } => match op {
             OneOp::Rev64 | OneOp::Clz | OneOp::Rbit => Class::Plain,
             OneOp::Rev32 if !sf => Class::Plain,
@@ -2837,6 +2884,64 @@ impl Translator {
                 }
                 self.vst_full(rd, r);
             }
+            Insn::VecLogic { q, op, rd, rn, rm } => {
+                // BSL / BIT / BIF with the xor trick, ORN as n | !m. Sources are
+                // fetched again where a scratch register was reused.
+                let r = match op {
+                    VecLogic::Bsl => {
+                        // d = m ^ ((n ^ m) & d)
+                        self.vreg_into(rn, 0);
+                        let m = self.vsrc(rm, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, m);
+                        let d = self.vsrc(rd, 1);
+                        self.a.sse(Some(0x66), &[0xdb], 0, d);
+                        let m = self.vsrc(rm, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, m);
+                        0
+                    }
+                    VecLogic::Bit => {
+                        // d = d ^ ((n ^ d) & m)
+                        self.vreg_into(rn, 0);
+                        let d = self.vsrc(rd, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, d);
+                        let m = self.vsrc(rm, 1);
+                        self.a.sse(Some(0x66), &[0xdb], 0, m);
+                        let d = self.vsrc(rd, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, d);
+                        0
+                    }
+                    VecLogic::Bif => {
+                        // d = d ^ ((n ^ d) & !m)
+                        self.vreg_into(rn, 0);
+                        let d = self.vsrc(rd, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, d);
+                        let m = self.vsrc(rm, 1);
+                        if m != 1 {
+                            self.a.movaps(1, m);
+                        }
+                        self.a.sse(Some(0x66), &[0xdf], 1, 0); // pandn: !m & (n ^ d)
+                        let d = self.vsrc(rd, 0);
+                        self.a.sse(Some(0x66), &[0xef], 1, d);
+                        1
+                    }
+                    _ => {
+                        // ORN: n | !m
+                        let m = self.vsrc(rm, 1);
+                        if m != 1 {
+                            self.a.movaps(1, m);
+                        }
+                        self.a.sse(Some(0x66), &[0x76], 0, 0); // all ones
+                        self.a.sse(Some(0x66), &[0xef], 1, 0);
+                        let n = self.vsrc(rn, 0);
+                        self.a.sse(Some(0x66), &[0xeb], 1, n);
+                        1
+                    }
+                };
+                if !q {
+                    self.a.movq_xx(r, r);
+                }
+                self.vst_full(rd, r);
+            }
             Insn::FmovToGp { sf, top, rd, rn } => {
                 let n = self.vsrc(rn, 0);
                 if top {
@@ -3539,9 +3644,36 @@ impl Translator {
                 finish(self, n.q, n.rd);
             }
             NeonOp::FcvtzsV => {
+                // A64 saturates: x >= 2^31 gives 0x7fffffff and NaN gives 0,
+                // where x86 gives 0x80000000 for both (below -2^31 both give
+                // 0x80000000). Unity's jobs hit those lanes often, so no slow path.
                 let x = self.vsrc(n.rn, 0);
-                self.a.sse(Some(0xf3), &[0x5b], 0, x); // cvttps2dq
-                // Lanes equal to 0x80000000 (invalid, or exactly -2^31).
+                self.a.movups_store(Mem::at(R15, OFF_VTMP), x);
+                self.a.mov_ri(Rax, 0x4f00_0000); // 2^31 as f32
+                self.a.movd_to_xmm(false, 1, Rax);
+                self.a.sse_imm(Some(0x66), &[0x70], 1, 1, 0); // pshufd: in every lane
+                if x != 0 {
+                    self.a.movaps(0, x);
+                }
+                self.a.sse_imm(None, &[0xc2], 1, 0, 2); // cmpleps: 2^31 <= x (false for NaN)
+                self.a.sse(Some(0xf3), &[0x5b], 0, 0); // cvttps2dq
+                self.a.sse(Some(0x66), &[0xef], 0, 1); // pxor: 0x80000000 -> 0x7fffffff
+                self.a.movups_load(1, Mem::at(R15, OFF_VTMP));
+                self.a.sse_imm(None, &[0xc2], 1, 1, 7); // cmpordps: not NaN
+                self.a.sse(Some(0x66), &[0xdb], 0, 1); // pand: NaN lanes 0
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::FcvtzuV => {
+                // Negative lanes and NaN give 0: maxps keeps its second operand
+                // (0) when the first is NaN. Lanes from 2^31 on (0x80000000
+                // after the conversion) take the interpreter; they are rare.
+                let x = self.vsrc(n.rn, 0);
+                if x != 0 {
+                    self.a.movaps(0, x);
+                }
+                self.a.sse(Some(0x66), &[0xef], 1, 1); // pxor: 0
+                self.a.sse(None, &[0x5f], 0, 1); // maxps xmm0, 0
+                self.a.sse(Some(0xf3), &[0x5b], 0, 0); // cvttps2dq
                 self.a.sse(Some(0x66), &[0x76], 1, 1); // all ones
                 self.a.sse_imm(Some(0x66), &[0x72], 6, 1, 31); // pslld 31
                 self.a.sse(Some(0x66), &[0x76], 1, 0); // pcmpeqd
@@ -3577,6 +3709,31 @@ impl Translator {
                     self.a.movq_xx(0, 0);
                 }
                 self.vst_full(n.rd, 0);
+            }
+            NeonOp::ShiftImm { kind, es, sh } => {
+                self.vreg_into(n.rn, 0);
+                // 66 0F 71/72/73 by lane size; /6 left, /2 logical right, /4 arithmetic right.
+                let op = match es {
+                    16 => 0x71,
+                    32 => 0x72,
+                    _ => 0x73,
+                };
+                let ext = match kind {
+                    ShiftKind::Shl => 6,
+                    ShiftKind::Ushr | ShiftKind::Usra => 2,
+                    ShiftKind::Sshr | ShiftKind::Ssra => 4,
+                };
+                self.a.sse_imm(Some(0x66), &[op], ext, 0, sh); // a shift by the lane size gives 0 / all sign bits, as in A64
+                if matches!(kind, ShiftKind::Usra | ShiftKind::Ssra) {
+                    let add = match es {
+                        16 => 0xfd, // paddw
+                        32 => 0xfe, // paddd
+                        _ => 0xd4,  // paddq
+                    };
+                    let d = self.vsrc(n.rd, 1);
+                    self.a.sse(Some(0x66), &[add], 0, d);
+                }
+                finish(self, n.q, n.rd);
             }
             NeonOp::MinMaxPair { op } => {
                 if n.q {
@@ -3890,7 +4047,7 @@ impl Translator {
             | Insn::FmovToGp { .. }
             | Insn::FmovFromGp { .. }
             | Insn::Fp1 { op: Fp1Op::Mov, .. } => true,
-            Insn::VecLogic { op, .. } => matches!(op, VecLogic::And | VecLogic::Orr | VecLogic::Eor | VecLogic::Bic),
+            Insn::VecLogic { .. } => true,
             Insn::AddSubImm { flags, .. } => !flags,
             Insn::AddSubShift { flags, sub, shift, amount, .. } => {
                 !flags && !sub && shift == Shift::Lsl && amount <= 3
@@ -4737,7 +4894,10 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 26 {
+                    let (fixed, free) = match rnd() % 29 {
+                        28 => (0x0e20_1c00, 0x60df_03ff), // AND / BIC / ORR / ORN / EOR / BSL / BIT / BIF
+                        27 => (0x0f00_0400, 0x607f_53ff), // SHL / USHR / SSHR / USRA / SSRA (vector)
+                        26 => (0x2ea1_b800, 0x4000_03ff), // FCVTZU (vector, single)
                         24 => (0x0e21_d800, 0x4000_03ff), // SCVTF (vector, single)
                         25 => (0x0ea1_b800, 0x4000_03ff), // FCVTZS (vector, single)
                         23 => (0x1e00_0000, 0x805b_ffff), // FCVTZS / SCVTF ... with fractional bits
