@@ -101,6 +101,11 @@ extern "C" fn initialize(cbs: *const jni::RuntimeCallbacks, private_dir: *const 
         // environment concurrently this early.
         unsafe { std::env::set_var("NYAN_GLOBALS", n) };
     }
+    // debug.nyanslator.native_calls=0: BL / RET through the lookup table
+    // instead of x86 call / ret (comparison runs).
+    if prop_value("debug.nyanslator.native_calls").as_deref() == Some("0") {
+        unsafe { std::env::set_var("NYAN_NO_NATIVE_CALLS", "1") };
+    }
     // Host calls straight from translated code; debug.nyanslator.inline_calls=0
     // sends each through the guest loop instead (comparison runs).
     if prop_value("debug.nyanslator.inline_calls").as_deref() != Some("0") {

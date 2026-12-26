@@ -88,6 +88,17 @@ registers into the Cpu, the call, registers back, on to the thunk's `ret`.
 Azur Lane's main thread makes ~270,000 of them a second on the title screen;
 before, each one left translated code and went through the dispatcher.
 
+Calls and returns are native (`debug.nyanslator.native_calls=0` turns it
+off): BL / BLR push the guest return address and make an x86 `call` (its
+rel32 patched straight to the target's code); RET compares x30 with that
+address and, if it matches, returns with `ret 8`, so the CPU's return
+prediction works as in native code. Anything unusual (a changed return
+address, longjmp, exceptions) takes the lookup table as before; the epilogue
+restores rsp from `cpu.host_sp`, so calls left open cost nothing; past 64 KiB
+of open calls they become plain jumps. `tests/arm64/callbench.c` measures it:
+a helper called from 64 places runs 2.5–3x faster (46–52 ms against 116–165
+ms; native x86 21 ms), calls from one place cost about a cycle more.
+
 ## State (2026-12-25, evening)
 
 Azur Lane runs to its title / login screen under Nyanslator (Unity, il2cpp,

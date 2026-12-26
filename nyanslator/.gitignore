@@ -12,6 +12,8 @@
 /tests/arm64/selftest
 /tests/arm64/selftest-x86
 /tests/arm64/oracle
+/tests/arm64/callbench
+/tests/arm64/callbench-x86
 # Load-path probe build output
 /tools/probe.so
 /tools/nyanslator-probe.img

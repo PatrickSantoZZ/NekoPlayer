@@ -8,7 +8,8 @@
 //! pointer.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use nyan_core::interp::Cpu;
 
@@ -49,8 +50,20 @@ enum Kind {
 
 struct Region {
     base: u64,
-    kinds: RwLock<Vec<Kind>>,
+    /// What each thunk calls: set once when the thunk is made, then read
+    /// without a lock (every host call reads it; a lock shared by the main
+    /// and render threads cost a cache-line transfer per call).
+    kinds: Box<[AtomicPtr<Kind>]>,
+    /// Thunks made so far (the lock also serializes making them).
+    count: Mutex<usize>,
     by_host: Mutex<HashMap<(u64, u8), u64>>,
+}
+
+impl Region {
+    fn kind(&self, i: usize) -> Option<&Kind> {
+        let p = self.kinds.get(i)?.load(Ordering::Acquire);
+        if p.is_null() { None } else { Some(unsafe { &*p }) }
+    }
 }
 
 fn region() -> &'static Region {
@@ -59,7 +72,12 @@ fn region() -> &'static Region {
         let size = (CAPACITY * 8) as u64;
         let base = sys::mmap(0, size, sys::PROT_RW, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0)
             .unwrap_or_else(|e| log::fatal(&format!("thunk region: mmap error {e}")));
-        let r = Region { base, kinds: RwLock::new(Vec::new()), by_host: Mutex::new(HashMap::new()) };
+        let r = Region {
+            base,
+            kinds: (0..CAPACITY).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+            count: Mutex::new(0),
+            by_host: Mutex::new(HashMap::new()),
+        };
         // Thunk 0 ends calls into ARM code.
         add(&r, Kind::Exit);
         r
@@ -67,8 +85,8 @@ fn region() -> &'static Region {
 }
 
 fn add(r: &Region, kind: Kind) -> u64 {
-    let mut kinds = r.kinds.write().unwrap();
-    let i = kinds.len();
+    let mut count = r.count.lock().unwrap();
+    let i = *count;
     if i >= CAPACITY {
         log::fatal("thunk region full");
     }
@@ -78,7 +96,9 @@ fn add(r: &Region, kind: Kind) -> u64 {
         (addr as *mut u32).write(svc);
         ((addr + 4) as *mut u32).write(RET);
     }
-    kinds.push(kind);
+    // Never freed: thunks live as long as the process.
+    r.kinds[i].store(Box::into_raw(Box::new(kind)), Ordering::Release);
+    *count = i + 1;
     addr
 }
 
@@ -131,7 +151,7 @@ pub fn name_at(addr: u64) -> String {
         return String::new();
     }
     let i = ((addr - r.base) / 8) as usize;
-    match r.kinds.read().unwrap().get(i) {
+    match r.kind(i) {
         Some(Kind::Host { f, .. }) => crate::guest::describe(*f),
         Some(Kind::Special { name, .. }) => format!("{name} (wrapped)"),
         Some(Kind::Missing(name)) => format!("{name} (missing)"),
@@ -145,8 +165,10 @@ pub fn name_at(addr: u64) -> String {
 pub fn dispatch(cpu: &mut Cpu) {
     let r = region();
     let i = ((cpu.pc - 4 - r.base) / 8) as usize;
-    let kind = r.kinds.read().unwrap()[i].clone();
-    match kind {
+    let Some(kind) = r.kind(i) else {
+        log::fatal(&format!("host call from {:#x}: not a thunk", cpu.pc - 4))
+    };
+    match *kind {
         Kind::Host { f, conv } => {
             let mut x = [0u64; 8];
             x.copy_from_slice(&cpu.x[..8]);
@@ -161,7 +183,7 @@ pub fn dispatch(cpu: &mut Cpu) {
             cpu.v[0] = [ret.xmm0, 0];
         }
         Kind::Special { f, tag, .. } => f(cpu, tag),
-        Kind::Missing(name) => log::fatal(&format!("ARM code called {name}, which no library defines (from {:#x})", cpu.x[30])),
+        Kind::Missing(ref name) => log::fatal(&format!("ARM code called {name}, which no library defines (from {:#x})", cpu.x[30])),
         Kind::Exit => unreachable!("exit thunk is handled by the guest loop"),
     }
 }

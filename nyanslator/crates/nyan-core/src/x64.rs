@@ -550,6 +550,28 @@ impl Asm {
         self.modrm_mem(4, base, disp);
     }
 
+    /// call rel32 (bind the fixup to the target).
+    pub fn call_rel(&mut self) -> Fixup {
+        self.b(0xe8);
+        let f = Fixup(self.pos());
+        self.d32(0);
+        f
+    }
+
+    /// call rel32 with its rel32 field 4-byte aligned (see `jmp_aligned`):
+    /// patchable while other threads run the code.
+    pub fn call_aligned(&mut self) -> Fixup {
+        let pad = (self.pos() + 1).wrapping_neg() & 3;
+        self.nop(pad);
+        self.call_rel()
+    }
+
+    /// ret imm16: return, then drop `n` more bytes of stack.
+    pub fn ret_imm(&mut self, n: u16) {
+        self.b(0xc2);
+        self.buf.extend_from_slice(&n.to_le_bytes());
+    }
+
     pub fn call_r(&mut self, r: R) {
         self.rex(false, None, Some(r), false);
         self.b(0xff);

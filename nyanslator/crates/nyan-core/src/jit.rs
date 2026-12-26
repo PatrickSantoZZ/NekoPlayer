@@ -79,6 +79,33 @@ const OFF_FLAG_SAVE: i32 = offset_of!(Cpu, flag_save) as i32;
 const OFF_V: i32 = offset_of!(Cpu, v) as i32;
 const OFF_TABLE: i32 = offset_of!(Cpu, table) as i32;
 const OFF_VTMP: i32 = offset_of!(Cpu, vtmp) as i32;
+const OFF_HOST_SP: i32 = offset_of!(Cpu, host_sp) as i32;
+const OFF_HOST_LIMIT: i32 = offset_of!(Cpu, host_limit) as i32;
+
+/// Host stack native calls may use below a region entry's frame: 16 bytes
+/// per open call, so 4096 nested calls; deeper ones are plain jumps.
+const NATIVE_STACK: i32 = 64 << 10;
+
+/// BL / BLR as x86 calls and RET as x86 ret where the return address
+/// matches (developer switch NYAN_NO_NATIVE_CALLS=1 turns it off): returns
+/// then hit the CPU's return prediction instead of an indirect jump.
+fn native_calls() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NYAN_NO_NATIVE_CALLS").is_none())
+}
+
+/// Leaves translated code: back to the region entry's frame (native calls
+/// may have left return addresses below it), callee-saved registers, ret.
+/// rax holds the status.
+fn emit_frame_exit(a: &mut Asm) {
+    a.load(3, Rsp, R15, OFF_HOST_SP);
+    a.alu_ri(Alu::Add, true, Rsp, 24);
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop(r);
+    }
+    a.ret();
+}
 
 type BlockFn = unsafe extern "sysv64" fn(*mut Cpu) -> u64;
 
@@ -409,17 +436,10 @@ impl Cache {
             a.mov_ri(Rax, start);
             a.store(3, R15, OFF_PC, Rax);
             a.alu_rr(Alu::Xor, false, Rax, Rax);
-            a.alu_ri(Alu::Add, true, Rsp, 8);
-            for r in [R15, R14, R13, R12, Rbp, Rbx] {
-                a.pop(r);
-            }
-            a.ret();
+            emit_frame_exit(&mut a);
             let stub = inner.mem.add(&a.buf);
+            unsafe { patch_site(body, stub) };
             self.used.store(inner.mem.used, Ordering::Relaxed);
-            // jmp rel32 + a 3-byte NOP over the 8-byte NOP, in one store.
-            let rel = (stub as i64 - (body as i64 + 5)) as i32 as u32 as u64;
-            let site = 0xe9 | rel << 8 | 0x00_1f_0f << 40;
-            unsafe { (*(body as *const AtomicU64)).store(site, Ordering::Release) };
         }
         self.epoch.store(inner.dropped.len(), Ordering::Release);
         hit.len()
@@ -503,6 +523,14 @@ fn zeroed_table(slots: usize) -> Box<[Slot]> {
 #[inline]
 fn slot_of(pc: u64, mask: usize) -> usize {
     ((pc >> 2) as usize) & mask
+}
+
+/// Turns the 8-byte NOP at `site` (8-byte aligned) into a jump to `target`
+/// (jmp rel32 + a 3-byte NOP), in one store: other threads may run there.
+unsafe fn patch_site(site: usize, target: usize) {
+    let rel = (target as i64 - (site as i64 + 5)) as i32 as u32 as u64;
+    let v = 0xe9 | rel << 8 | 0x00_1f_0f << 40;
+    unsafe { (*(site as *const AtomicU64)).store(v, Ordering::Release) };
 }
 
 /// Points the rel32 jump field at `field` (4-byte aligned) to `target`, in
@@ -677,6 +705,7 @@ impl Jit {
                     }
                 }
             }
+            t.emit_cold();
             t.bind_internal();
             t.epilogue();
 
@@ -1752,6 +1781,17 @@ struct Translator {
     internal: Vec<(Fixup, u64)>,
     /// Guest pc of the block emitted after the current one.
     next_block: Option<u64>,
+    /// Out-of-line code emitted at the region's end: the jumps to bind there
+    /// and what follows them.
+    cold: Vec<(Vec<Fixup>, Cold)>,
+}
+
+/// Out-of-line code of a native call: the way to its target.
+enum Cold {
+    /// Direct jump to the block at this guest pc.
+    Link(u64),
+    /// Inline lookup of the target in rcx (cpu.pc already set).
+    Lookup,
 }
 
 use R::*;
@@ -1849,6 +1889,7 @@ impl Translator {
             labels: labels.into_iter().map(|pc| (pc, None)).collect(),
             internal: Vec::new(),
             next_block: None,
+            cold: Vec::new(),
         }
     }
 
@@ -1865,6 +1906,76 @@ impl Translator {
         }
     }
 
+    /// A native call, with the Cpu current and x30 set: pushes the guest
+    /// return address `ret` and calls the target code (the returned jumps,
+    /// to bind where the way to the target is emitted); below NATIVE_STACK
+    /// it only jumps there. The callee's RET comes back here (see
+    /// BranchReg) with the guest registers in the Cpu, and a direct jump
+    /// goes on to the region at `ret` (its entry loads what it caches; the
+    /// global registers stay where they are).
+    fn native_call(&mut self, ret: u64, direct: Option<u64>) -> Vec<Fixup> {
+        self.a.alu_rm(Alu::Cmp, true, Rsp, R15, OFF_HOST_LIMIT);
+        let plain = self.a.jcc(Cc::B);
+        self.a.mov_ri(Rax, ret);
+        self.a.push(Rax);
+        let call = self.a.call_aligned();
+        if let Some(target) = direct {
+            // Straight to the target's code once it exists (patched like a
+            // jump); until then through the out-of-line way.
+            self.links.push((link_offset(call), target));
+        }
+        // The callee's RET drops the guest return address (ret 8).
+        let link = self.a.jmp_aligned();
+        self.links.push((link_offset(link), ret));
+        self.a.bind(link);
+        self.a.mov_ri(Rax, ret);
+        self.a.store(3, R15, OFF_PC, Rax);
+        self.a.alu_rr(Alu::Xor, false, Rax, Rax);
+        let f = self.a.jmp();
+        self.exits.push(f);
+        vec![plain, call]
+    }
+
+    fn emit_cold(&mut self) {
+        for (fixups, kind) in std::mem::take(&mut self.cold) {
+            for f in fixups {
+                self.a.bind(f);
+            }
+            match kind {
+                Cold::Link(target) => {
+                    let link = self.a.jmp_aligned();
+                    self.links.push((link_offset(link), target));
+                    self.a.bind(link);
+                    self.a.mov_ri(Rax, target);
+                    self.a.store(3, R15, OFF_PC, Rax);
+                    self.a.alu_rr(Alu::Xor, false, Rax, Rax);
+                    let f = self.a.jmp();
+                    self.exits.push(f);
+                }
+                Cold::Lookup => self.lookup_rcx(),
+            }
+        }
+    }
+
+    /// Jumps to the translated code of the guest address in rcx (cpu.pc
+    /// set, the Cpu current): inline lookup in the thread's table, else to
+    /// the dispatcher.
+    fn lookup_rcx(&mut self) {
+        // table[(target >> 2) & mask].pc == target -> its body.
+        self.a.mov_rr(true, Rax, Rcx);
+        self.a.shift_ri(Sh::Shr, true, Rax, 2);
+        self.a.alu_ri(Alu::And, false, Rax, self.slot_mask as i32);
+        self.a.shift_ri(Sh::Shl, true, Rax, 5);
+        self.a.alu_rm(Alu::Add, true, Rax, R15, OFF_TABLE);
+        self.a.alu_rm(Alu::Cmp, true, Rcx, Rax, 0);
+        let miss = self.a.jcc(Cc::Ne);
+        self.a.jmp_mem(Rax, offset_of!(Slot, body) as i32);
+        self.a.bind(miss);
+        self.a.alu_rr(Alu::Xor, false, Rax, Rax);
+        let f = self.a.jmp();
+        self.exits.push(f);
+    }
+
     fn bind_internal(&mut self) {
         for (f, target) in std::mem::take(&mut self.internal) {
             let pos = self.labels.iter().find(|l| l.0 == target).and_then(|l| l.1).expect("region label");
@@ -1876,9 +1987,16 @@ impl Translator {
         for r in [Rbx, Rbp, R12, R13, R14, R15] {
             self.a.push(r);
         }
-        // Six pushes plus the return address: realign to 16 for helper calls.
-        self.a.alu_ri(Alu::Sub, true, Rsp, 8);
+        // Six pushes plus the return address, then 24 bytes: aligned to 16
+        // for helper calls. [rsp + 8] holds -1, the guest return address a
+        // RET compares with when no native call is open (never matches).
+        self.a.alu_ri(Alu::Sub, true, Rsp, 24);
         self.a.mov_rr(true, R15, Rdi);
+        self.a.store(3, R15, OFF_HOST_SP, Rsp);
+        self.a.lea(Rax, Rsp, -NATIVE_STACK);
+        self.a.store(3, R15, OFF_HOST_LIMIT, Rax);
+        self.a.mov_ri(Rax, u64::MAX);
+        self.a.store(3, Rsp, 8, Rax);
         self.load_globals();
     }
 
@@ -1906,11 +2024,7 @@ impl Translator {
         for f in std::mem::take(&mut self.exits_mem) {
             self.a.bind_to(f, here);
         }
-        self.a.alu_ri(Alu::Add, true, Rsp, 8);
-        for r in [R15, R14, R13, R12, Rbp, Rbx] {
-            self.a.pop(r);
-        }
-        self.a.ret();
+        emit_frame_exit(&mut self.a);
     }
 
     fn slot(i: usize) -> i32 {
@@ -3790,6 +3904,18 @@ impl Translator {
                 }
             }
             Insn::Nop | Insn::Prefetch => {}
+            Insn::B { offset, link: true } if native_calls() => {
+                // Flags do not survive calls (ABI).
+                self.pending = None;
+                self.saved = None;
+                self.a.mov_ri(Rax, pc + 4);
+                self.st(Reg::X(30), Rax, true);
+                self.write_back();
+                let target = pc.wrapping_add(offset as u64);
+                let to_target = self.native_call(pc + 4, Some(target));
+                self.cold.push((to_target, Cold::Link(target)));
+                return true;
+            }
             Insn::B { offset, link } => {
                 if link {
                     self.a.mov_ri(Rax, pc + 4);
@@ -3846,19 +3972,21 @@ impl Translator {
                 }
                 self.write_back();
                 self.a.store(3, R15, OFF_PC, Rcx);
-                // Inline lookup: table[(target >> 2) & mask].pc == target -> its body.
-                self.a.mov_rr(true, Rax, Rcx);
-                self.a.shift_ri(Sh::Shr, true, Rax, 2);
-                self.a.alu_ri(Alu::And, false, Rax, self.slot_mask as i32);
-                self.a.shift_ri(Sh::Shl, true, Rax, 5);
-                self.a.alu_rm(Alu::Add, true, Rax, R15, OFF_TABLE);
-                self.a.alu_rm(Alu::Cmp, true, Rcx, Rax, 0);
-                let miss = self.a.jcc(Cc::Ne);
-                self.a.jmp_mem(Rax, offset_of!(Slot, body) as i32);
-                self.a.bind(miss);
-                self.a.alu_rr(Alu::Xor, false, Rax, Rax);
-                let f = self.a.jmp();
-                self.exits.push(f);
+                if link && native_calls() {
+                    let to_target = self.native_call(pc + 4, None);
+                    self.cold.push((to_target, Cold::Lookup));
+                    return true;
+                }
+                if is_ret && native_calls() {
+                    // The return address of the innermost open native call
+                    // (-1 at the frame of a region entry): x86 ret if it
+                    // matches, predicted by the CPU's return stack.
+                    self.a.alu_rm(Alu::Cmp, true, Rcx, Rsp, 8);
+                    let other = self.a.jcc(Cc::Ne);
+                    self.a.ret_imm(8);
+                    self.a.bind(other);
+                }
+                self.lookup_rcx();
                 return true;
             }
             Insn::Svc { imm } if inline_svc(imm) => {
@@ -3919,14 +4047,21 @@ mod tests {
     /// Runs `code` translated and interpreted with the same start state and
     /// checks that both end identical.
     fn both(code: &[u32], args: &[u64]) -> Cpu {
-        let mut stack_a = vec![0u64; 512];
-        let mut stack_b = vec![0u64; 512];
+        both_stack(code, args, 512, false)
+    }
+
+    /// `both` with guest stacks of `words` 64-bit words. `calls`: NZCV is
+    /// not compared (flags do not survive calls and returns in the A64
+    /// procedure call standard, and the translator drops them there).
+    fn both_stack(code: &[u32], args: &[u64], words: usize, calls: bool) -> Cpu {
+        let mut stack_a = vec![0u64; words];
+        let mut stack_b = vec![0u64; words];
         let mut a = Cpu::default();
         a.x[..args.len()].copy_from_slice(args);
         a.pc = code.as_ptr() as u64;
         let mut b = a.clone();
-        a.sp = stack_a.as_mut_ptr() as u64 + 4096;
-        b.sp = stack_b.as_mut_ptr() as u64 + 4096;
+        a.sp = stack_a.as_mut_ptr() as u64 + 8 * words as u64;
+        b.sp = stack_b.as_mut_ptr() as u64 + 8 * words as u64;
         assert_eq!(unsafe { a.run(1_000_000) }, Stop::Svc(0));
         let mut jit = Jit::with_capacity(1 << 20);
         assert_eq!(unsafe { jit.run(&mut b) }, Stop::Svc(0));
@@ -3934,6 +4069,10 @@ mod tests {
         b.flag_save = a.flag_save; // translator scratch, not guest state
         b.table = a.table;
         b.vtmp = a.vtmp;
+        (b.host_sp, b.host_limit) = (a.host_sp, a.host_limit);
+        if calls {
+            b.nzcv = a.nzcv;
+        }
         assert_eq!(format!("{a:x?}"), format!("{b:x?}"));
         b
     }
@@ -3950,6 +4089,51 @@ mod tests {
     fn calls_and_stack() {
         let code = [0xa9bf_7bfd, 0x9400_0003, 0xa8c1_7bfd, SVC, 0xd37d_f000, 0xd65f_03c0];
         assert_eq!(both(&code, &[7]).x[0], 56);
+    }
+
+    // Native calls (BL / BLR as x86 call, RET as x86 ret when the return
+    // address matches); programs assembled with clang.
+
+    #[test]
+    fn native_calls_recursive() {
+        // fib(n), recursive with a frame per call.
+        let code = [
+            0x9400_0002, SVC, 0xf100_081f, 0x5400_01a3, 0xa9be_7bfd, 0xf900_0bf3, 0xaa00_03f3, 0xd100_0400,
+            0x97ff_fffa, 0xf900_0fe0, 0xd100_0a60, 0x97ff_fff7, 0xf940_0fe1, 0x8b01_0000, 0xf940_0bf3,
+            0xa8c2_7bfd, 0xd65f_03c0,
+        ];
+        assert_eq!(both_stack(&code, &[18], 512, true).x[0], 2584);
+    }
+
+    #[test]
+    fn native_calls_deeper_than_their_stack() {
+        // sum(n) = n + sum(n - 1): 6000 open calls, more than NATIVE_STACK holds.
+        let code = [
+            0x9400_0002, SVC, 0xb400_00c0, 0xa9bf_7be0, 0xd100_0400, 0x97ff_fffd, 0xa8c1_7be1, 0x8b01_0000,
+            0xd65f_03c0,
+        ];
+        assert_eq!(both_stack(&code, &[6000], 1 << 16, true).x[0], 6000 * 6001 / 2);
+    }
+
+    #[test]
+    fn native_call_returning_elsewhere() {
+        // The callee moves its return address one instruction on.
+        let code = [0x9400_0004, 0x9100_2800, 0x9101_9000, SVC, 0x9100_13de, 0xd65f_03c0];
+        assert_eq!(both(&code, &[1]).x[0], 101);
+        // BLR.
+        let code = [0x1000_0088, 0xd63f_0100, 0x9100_0400, SVC, 0x9100_1400, 0xd65f_03c0];
+        assert_eq!(both(&code, &[3]).x[0], 9);
+    }
+
+    #[test]
+    fn native_calls_left_open() {
+        // 10000 times: f calls g, g returns straight to f's caller, so f's
+        // and g's native calls stay open (like longjmp).
+        let code = [
+            0xd284_e214, 0x9400_0004, 0xf100_0694, 0x54ff_ffc1, SVC, 0xaa1e_03e9, 0x9400_0003, 0x910f_a000,
+            0xd65f_03c0, 0x9100_0400, 0xaa09_03fe, 0xd65f_03c0,
+        ];
+        assert_eq!(both(&code, &[0]).x[0], 10000);
     }
 
     #[test]
@@ -4239,6 +4423,7 @@ mod tests {
             b.flag_save = a.flag_save; // translator scratch, not guest state
             b.table = a.table;
             b.vtmp = a.vtmp;
+            (b.host_sp, b.host_limit) = (a.host_sp, a.host_limit);
             assert_eq!(a.x[28] - buf_a.as_ptr() as u64, b.x[28] - buf_b.as_ptr() as u64, "round {round}: base");
             b.x[28] = a.x[28];
             // The exclusive monitor's address points into the buffer too.

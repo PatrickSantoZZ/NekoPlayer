@@ -36,6 +36,11 @@ pub struct Cpu {
     /// Scratch for translated code: one vector value kept across a few
     /// instructions (not architectural state).
     pub vtmp: [u64; 2],
+    /// For translated code: the host stack pointer at the frame of the
+    /// running region entry, and the lowest it may go for native calls
+    /// (BL as x86 call, see jit.rs). Not architectural state.
+    pub host_sp: u64,
+    pub host_limit: u64,
     /// Address of the last IC IVAU (code at it changed): the translator
     /// drops its translations of that cache line.
     pub ic_inval: u64,
