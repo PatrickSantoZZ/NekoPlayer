@@ -1,0 +1,370 @@
+Disk chunk cache: a read of a chunk that is being fetched waits for that
+fetch instead of reading the chunk again. The guest's read-ahead sends both
+halves of a 256 KiB chunk at once; each fetched the whole chunk, so crosvm
+read every byte twice from the disk (measured: 180 MB asked, 358 MB read)
+and the hard disk's queue doubled. If the fetch fails or a change touches
+the chunk meanwhile, the waiting read reads it itself as before.
+
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index eb2a967..fb978b2 100644
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -241,8 +241,24 @@ impl Drop for InvalidateOnDrop<'_> {
+     }
+ }
+ 
++/// Aborts a chunk fetch whose request is dropped before it ends, so reads
++/// waiting for it do not wait forever.
++struct FetchGuard<'a> {
++    cache: &'a crate::chunk_cache::ChunkCache,
++    index: u64,
++    done: bool,
++}
++
++impl Drop for FetchGuard<'_> {
++    fn drop(&mut self) {
++        if !self.done {
++            self.cache.abort_fetch(self.index);
++        }
++    }
++}
++
+ /// Serves a read through the chunk cache: missing chunks are fetched whole
+-/// with one disk read each.
++/// with one disk read each; a read of a chunk being fetched waits for it.
+ async fn read_cached(
+     cache: &crate::chunk_cache::ChunkCache,
+     disk: &dyn AsyncDisk,
+@@ -263,21 +279,33 @@ async fn read_cached(
+                     info!("disk read cache: {hits} hits, {misses} misses, {chunks} chunks held");
+                 }
+                 let fetch_len = chunk_size.min(disk_size - chunk_start) as usize;
+-                let keep = cache.begin_fetch(index);
+-                match read_full(disk, chunk_start, fetch_len).await {
+-                    Ok(data) => {
+-                        let data = Arc::new(data);
+-                        if keep {
+-                            cache.end_fetch(index, data.clone());
+-                        }
+-                        data
+-                    }
+-                    Err(e) => {
+-                        if keep {
+-                            cache.abort_fetch(index);
++                let shared = match cache.begin_fetch(index) {
++                    // Another read of this chunk is fetching it: wait for it
++                    // instead of reading the chunk a second time.
++                    crate::chunk_cache::FetchRole::Join(fetch) => fetch.wait().await,
++                    crate::chunk_cache::FetchRole::Lead => {
++                        // Ends the fetch for the waiting reads even if this
++                        // request is dropped half-way.
++                        let mut guard = FetchGuard { cache, index, done: false };
++                        let result = read_full(disk, chunk_start, fetch_len).await;
++                        guard.done = true;
++                        match result {
++                            Ok(data) => {
++                                let data = Arc::new(data);
++                                cache.end_fetch(index, data.clone());
++                                Some(data)
++                            }
++                            Err(e) => {
++                                cache.abort_fetch(index);
++                                return Err(e);
++                            }
+                         }
+-                        return Err(e);
+                     }
++                };
++                match shared {
++                    Some(data) => data,
++                    // The fetch failed or a change touched the chunk: read it here.
++                    None => Arc::new(read_full(disk, chunk_start, fetch_len).await?),
+                 }
+             }
+         };
+diff --git a/devices/device_virtio_block/src/chunk_cache.rs b/devices/device_virtio_block/src/chunk_cache.rs
+index 20b6ff7..9384fa3 100644
+--- a/devices/device_virtio_block/src/chunk_cache.rs
++++ b/devices/device_virtio_block/src/chunk_cache.rs
+@@ -18,11 +18,21 @@
+ //! fetched at that moment, so a fetch that may have read the old data is not
+ //! kept. The guest may still get old or new data for a read that overlaps a
+ //! write in flight, as with any device (in-flight requests have no order).
++//!
++//! A read that misses a chunk already being fetched waits for that fetch
++//! instead of reading the chunk again: the guest's read-ahead sends both
++//! halves of a chunk at once, and each used to fetch the whole chunk (every
++//! byte read twice from the disk).
+ 
+ use std::collections::BTreeMap;
+ use std::collections::HashMap;
++use std::future::Future;
++use std::pin::Pin;
+ use std::sync::Arc;
+ use std::sync::Mutex;
++use std::task::Context;
++use std::task::Poll;
++use std::task::Waker;
+ 
+ pub struct ChunkCache {
+     chunk_size: u64,
+@@ -37,12 +47,65 @@ struct Inner {
+     /// Last use -> chunk index, oldest first.
+     lru: BTreeMap<u64, u64>,
+     tick: u64,
+-    /// Chunks being fetched; `true` once a change touched them meanwhile.
+-    fetching: HashMap<u64, bool>,
++    /// Chunks being fetched: `true` once a change touched them meanwhile, and
++    /// the fetch other reads of the chunk wait for.
++    fetching: HashMap<u64, (bool, Arc<Fetch>)>,
+     pub hits: u64,
+     pub misses: u64,
+ }
+ 
++/// A running fetch of one chunk, for the reads that wait for it.
++#[derive(Default)]
++pub struct Fetch {
++    /// The outcome once known (`None`: not usable, read it yourself) and the
++    /// reads waiting until then.
++    state: Mutex<(Option<Option<Arc<Vec<u8>>>>, Vec<Waker>)>,
++}
++
++impl Fetch {
++    fn finish(&self, outcome: Option<Arc<Vec<u8>>>) {
++        let wakers = {
++            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++            state.0 = Some(outcome);
++            std::mem::take(&mut state.1)
++        };
++        for waker in wakers {
++            waker.wake();
++        }
++    }
++
++    /// Waits for the fetch: its data, or `None` if it failed or a change
++    /// touched the chunk meanwhile.
++    pub fn wait(self: Arc<Self>) -> FetchWait {
++        FetchWait(self)
++    }
++}
++
++/// Future of [`Fetch::wait`].
++pub struct FetchWait(Arc<Fetch>);
++
++impl Future for FetchWait {
++    type Output = Option<Arc<Vec<u8>>>;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
++        match &state.0 {
++            Some(outcome) => Poll::Ready(outcome.clone()),
++            None => {
++                state.1.push(cx.waker().clone());
++                Poll::Pending
++            }
++        }
++    }
++}
++
++/// What a read that missed a chunk does: fetch it, or wait for the fetch
++/// that is already running.
++pub enum FetchRole {
++    Lead,
++    Join(Arc<Fetch>),
++}
++
+ impl ChunkCache {
+     /// A cache of up to `capacity_bytes` in chunks of `chunk_size` bytes
+     /// (a power of two, at least 4 KiB).
+@@ -103,25 +166,29 @@ impl ChunkCache {
+         self.lock().chunks.contains_key(&index)
+     }
+ 
+-    /// Starts fetching chunk `index`; false if another fetch of it is running
+-    /// (then this one must not keep its result).
+-    pub fn begin_fetch(&self, index: u64) -> bool {
++    /// Starts fetching chunk `index` ([`FetchRole::Lead`]: end it with
++    /// [`end_fetch`](Self::end_fetch) or [`abort_fetch`](Self::abort_fetch)),
++    /// or joins the fetch of it that is already running.
++    pub fn begin_fetch(&self, index: u64) -> FetchRole {
+         let mut inner = self.lock();
+-        if inner.fetching.contains_key(&index) {
+-            return false;
++        if let Some((_, fetch)) = inner.fetching.get(&index) {
++            return FetchRole::Join(fetch.clone());
+         }
+-        inner.fetching.insert(index, false);
+-        true
++        inner.fetching.insert(index, (false, Arc::new(Fetch::default())));
++        FetchRole::Lead
+     }
+ 
+     /// Ends a fetch started with [`begin_fetch`](Self::begin_fetch) and keeps
+     /// `data` unless a change touched the chunk meanwhile.
+     pub fn end_fetch(&self, index: u64, data: Arc<Vec<u8>>) {
+         let mut inner = self.lock();
+-        let touched = inner.fetching.remove(&index).unwrap_or(true);
++        let Some((touched, fetch)) = inner.fetching.remove(&index) else { return };
+         if touched {
++            drop(inner);
++            fetch.finish(None);
+             return;
+         }
++        fetch.finish(Some(data.clone()));
+         inner.tick += 1;
+         let tick = inner.tick;
+         if let Some((_, old)) = inner.chunks.insert(index, (data, tick)) {
+@@ -137,7 +204,10 @@ impl ChunkCache {
+ 
+     /// A fetch failed: forget it.
+     pub fn abort_fetch(&self, index: u64) {
+-        self.lock().fetching.remove(&index);
++        let fetch = self.lock().fetching.remove(&index);
++        if let Some((_, fetch)) = fetch {
++            fetch.finish(None);
++        }
+     }
+ 
+     /// `[offset, offset + len)` changes (call before and after the change).
+@@ -152,7 +222,7 @@ impl ChunkCache {
+                     inner.lru.remove(&used);
+                 }
+             }
+-            for (index, touched) in inner.fetching.iter_mut() {
++            for (index, (touched, _)) in inner.fetching.iter_mut() {
+                 if range.contains(index) {
+                     *touched = true;
+                 }
+@@ -163,7 +233,7 @@ impl ChunkCache {
+             if let Some((_, used)) = inner.chunks.remove(&index) {
+                 inner.lru.remove(&used);
+             }
+-            if let Some(touched) = inner.fetching.get_mut(&index) {
++            if let Some((touched, _)) = inner.fetching.get_mut(&index) {
+                 *touched = true;
+             }
+         }
+@@ -184,6 +254,21 @@ mod tests {
+         Arc::new(vec![byte; 4096])
+     }
+ 
++    fn lead(c: &ChunkCache, index: u64) -> bool {
++        matches!(c.begin_fetch(index), FetchRole::Lead)
++    }
++
++    fn joined(c: &ChunkCache, index: u64) -> Arc<Fetch> {
++        match c.begin_fetch(index) {
++            FetchRole::Join(fetch) => fetch,
++            FetchRole::Lead => panic!("chunk {index} was not being fetched"),
++        }
++    }
++
++    fn outcome(fetch: &Arc<Fetch>) -> Option<Option<Arc<Vec<u8>>>> {
++        fetch.state.lock().unwrap().0.clone()
++    }
++
+     #[test]
+     fn chunk_ranges() {
+         let c = ChunkCache::new(4096, 1 << 20);
+@@ -197,7 +282,7 @@ mod tests {
+     fn fetched_chunks_are_kept_and_found() {
+         let c = ChunkCache::new(4096, 1 << 20);
+         assert!(c.get(5).is_none());
+-        assert!(c.begin_fetch(5));
++        assert!(lead(&c, 5));
+         c.end_fetch(5, data(7));
+         assert_eq!(c.get(5).unwrap()[0], 7);
+     }
+@@ -205,7 +290,7 @@ mod tests {
+     #[test]
+     fn a_change_during_the_fetch_drops_the_result() {
+         let c = ChunkCache::new(4096, 1 << 20);
+-        assert!(c.begin_fetch(3));
++        assert!(lead(&c, 3));
+         c.invalidate(3 * 4096 + 10, 1); // the guest writes into chunk 3 meanwhile
+         c.end_fetch(3, data(1)); // may hold the old data: must not be kept
+         assert!(c.get(3).is_none());
+@@ -215,7 +300,7 @@ mod tests {
+     fn changes_drop_cached_chunks() {
+         let c = ChunkCache::new(4096, 1 << 20);
+         for i in 0..4 {
+-            assert!(c.begin_fetch(i));
++            assert!(lead(&c, i));
+             c.end_fetch(i, data(i as u8));
+         }
+         c.invalidate(4096, 8192); // chunks 1 and 2
+@@ -227,23 +312,56 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_second_fetch_of_the_same_chunk_is_not_kept() {
++    fn a_second_read_waits_for_the_running_fetch() {
+         let c = ChunkCache::new(4096, 1 << 20);
+-        assert!(c.begin_fetch(9));
+-        assert!(!c.begin_fetch(9));
++        assert!(lead(&c, 9));
++        let waiting = joined(&c, 9);
++        assert!(outcome(&waiting).is_none());
+         c.end_fetch(9, data(2));
++        assert_eq!(outcome(&waiting).unwrap().unwrap()[0], 2);
+         assert!(c.get(9).is_some());
++        assert!(lead(&c, 9), "a finished fetch is not joined again");
++        c.abort_fetch(9);
++    }
++
++    #[test]
++    fn waiting_reads_get_nothing_from_a_touched_or_failed_fetch() {
++        let c = ChunkCache::new(4096, 1 << 20);
++        assert!(lead(&c, 4));
++        let waiting = joined(&c, 4);
++        c.invalidate(4 * 4096, 4096);
++        c.end_fetch(4, data(1));
++        assert_eq!(outcome(&waiting), Some(None));
++        assert!(lead(&c, 5));
++        let waiting = joined(&c, 5);
++        c.abort_fetch(5);
++        assert_eq!(outcome(&waiting), Some(None));
++    }
++
++    #[test]
++    fn the_wait_future_wakes_when_the_fetch_ends() {
++        let c = Arc::new(ChunkCache::new(4096, 1 << 20));
++        assert!(lead(&c, 1));
++        let waiting = joined(&c, 1);
++        let c2 = c.clone();
++        let t = std::thread::spawn(move || {
++            std::thread::sleep(std::time::Duration::from_millis(20));
++            c2.end_fetch(1, data(9));
++        });
++        let got = futures::executor::block_on(waiting.wait());
++        t.join().unwrap();
++        assert_eq!(got.unwrap()[0], 9);
+     }
+ 
+     #[test]
+     fn oldest_chunks_go_first() {
+         let c = ChunkCache::new(4096, 3 * 4096);
+         for i in 0..3 {
+-            assert!(c.begin_fetch(i));
++            assert!(lead(&c, i));
+             c.end_fetch(i, data(i as u8));
+         }
+         c.get(0); // 0 is used again: 1 is now the oldest
+-        assert!(c.begin_fetch(3));
++        assert!(lead(&c, 3));
+         c.end_fetch(3, data(3));
+         assert!(c.get(1).is_none());
+         assert!(c.get(0).is_some() && c.get(2).is_some() && c.get(3).is_some());
+diff --git a/devices/device_virtio_block/src/prefetch.rs b/devices/device_virtio_block/src/prefetch.rs
+index 549556d..b81e228 100644
+--- a/devices/device_virtio_block/src/prefetch.rs
++++ b/devices/device_virtio_block/src/prefetch.rs
+@@ -114,7 +114,7 @@ fn prefetch(image: &Path, cache: &ChunkCache, ranges: &[(u64, u64)], budget: u64
+         {
+             let index = indices[i];
+             i += 1;
+-            if index * chunk >= file_len || cache.contains(index) || !cache.begin_fetch(index) {
++            if index * chunk >= file_len || cache.contains(index) || !matches!(cache.begin_fetch(index), crate::chunk_cache::FetchRole::Lead) {
+                 break;
+             }
+             run.push(index);
