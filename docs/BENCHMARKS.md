@@ -41,6 +41,8 @@ nobody has to try the same thing again.
 | 2026-12-26 | same + GL shadow maps (vertex uploads without a round trip to the host) | **54.0** | **58.9** | (24.5) | (16.6) |
 | 2026-12-26 | same + translated code quality (per-point write-backs, loop tail copies, fewer interpreter fallbacks) | **55.3** | **59.8** | (26.1) | (17.0) |
 | 2026-12-26 | same + disk path fixes (Windows cache kept, no double reads), audio silence release | 54.5 | 59.0 | (26.0) | (16.7) |
+| 2026-12-26 | same + native NEON the job workers used (FRECPE / FRSQRTE, vector shifts, BSL, FCVTZU, saturating FCVTZS) | **55.6** | **59.8** | (26.8) | (17.8) |
+| 2026-12-26 | same, 7 global registers (experiment) | 55.4 | 59.6 | (27.7) | (19.1) |
 
 The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
 menu into the map, so their worst values are not comparable with the rows
@@ -64,6 +66,10 @@ The disk path fixes do not change battle FPS (same within the run-to-run
 spread). The dips below 30 FPS are the changes between map and battle: the
 wall-clock profile shows `UnityMain` running translated code 62-75 % of the
 time there and waiting for other threads the rest, with no disk waits.
+With the job workers' NEON native (their interpreter share 7-20 % -> 3-7 %)
+`UnityMain` used 67.6 %, the job workers 6.6-7.6 %. Seven global registers
+(guest registers kept in host registers across regions) made the dips a bit
+shallower but not the averages; the default stays 0.
 
 One recording per row; runs of the same setup differ by about 2 FPS, because
 no two battles play out the same. In battle Azur Lane's main thread is bound
