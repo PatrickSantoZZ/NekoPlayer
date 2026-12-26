@@ -2101,6 +2101,13 @@ struct Translator {
     /// Flags kept in cpu.flag_save (lahf + seto) while an instruction that
     /// destroys the x86 flags ran.
     saved: Option<Kind>,
+    /// The instruction that set the current flags, if running it again gives
+    /// them back (CMP / CMN with an immediate): pc, word, instruction, the
+    /// guest registers it reads. Cleared when one of those is written.
+    flag_src: Option<(u64, u32, Insn, u32)>,
+    /// `saved` is not in cpu.flag_save: restoring runs this compare again
+    /// (2 instructions instead of lahf / seto / store and load / add / sahf).
+    replay: Option<(u64, u32, Insn)>,
     /// Guest pcs of the region's blocks, and their code positions once emitted.
     labels: Vec<(u64, Option<usize>)>,
     /// Jumps between the region's blocks, bound at the end.
@@ -2230,6 +2237,8 @@ impl Translator {
             dirty,
             pending: None,
             saved: None,
+            flag_src: None,
+            replay: None,
             labels: labels.into_iter().map(|pc| (pc, None)).collect(),
             internal: Vec::new(),
             next_block: None,
@@ -2248,6 +2257,8 @@ impl Translator {
     fn begin_block(&mut self, pc: u64) {
         self.pending = None;
         self.saved = None;
+        self.replay = None;
+        self.flag_src = None;
         let (s, d) = self.clean_in.iter().find(|c| c.0 == pc).map_or((0, 0), |c| (c.1, c.2));
         self.sclean = s;
         self.dclean = d;
@@ -2519,12 +2530,20 @@ impl Translator {
             } else {
                 self.pending = None;
                 self.saved = None;
+                self.replay = None;
             }
         }
     }
 
-    /// Pending x86 flags into cpu.flag_save (uses rax).
+    /// Pending x86 flags into cpu.flag_save (uses rax), or nothing when the
+    /// compare that set them can simply run again (see `replay`).
     fn save_flags(&mut self) {
+        if let (Some(kind), Some((pc, word, insn, _))) = (self.pending, self.flag_src) {
+            self.pending = None;
+            self.saved = Some(kind);
+            self.replay = Some((pc, word, insn));
+            return;
+        }
         if let Some(kind) = self.pending.take() {
             self.a.lahf();
             self.a.setcc(Cc::O, Rax);
@@ -2535,6 +2554,12 @@ impl Translator {
 
     /// Saved flags back into the x86 flags (uses rax).
     fn restore_flags(&mut self) {
+        if let Some((pc, word, insn)) = self.replay.take() {
+            // Its sources are unchanged (see `insn`): the same flags again.
+            self.saved = None;
+            self.insn(pc, word, insn, None);
+            return;
+        }
         if let Some(kind) = self.saved.take() {
             self.a.load16(Rax, R15, OFF_FLAG_SAVE);
             self.a.add_al(0x7f); // al = 1 (OF was set) overflows: OF = 1
@@ -2548,13 +2573,15 @@ impl Translator {
         if (self.pending.is_some() || self.saved.is_some()) && flags_live(target, 2) {
             // Both paths of a conditional branch come here: do not change the
             // translator's state, only emit.
-            let (pending, saved) = (self.pending, self.saved);
+            let (pending, saved, replay, flag_src) = (self.pending, self.saved, self.replay, self.flag_src);
             self.restore_flags();
             if let Some(kind) = self.pending {
                 self.emit_flags(kind);
             }
             self.pending = pending;
             self.saved = saved;
+            self.replay = replay;
+            self.flag_src = flag_src;
         }
         if self.labels.iter().any(|l| l.0 == target) {
             // Within the region: the registers stay where they are.
@@ -4163,6 +4190,23 @@ impl Translator {
 
     /// Translates one instruction; true if it ends the block.
     fn insn(&mut self, pc: u64, word: u32, insn: Insn, _next: Option<Insn>) -> bool {
+        // A compare kept for replay needs its sources: before this instruction
+        // writes one, its flags go back into x86 form (and are saved in
+        // cpu.flag_save below if this instruction destroys them).
+        if let Some((.., srcs)) = self.flag_src {
+            let mut writes = 0u32;
+            each_reg(&insn, &mut |r, w| {
+                if let (true, Some(i)) = (w, reg_index(r)) {
+                    writes |= 1 << i;
+                }
+            });
+            if writes & srcs != 0 {
+                if self.replay.is_some() {
+                    self.restore_flags();
+                }
+                self.flag_src = None;
+            }
+        }
         // Flags still in x86 form: keep them for direct users, drop them when
         // overwritten unread, otherwise make cpu.nzcv current first.
         if let Some(kind) = self.pending.or(self.saved) {
@@ -4178,6 +4222,7 @@ impl Translator {
             if writes_flags(&insn) {
                 self.pending = None;
                 self.saved = None;
+                self.replay = None;
             } else if direct {
                 self.restore_flags();
             } else if matches!(insn, Insn::Cbz { .. } | Insn::Tbz { .. }) {
@@ -4187,6 +4232,14 @@ impl Translator {
             } else if !Self::keeps_flags(&insn) {
                 self.save_flags();
             }
+        }
+        if writes_flags(&insn) {
+            // CMP / CMN with an immediate only use rax: they can run again
+            // wherever the flags are restored.
+            self.flag_src = match insn {
+                Insn::AddSubImm { flags: true, rd: Reg::Zr, rn, .. } => reg_index(rn).map(|i| (pc, word, insn, 1u32 << i)),
+                _ => None,
+            };
         }
         match insn {
             Insn::AddSubImm { sf, sub, flags, rd, rn, imm } => {
@@ -4661,6 +4714,7 @@ impl Translator {
                 // Flags do not survive calls (ABI).
                 self.pending = None;
                 self.saved = None;
+                self.replay = None;
                 self.a.mov_ri(Rax, pc + 4);
                 self.st(Reg::X(30), Rax, true);
                 self.write_back();
@@ -4715,6 +4769,7 @@ impl Translator {
                 if link || is_ret {
                     self.pending = None;
                     self.saved = None;
+                    self.replay = None;
                 } else {
                     self.materialize();
                 }
@@ -4896,6 +4951,29 @@ mod tests {
         let code = [0x1400_0003, 0x8b00_0021, 0xf100_0400, 0x9100_0442, 0x54ff_ffa1, SVC];
         let c = both(&code, &[100]);
         assert_eq!((c.x[1], c.x[2]), (5050, 101));
+    }
+
+    #[test]
+    fn compare_replayed_after_flag_destroying_insn() {
+        // cmn x1, #12; add x3, x3, #1 (x86 add destroys the flags); cset x4, eq;
+        // cset x5, cs; cset x6, mi; cset x7, vs: the compare runs again.
+        let code = [0xb100_303f, 0x9100_0463, 0x9a9f_17e4, 0x9a9f_37e5, 0x9a9f_57e6, 0x9a9f_77e7, SVC];
+        for x1 in [(-12i64) as u64, (-13i64) as u64, 0, 0x7fff_ffff_ffff_fff8, u64::MAX] {
+            let c = both(&code, &[0, x1]);
+            assert_eq!(c.x[4], (x1.wrapping_add(12) == 0) as u64, "eq for {x1:#x}");
+        }
+        // cmp x0, #5; add x0, x0, #1 (writes the compare's source); cset x4, eq;
+        // cset x5, cs: the flags must come from before the add.
+        let code = [0xf100_141f, 0x9100_0400, 0x9a9f_17e4, 0x9a9f_37e5, SVC];
+        for x0 in [5u64, 4, 6, u64::MAX] {
+            let c = both(&code, &[x0]);
+            assert_eq!((c.x[4], c.x[5]), ((x0 == 5) as u64, (x0 >= 5) as u64), "x0 = {x0}");
+        }
+        // cmp x0, #5; add x3, x3, #1; b.ne 1f; add x2, x2, #1; 1: svc
+        let code = [0xf100_141f, 0x9100_0463, 0x5400_0041, 0x9100_0442, SVC];
+        for x0 in [5u64, 7] {
+            assert_eq!(both(&code, &[x0]).x[2], (x0 == 5) as u64);
+        }
     }
 
     #[test]
