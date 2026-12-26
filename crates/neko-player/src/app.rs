@@ -33,8 +33,8 @@ pub const SIDEBAR_WIDTH: f32 = 48.0;
 const SHAKE_SECONDS: f64 = 0.45;
 const SHAKE_AMPLITUDE: f64 = 6.0;
 const SHAKE_HZ: f64 = 11.0;
-/// Length of the volume slider in the sidebar.
-const VOLUME_SLIDER_HEIGHT: f32 = 110.0;
+/// Width of a stream's slider in the audio panel.
+const AUDIO_SLIDER_WIDTH: f32 = 180.0;
 
 const BAR: Color32 = Color32::from_rgb(8, 8, 10);
 /// Choices on the display page (landscape, 16:9).
@@ -194,7 +194,7 @@ pub struct NekoApp {
     close_confirmed: bool,
     /// First-start assistant, while Google's parts are missing.
     setup: Option<crate::setup::Setup>,
-    /// Volume slider shown under the volume button in the sidebar.
+    /// The audio panel is open (a slider and a mute switch per Android stream).
     volume_open: bool,
     /// The two clipboard buttons are shown under the clipboard tool.
     clipboard_open: bool,
@@ -208,10 +208,8 @@ pub struct NekoApp {
     started_unix: u64,
     #[cfg(windows)]
     perf_overlay: Option<crate::perf_overlay::PerfOverlay>,
-    /// Android's media volume once read: (level, max).
-    volume: Option<(u32, u32)>,
-    /// Slider position in percent while the volume panel is open.
-    volume_percent: Option<u32>,
+    /// Android's audio streams once read, for the audio panel.
+    audio: Option<Vec<AudioRow>>,
     /// When the last shake started (UI time), for the wiggle feedback.
     shake_started: Option<f64>,
     latitude: f64,
@@ -310,8 +308,7 @@ impl NekoApp {
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
-            volume: None,
-            volume_percent: None,
+            audio: None,
             shake_started: None,
             latitude: 52.520_008,
             longitude: 13.404_954,
@@ -419,8 +416,15 @@ impl NekoApp {
                     &[("lat", format!("{latitude:.6}").into()), ("lon", format!("{longitude:.6}").into())],
                 ),
                 (Ok(answer), Action::ReadVolume) => {
-                    self.volume = parse_volume(answer);
-                    self.volume_percent = None;
+                    self.audio = Some(parse_audio(answer));
+                    continue;
+                }
+                // Android may change other streams too (ring and system sounds
+                // go together): show what it really has now.
+                (Ok(_), Action::SetVolume { .. } | Action::SetMute { .. } | Action::MuteAll(_)) => {
+                    if self.volume_open {
+                        self.engine.run(Action::ReadVolume);
+                    }
                     continue;
                 }
                 (Ok(names), Action::InstallApk | Action::PushFiles | Action::Dropped(_)) => {
@@ -520,6 +524,7 @@ impl NekoApp {
             || self.location_open
             || self.import_open
             || self.close_confirm_open
+            || self.volume_open
             || egui::Popup::is_any_open(ctx)
     }
 
@@ -589,8 +594,7 @@ impl NekoApp {
             Tool::Volume => {
                 self.volume_open = !self.volume_open;
                 if self.volume_open {
-                    self.volume = None;
-                    self.volume_percent = None;
+                    self.audio = None;
                     self.engine_action(ctx, Action::ReadVolume, tool.label_key());
                 }
             }
@@ -834,9 +838,6 @@ impl NekoApp {
                     if icon_button_at(ui, tool.icon(), &self.tr(tool.label_key()), size, BAR_HOVER, wiggle).clicked() {
                         clicked = Some(tool);
                     }
-                    if tool == Tool::Volume && self.volume_open {
-                        self.volume_slider(ui);
-                    }
                     if tool == Tool::Clipboard && self.clipboard_open {
                         for (icon, key, action) in [
                             (Icon::PasteToAndroid, "clipboard-paste", Action::PasteFromWindows),
@@ -859,24 +860,69 @@ impl NekoApp {
         }
     }
 
-    /// Vertical slider for Android's media volume, inside the sidebar so it never
-    /// lies over the Android picture. Sends the level when the slider is let go.
-    fn volume_slider(&mut self, ui: &mut egui::Ui) {
-        let Some((level, max)) = self.volume else {
-            ui.add(egui::Spinner::new().size(14.0));
+    /// The audio panel: per Android stream a mute switch, its name, a slider
+    /// and the level; "mute all" below. Opened with the volume button; a
+    /// dialog, so the Android window steps aside while it is open.
+    fn audio_dialog(&mut self, ctx: &egui::Context) {
+        if !self.volume_open {
             return;
-        };
-        // Shown as 0–100 %; Android itself has only a few steps (15 for media).
-        let percent = self.volume_percent.get_or_insert(level_to_percent(level, max));
-        ui.label(RichText::new(format!("{percent} %")).color(ICON).small());
-        ui.spacing_mut().slider_width = VOLUME_SLIDER_HEIGHT;
-        let response = ui.add(egui::Slider::new(percent, 0..=100).vertical().show_value(false));
-        if response.drag_stopped() || (response.changed() && !response.dragged()) {
-            let level = percent_to_level(*percent, max);
-            self.volume = Some((level, max));
-            self.engine.run(Action::SetVolume(level));
         }
-        ui.add_space(4.0);
+        let mut actions = Vec::new();
+        let response = egui::Modal::new(Id::unique("audio")).frame(dialog_frame()).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(self.tr("audio-title"));
+            ui.separator();
+            let Some(rows) = self.audio.as_mut() else {
+                ui.add(egui::Spinner::new().size(16.0));
+                return;
+            };
+            if rows.is_empty() {
+                ui.weak(self.i18n.tr("audio-unavailable"));
+                return;
+            }
+            egui::Grid::new("audio-streams").num_columns(4).spacing([10.0, 10.0]).show(ui, |ui| {
+                for row in rows.iter_mut() {
+                    let mute_key = if row.muted { "audio-unmute" } else { "audio-mute" };
+                    let mute = ui
+                        .add(egui::Button::new(self.i18n.tr(mute_key)).selected(row.muted).min_size(Vec2::new(64.0, 0.0)));
+                    if mute.clicked() {
+                        row.muted = !row.muted;
+                        actions.push(Action::SetMute { stream: row.stream, muted: row.muted });
+                    }
+                    ui.label(self.i18n.tr(stream_key(row.stream)));
+                    ui.spacing_mut().slider_width = AUDIO_SLIDER_WIDTH;
+                    let slider = ui.add_enabled(
+                        !row.muted,
+                        egui::Slider::new(&mut row.percent, 0..=100).show_value(false),
+                    );
+                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                        row.level = percent_to_level(row.percent, row.max);
+                        actions.push(Action::SetVolume { stream: row.stream, level: row.level });
+                    }
+                    let shown = if row.muted { "–".to_owned() } else { format!("{} %", row.percent) };
+                    ui.label(RichText::new(shown).color(ICON));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            let all_muted = rows.iter().all(|r| r.muted);
+            let key = if all_muted { "audio-unmute-all" } else { "audio-mute-all" };
+            if ui.add(egui::Button::new(self.i18n.tr(key)).selected(all_muted)).clicked() {
+                for row in rows.iter_mut() {
+                    row.muted = !all_muted;
+                }
+                actions.push(Action::MuteAll(!all_muted));
+            }
+            ui.add_space(4.0);
+            ui.weak(self.i18n.tr("audio-hint"));
+        });
+        for action in actions {
+            self.engine_action(ctx, action, "tool-volume");
+        }
+        if response.should_close() {
+            self.volume_open = false;
+        }
     }
 
     // ------------------------------------------------------------------- screen
@@ -1568,6 +1614,7 @@ impl eframe::App for NekoApp {
 
         self.settings_dialog(&ctx);
         self.location_dialog(&ctx);
+        self.audio_dialog(&ctx);
         self.import_dialog(&ctx);
         self.close_dialog(&ctx);
         self.toast(&ctx);
@@ -1631,14 +1678,13 @@ fn action_label(action: &Action) -> &'static str {
         Action::Screenshot => "tool-screenshot",
         Action::InstallApk | Action::Dropped(_) => "tool-install-apk",
         Action::PushFiles => "tool-files",
-        Action::ReadVolume | Action::SetVolume(_) => "tool-volume",
+        Action::ReadVolume | Action::SetVolume { .. } | Action::SetMute { .. } | Action::MuteAll(_) => "tool-volume",
         Action::PasteFromWindows => "clipboard-paste",
         Action::CopyToWindows => "clipboard-copy",
         Action::Rotate => "tool-rotate",
     }
 }
 
-/// "<level>/<max>" from [Action::ReadVolume].
 /// "350 MB" below a gigabyte, "1.9 GB" from there on.
 /// Android's version for Google's API level: "37.0" → "17".
 fn android_version(api: &str) -> String {
@@ -1656,9 +1702,38 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-fn parse_volume(answer: &str) -> Option<(u32, u32)> {
-    let (level, max) = answer.split_once('/')?;
-    Some((level.trim().parse().ok()?, max.trim().parse().ok()?))
+/// One Android audio stream in the audio panel.
+#[derive(Debug, Clone, PartialEq)]
+struct AudioRow {
+    stream: u32,
+    level: u32,
+    max: u32,
+    muted: bool,
+    /// Slider position (0–100 %; Android itself has only a few steps).
+    percent: u32,
+}
+
+/// The lines "<stream> <level> <max> <0|1>" of [Action::ReadVolume].
+fn parse_audio(answer: &str) -> Vec<AudioRow> {
+    answer
+        .lines()
+        .filter_map(|line| {
+            let mut n = line.split_whitespace().map(|v| v.parse::<u32>().ok());
+            let (stream, level, max, muted) = (n.next()??, n.next()??, n.next()??, n.next()??);
+            Some(AudioRow { stream, level, max, muted: muted != 0, percent: level_to_percent(level, max) })
+        })
+        .collect()
+}
+
+/// Text key of an Android audio stream's name.
+fn stream_key(stream: u32) -> &'static str {
+    match stream {
+        3 => "audio-stream-media",
+        2 => "audio-stream-ring",
+        5 => "audio-stream-notification",
+        4 => "audio-stream-alarm",
+        _ => "audio-stream-other",
+    }
 }
 
 fn dialog_frame() -> Frame {
@@ -1909,6 +1984,15 @@ mod ui_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_answer_becomes_rows() {
+        let rows = parse_audio("3 0 15 1\n2 5 7 0\nbroken\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], AudioRow { stream: 3, level: 0, max: 15, muted: true, percent: 0 });
+        assert_eq!(rows[1].percent, 71);
+        assert_eq!(stream_key(2), "audio-stream-ring");
+    }
 
     #[test]
     fn volume_percent_maps_to_android_steps() {

@@ -32,6 +32,61 @@ pub(crate) fn parse_media_volume(text: &str) -> Option<MediaVolume> {
     (max > 0).then_some(MediaVolume { level: level.min(max), max })
 }
 
+/// Android's audio streams NekoPlayer's audio panel sets
+/// (`AudioManager.STREAM_*`): media (games), ring (Android also plays its
+/// system sounds such as taps on it), notifications, alarms.
+pub const STREAMS: [u32; 4] = [STREAM_MUSIC, 2, 5, 4];
+
+/// One audio stream: its level in Android's own steps, and whether it is muted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamVolume {
+    pub stream: u32,
+    pub level: u32,
+    pub max: u32,
+    pub muted: bool,
+}
+
+/// One shell script that reads every stream of [`STREAMS`].
+pub(crate) fn volumes_script() -> String {
+    STREAMS
+        .iter()
+        .map(|s| format!("echo stream {s}; cmd audio get-stream-volume {s}; cmd audio get-max-volume {s}; cmd audio is-stream-mute {s}; "))
+        .collect()
+}
+
+/// Reads the answer of [`volumes_script`]; streams with a missing part are left out.
+pub(crate) fn parse_volumes(text: &str) -> Vec<StreamVolume> {
+    let mut out = Vec::new();
+    let mut current: Option<(u32, Vec<u32>, Option<bool>)> = None;
+    let finish = |c: Option<(u32, Vec<u32>, Option<bool>)>, out: &mut Vec<StreamVolume>| {
+        if let Some((stream, numbers, Some(muted))) = c
+            && let [level, max] = numbers[..]
+            && max > 0
+        {
+            out.push(StreamVolume { stream, level: level.min(max), max, muted });
+        }
+    };
+    for line in text.lines().map(str::trim) {
+        if let Some(stream) = line.strip_prefix("stream ").and_then(|n| n.parse().ok()) {
+            finish(current.take(), &mut out);
+            current = Some((stream, Vec::new(), None));
+        } else if let Some((_, numbers, muted)) = current.as_mut() {
+            if let Some(n) = line.rsplit_once("->").and_then(|(_, n)| n.trim().parse().ok()) {
+                numbers.push(n);
+            } else if line == "true" || line == "false" {
+                *muted = Some(line == "true");
+            }
+        }
+    }
+    finish(current, &mut out);
+    out
+}
+
+/// Shell command that mutes or unmutes one stream (its level is kept).
+pub(crate) fn mute_command(stream: u32, muted: bool) -> String {
+    format!("cmd audio {} {stream}", if muted { "adj-mute" } else { "adj-unmute" })
+}
+
 #[derive(Debug, Clone)]
 pub struct Adb {
     exe: PathBuf,
@@ -131,6 +186,26 @@ impl Adb {
         self.run(&["shell", "cmd", "audio", "set-volume", &STREAM_MUSIC.to_string(), &level.to_string()]).map(drop)
     }
 
+    /// Every stream of [`STREAMS`]: level, maximum, muted.
+    pub fn volumes(&self) -> io::Result<Vec<StreamVolume>> {
+        let output = self.run(&["shell", &volumes_script()])?;
+        let volumes = parse_volumes(&String::from_utf8_lossy(&output.stdout));
+        if volumes.is_empty() {
+            return Err(io::Error::other("unexpected answer from Android's audio service"));
+        }
+        Ok(volumes)
+    }
+
+    /// Sets one stream's level (Android's own steps; it clamps to its range).
+    pub fn set_stream_volume(&self, stream: u32, level: u32) -> io::Result<()> {
+        self.run(&["shell", "cmd", "audio", "set-volume", &stream.to_string(), &level.to_string()]).map(drop)
+    }
+
+    /// Mutes or unmutes one stream.
+    pub fn set_stream_mute(&self, stream: u32, muted: bool) -> io::Result<()> {
+        self.run(&["shell", &mute_command(stream, muted)]).map(drop)
+    }
+
     /// Stops NekoPlayer's ADB server (leaves the user's ADB alone). Does not wait.
     pub fn kill_server(&self) {
         let _ = self.command().arg("kill-server").stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -140,6 +215,22 @@ impl Adb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_every_stream() {
+        let text = "stream 3\r\nAudioManager.getStreamVolume(3) -> 0\r\nAudioManager.getStreamMaxVolume(3) -> 15\r\ntrue\r\n\
+                    stream 2\nAudioManager.getStreamVolume(2) -> 5\nAudioManager.getStreamMaxVolume(2) -> 7\nfalse\n\
+                    stream 5\nError: unknown command\n";
+        assert_eq!(
+            parse_volumes(text),
+            vec![
+                StreamVolume { stream: 3, level: 0, max: 15, muted: true },
+                StreamVolume { stream: 2, level: 5, max: 7, muted: false },
+            ]
+        );
+        assert!(volumes_script().contains("is-stream-mute 4"));
+        assert_eq!(mute_command(2, true), "cmd audio adj-mute 2");
+    }
 
     #[test]
     fn parses_media_volume() {

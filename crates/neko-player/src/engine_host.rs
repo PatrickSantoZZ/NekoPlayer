@@ -145,10 +145,15 @@ pub enum Action {
     PushFiles,
     /// Files dropped onto the window: APKs are installed, everything else is copied.
     Dropped(Vec<PathBuf>),
-    /// Reads Android's media volume; the outcome is "<level>/<max>".
+    /// Reads Android's audio streams for the audio panel; the outcome is one
+    /// "<stream> <level> <max> <0|1 muted>" per line (see [`volumes_text`]).
     ReadVolume,
-    /// Sets Android's media volume (in-app volume, not the Windows mixer).
-    SetVolume(u32),
+    /// Sets one audio stream's level (Android's own steps; not the Windows mixer).
+    SetVolume { stream: u32, level: u32 },
+    /// Mutes or unmutes one audio stream.
+    SetMute { stream: u32, muted: bool },
+    /// Mutes or unmutes every stream of the audio panel.
+    MuteAll(bool),
     /// Puts the text from the Windows clipboard into Android's focused text
     /// field (and Android's clipboard). Reads the Windows clipboard only now.
     PasteFromWindows,
@@ -721,8 +726,14 @@ fn perform(
         Action::InstallApk => install_or_push(&pick_apks()?, |f| adb.install(f), |f| adb.push_to_downloads(f)),
         Action::PushFiles => install_or_push(&pick_files()?, |f| adb.install(f), |f| adb.push_to_downloads(f)),
         Action::Dropped(files) => install_or_push(files, |f| adb.install(f), |f| adb.push_to_downloads(f)),
-        Action::ReadVolume => adb.media_volume().map(|v| format!("{}/{}", v.level, v.max)).map_err(fail),
-        Action::SetVolume(level) => adb.set_media_volume(*level).map(|()| String::new()).map_err(fail),
+        Action::ReadVolume => adb.volumes().map(|v| volumes_text(&v)).map_err(fail),
+        Action::SetVolume { stream, level } => adb.set_stream_volume(*stream, *level).map(|()| String::new()).map_err(fail),
+        Action::SetMute { stream, muted } => adb.set_stream_mute(*stream, *muted).map(|()| String::new()).map_err(fail),
+        Action::MuteAll(muted) => neko_engine::adb::STREAMS
+            .iter()
+            .try_for_each(|s| adb.set_stream_mute(*s, *muted))
+            .map(|()| String::new())
+            .map_err(fail),
         Action::PasteFromWindows | Action::CopyToWindows | Action::Rotate => {
             Err(Some("only with NekoPlayer's own engine".into()))
         }
@@ -735,8 +746,14 @@ fn perform_adbd(action: &Action, link: &AdbdLink) -> Result<String, Option<Strin
     let install = |f: &std::path::Path| link.install(f);
     let push = |f: &std::path::Path| link.push_to_downloads(f);
     match action {
-        Action::ReadVolume => link.media_volume().map(|v| format!("{}/{}", v.level, v.max)).map_err(fail),
-        Action::SetVolume(level) => link.set_media_volume(*level).map(|()| String::new()).map_err(fail),
+        Action::ReadVolume => link.volumes().map(|v| volumes_text(&v)).map_err(fail),
+        Action::SetVolume { stream, level } => link.set_stream_volume(*stream, *level).map(|()| String::new()).map_err(fail),
+        Action::SetMute { stream, muted } => link.set_stream_mute(*stream, *muted).map(|()| String::new()).map_err(fail),
+        Action::MuteAll(muted) => neko_engine::adb::STREAMS
+            .iter()
+            .try_for_each(|s| link.set_stream_mute(*s, *muted))
+            .map(|()| String::new())
+            .map_err(fail),
         Action::InstallApk => install_or_push(&pick_apks()?, install, push),
         Action::PushFiles => install_or_push(&pick_files()?, install, push),
         Action::Dropped(files) => install_or_push(files, install, push),
@@ -806,4 +823,9 @@ mod tests {
         assert_eq!(rotate_command(portrait), Some(("wm size reset".into(), false)));
         assert_eq!(rotate_command("error"), None);
     }
+}
+
+/// The outcome of [`Action::ReadVolume`]: "<stream> <level> <max> <0|1>" per line.
+fn volumes_text(volumes: &[neko_engine::adb::StreamVolume]) -> String {
+    volumes.iter().map(|v| format!("{} {} {} {}\n", v.stream, v.level, v.max, u8::from(v.muted))).collect()
 }

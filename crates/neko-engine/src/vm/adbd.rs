@@ -616,6 +616,26 @@ impl AdbdLink {
         self.with(|a| a.shell(&format!("cmd audio set-volume {} {level}", crate::adb::STREAM_MUSIC))).map(drop)
     }
 
+    /// Every audio stream of the audio panel: level, maximum, muted.
+    pub fn volumes(&self) -> io::Result<Vec<crate::adb::StreamVolume>> {
+        let text = self.with(|a| a.shell(&crate::adb::volumes_script()))?;
+        let volumes = crate::adb::parse_volumes(&text);
+        if volumes.is_empty() {
+            return Err(io::Error::other(format!("unexpected answer: {}", text.trim())));
+        }
+        Ok(volumes)
+    }
+
+    /// Sets one audio stream's level (Android's own steps).
+    pub fn set_stream_volume(&self, stream: u32, level: u32) -> io::Result<()> {
+        self.with(|a| a.shell(&format!("cmd audio set-volume {stream} {level}"))).map(drop)
+    }
+
+    /// Mutes or unmutes one audio stream.
+    pub fn set_stream_mute(&self, stream: u32, muted: bool) -> io::Result<()> {
+        self.with(|a| a.shell(&crate::adb::mute_command(stream, muted))).map(drop)
+    }
+
     /// Installs an APK, or an app bundle (`.apkm`, `.xapk`, `.apks`, see
     /// [`super::bundle`]).
     pub fn install(&self, apk: &Path) -> io::Result<()> {
