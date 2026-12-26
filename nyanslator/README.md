@@ -80,7 +80,25 @@ numbers, a 3 s profile), `debug.nyanslator.globals=<0-7>` (fixed global
 registers), `debug.nyanslator.interp_atomics=1` (LDXR/STXR and BFI/BFXIL in
 the interpreter), `debug.nyanslator.shared=0` (a translation cache per thread
 instead of one per process), `debug.nyanslator.inline_calls=0` (host calls
-through the guest loop instead of straight from translated code).
+through the guest loop instead of straight from translated code),
+`debug.nyanslator.native_calls=0` (BL / RET through the lookup table),
+`debug.nyanslator.gl_shadow_maps=0` (buffer maps to the GL driver as they
+are), `debug.nyanslator.wallprof=1` (wall-clock profile of the Unity threads:
+which x86 function they are in, running or asleep, every 15 s),
+`debug.nyanslator.glstats=1` (counts and times of the GL buffer calls and the
+access flags of the maps), `debug.nyanslator.gltrace=1` (the first 80 of
+those calls).
+
+GL shadow maps (`gl.rs`): in the emulator's GL driver `glUnmapBuffer` waits
+for the host's answer, 70-260 us per call, and Unity maps several hundred
+vertex buffers a second (WRITE | INVALIDATE_RANGE | FLUSH_EXPLICIT |
+UNSYNCHRONIZED, several at once through GL_COPY_WRITE_BUFFER). Write-only
+maps that invalidate get a buffer of the bridge (64-byte aligned); flushed
+ranges are noted and uploaded at the unmap with `glBufferSubData`, which needs
+no answer. Mappings belong to buffer objects, so the bridge follows
+glBindBuffer / glBindBufferBase / Range / glDeleteBuffers per thread;
+GL_ELEMENT_ARRAY_BUFFER (vertex array state) stays with the driver. Azur
+Lane's 14-4 went from 46.0 to 54.0 FPS (median 47.3 to 58.9).
 
 Host calls (ARM code calling GL, libc, pthread ... through a thunk's
 `svc #0x4e59`) run straight from translated code (`jit::set_inline_svc`):
