@@ -51,11 +51,14 @@ impl Renderer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArmTranslation {
-    /// Google's translation, built into Google's Android images (arm64 only).
+    /// NekoPlayer's own translator (Nyanslator): its boot files come with the
+    /// engine (`data\engine\nyanslator`). The libhoudini option it replaces
+    /// was never usable, so its old value reads as this.
     #[default]
+    #[serde(alias = "houdini")]
+    Nyanslator,
+    /// Google's translation, built into Google's Android images (arm64 only).
     Google,
-    /// Intel's libhoudini: planned, not available yet.
-    Houdini,
 }
 
 /// How much the PC favours Android over other programs.

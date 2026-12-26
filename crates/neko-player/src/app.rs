@@ -1249,9 +1249,11 @@ impl NekoApp {
                 ui.add_space(12.0);
 
                 ui.label(RichText::new(self.i18n.tr("perf-arm")).strong());
-                let google = format!("{} ({standard})", self.i18n.tr("perf-arm-google"));
-                changed |= ui.radio_value(&mut spec.arm_translation, ArmTranslation::Google, google).changed();
-                ui.add_enabled(false, egui::RadioButton::new(false, self.i18n.tr("perf-arm-houdini")));
+                let nyanslator = format!("{} ({standard})", self.i18n.tr("perf-arm-nyanslator"));
+                changed |= ui.radio_value(&mut spec.arm_translation, ArmTranslation::Nyanslator, nyanslator).changed();
+                changed |= ui
+                    .radio_value(&mut spec.arm_translation, ArmTranslation::Google, self.i18n.tr("perf-arm-google"))
+                    .changed();
                 ui.add_space(12.0);
 
                 ui.label(RichText::new(self.i18n.tr("perf-priority")).strong());

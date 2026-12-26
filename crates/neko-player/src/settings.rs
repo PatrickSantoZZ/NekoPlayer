@@ -104,6 +104,17 @@ mod tests {
         store::save(&instance, &instance_path).unwrap(); // creates the instance folder
         assert_eq!(store::load::<InstanceConfig>(&instance_path), instance);
 
+        // The old libhoudini value (never usable) reads as Nyanslator and keeps
+        // the rest of the instance; Google stays Google.
+        let text = fs::read_to_string(&instance_path).unwrap();
+        for (old, new) in [("houdini", neko_engine::ArmTranslation::Nyanslator), ("google", neko_engine::ArmTranslation::Google)] {
+            let edited = text.replace("arm_translation = \"nyanslator\"", &format!("arm_translation = \"{old}\""));
+            assert_ne!(edited, text, "the file names the translation");
+            fs::write(&instance_path, edited).unwrap();
+            let loaded = store::load::<InstanceConfig>(&instance_path);
+            assert_eq!((loaded.name.as_str(), loaded.android.arm_translation), ("Meine Instanz", new));
+        }
+
         fs::write(&settings_path, "language = 42").unwrap();
         assert_eq!(store::load::<Settings>(&settings_path), Settings::default());
         assert!(settings_path.with_extension("toml.broken").exists());

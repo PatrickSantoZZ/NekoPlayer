@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use neko_paths::Layout;
 
-use crate::config::{AndroidSpec, Priority, Renderer};
+use crate::config::{AndroidSpec, ArmTranslation, Priority, Renderer};
 use crate::process::{StartError, kill_tree, wait_for_process};
 
 pub use adb_access::ADB_ACCESS_PORT;
@@ -221,6 +221,7 @@ impl Vm {
         let first_start = disks.prepare(&image, &mke2fs, spec.data_partition_gb)?;
 
         let serial = stable_serial(&dir, instance_id)?;
+        let nyanslator = nyanslator_dir(layout, spec);
         let mut initrd = fs::read(image.join("ramdisk.img"))?;
         let vbmeta = vbmeta::digest(&image.join("system.img"))?;
         // NekoPlayer's key (made once if missing); Android lets it in on the first boot.
@@ -229,10 +230,9 @@ impl Vm {
             .and_then(|()| AdbKey::load(&layout.engine().join("home").join("adbkey")))
             .ok();
         let mut params = bootconfig::ranchu_params(&serial, LOGCAT_FILTER, &vbmeta);
-        // Developer switch while Nyanslator is being built (see nyanslator/tools):
-        // NEKO_NYANSLATOR_DIR holds `initrd.cpio` (first-stage fstab with
+        // Nyanslator (see `nyanslator_dir`): `initrd.cpio` (first-stage fstab with
         // Nyanslator's overlay) and `nyanslator.img` (its disk at PCI 00:11.0).
-        if let Some(dir) = nyanslator_dir() {
+        if let Some(dir) = &nyanslator {
             // An LZ4 legacy frame: Google's ramdisk is one, and that format has no
             // end, so whatever follows must continue it (see nyanslator/tools/mkcpio.py).
             initrd.extend(fs::read(dir.join("initrd.cpio"))?);
@@ -331,7 +331,15 @@ impl Vm {
             command.env("ANDROID_EGL_ON_EGL", "1").env("ANGLE_DEFAULT_PLATFORM", platform);
         }
         command
-            .args(arguments(spec, &image, &disks, &initrd_path, verbose.then_some((kernel.as_path(), logcat.as_path())), &host_guid))
+            .args(arguments(
+                spec,
+                &image,
+                &disks,
+                &initrd_path,
+                verbose.then_some((kernel.as_path(), logcat.as_path())),
+                &host_guid,
+                nyanslator.as_deref(),
+            ))
             .env("PATH", path)
             // crosvm may leave files in its working folder: keep them in the instance.
             .current_dir(&dir)
@@ -950,6 +958,8 @@ fn arguments(
     // Kernel log and logcat files; `None`: both are thrown away.
     logs: Option<(&Path, &Path)>,
     host_guid: &str,
+    // Nyanslator's boot files, when the instance uses it.
+    nyanslator: Option<&Path>,
 ) -> Vec<String> {
     let p = |path: &Path| path.display().to_string();
     let read_only = |path: &Path, slot: &str| format!("path={},ro=true,lock=false,sparse=false,pci-address={slot},{DISK_IO}", p(path));
@@ -1015,7 +1025,7 @@ fn arguments(
         "--block".into(),
         read_only(&image.join("vendor.img"), "00:07.0"),
     ];
-    if let Some(dir) = nyanslator_dir() {
+    if let Some(dir) = nyanslator {
         args.extend(["--block".into(), read_only(&dir.join("nyanslator.img"), "00:11.0")]);
     }
     args.extend([
@@ -1053,10 +1063,17 @@ fn arguments(
     args
 }
 
-/// The developer directory with Nyanslator's boot files, if set and complete.
-fn nyanslator_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("NEKO_NYANSLATOR_DIR")?);
-    (dir.join("initrd.cpio").is_file() && dir.join("nyanslator.img").is_file()).then_some(dir)
+/// Nyanslator's boot files (`initrd.cpio`, `nyanslator.img`) when the instance
+/// uses NekoPlayer's own translator: `data\engine\nyanslator`, or the folder in
+/// NEKO_NYANSLATOR_DIR (developer builds; it turns Nyanslator on regardless of
+/// the setting). `None` means Google's translation: chosen, or the files are
+/// missing (Android still starts then).
+fn nyanslator_dir(layout: &Layout, spec: &AndroidSpec) -> Option<PathBuf> {
+    let complete = |dir: PathBuf| (dir.join("initrd.cpio").is_file() && dir.join("nyanslator.img").is_file()).then_some(dir);
+    if let Some(dev) = std::env::var_os("NEKO_NYANSLATOR_DIR") {
+        return complete(PathBuf::from(dev));
+    }
+    (spec.arm_translation == ArmTranslation::Nyanslator).then(|| complete(layout.engine().join("nyanslator")))?
 }
 
 #[cfg(test)]
@@ -1070,6 +1087,26 @@ mod tests {
         let zone = host_time_zone().expect("time zone");
         assert!(zone.contains('/') || zone == "UTC", "{zone}");
         assert!(host_uses_24_hours().is_some());
+    }
+
+    #[test]
+    fn nyanslator_is_the_default_and_needs_its_files() {
+        if std::env::var_os("NEKO_NYANSLATOR_DIR").is_some() {
+            return; // the developer switch decides then
+        }
+        let root = std::env::temp_dir().join(format!("neko-nyan-{}", std::process::id()));
+        let layout = Layout::at(&root);
+        let spec = AndroidSpec::default();
+        assert_eq!(spec.arm_translation, ArmTranslation::Nyanslator);
+        assert_eq!(nyanslator_dir(&layout, &spec), None, "files missing: Google's translation");
+        let dir = layout.engine().join("nyanslator");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("initrd.cpio"), b"x").unwrap();
+        fs::write(dir.join("nyanslator.img"), b"x").unwrap();
+        assert_eq!(nyanslator_dir(&layout, &spec), Some(dir));
+        let google = AndroidSpec { arm_translation: ArmTranslation::Google, ..AndroidSpec::default() };
+        assert_eq!(nyanslator_dir(&layout, &google), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1095,7 +1132,7 @@ mod tests {
     fn disks_sit_on_the_pci_slots_android_expects() {
         let spec = AndroidSpec::default();
         let disks = disks::Disks::in_dir(Path::new("vm"));
-        let args = arguments(&spec, Path::new("img"), &disks, Path::new("initrd"), Some((Path::new("k"), Path::new("l"))), "g");
+        let args = arguments(&spec, Path::new("img"), &disks, Path::new("initrd"), Some((Path::new("k"), Path::new("l"))), "g", None);
         let blocks: Vec<&String> = args.windows(2).filter(|w| w[0] == "--block").map(|w| &w[1]).collect();
         assert!(blocks[0].contains("system.img") && blocks[0].contains("00:03.0"));
         assert!(blocks[2].contains("userdata.img") && blocks[2].contains("00:05.0"));
@@ -1103,7 +1140,9 @@ mod tests {
         assert!(blocks.iter().all(|b| b.contains("overlapped,concurrency=16")), "every disk uses overlapped I/O");
         assert!(!args.iter().any(|a| a == "--rt-cpus"), "normal priority by default");
         let game = AndroidSpec { priority: Priority::Game, cores: 4, ..AndroidSpec::default() };
-        let game_args = arguments(&game, Path::new("img"), &disks, Path::new("initrd"), None, "guid");
+        let game_args = arguments(&game, Path::new("img"), &disks, Path::new("initrd"), None, "guid", Some(Path::new("nyan")));
+        assert!(game_args.iter().any(|a| a.contains("nyanslator.img") && a.contains("00:11.0")), "Nyanslator's disk");
+        assert!(!args.iter().any(|a| a.contains("nyanslator.img")), "none for Google's translation");
         let at = game_args.iter().position(|a| a == "--rt-cpus").expect("real-time vCPUs");
         assert_eq!(game_args[at + 1], "0-3");
         assert_eq!(args.last().map(String::as_str), Some(Path::new("img").join("kernel-ranchu").to_str().unwrap()));
