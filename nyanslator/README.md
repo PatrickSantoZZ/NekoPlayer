@@ -78,7 +78,8 @@ Developer properties (set with adb before the app starts unless noted):
 `debug.nyanslator.dump=<any new value>` (any time: thread states, translator
 numbers, a 3 s profile), `debug.nyanslator.globals=<0-7>` (fixed global
 registers), `debug.nyanslator.interp_atomics=1` (LDXR/STXR and BFI/BFXIL in
-the interpreter).
+the interpreter), `debug.nyanslator.shared=0` (a translation cache per thread
+instead of one per process).
 
 ## State (2026-12-25, evening)
 
@@ -99,11 +100,12 @@ Correctness:
 Native in the translator (besides the integer set and scalar FP): FADD /
 FSUB / FMUL / FDIV / FMLA / FMLS vector and by element (FMA3, fused like
 A64), integer vector add / sub / mul / compares, EXT, ZIP / UZP / TRN,
-REV64, DUP / INS (element), LD1 / ST1 (1-4 registers), LDXR / STXR (monitor
-in `Cpu`, `lock cmpxchg`), BFI / BFXIL, MRS TPIDR_EL0, IC IVAU (drops the
-translations of the line). Everything else runs in the interpreter, one
-instruction at a time. Translated code needs SSE4.1 and uses FMA3 when the
-CPU has it.
+REV64, DUP / INS (element), INS (general register), ADDV, NEG / ABS,
+USHL (AVX2), FCMxx against zero, SCVTF (scalar, SIMD register), LD1 / ST1
+(1-4 registers), LDXR / STXR (monitor in `Cpu`, `lock cmpxchg`), BFI / BFXIL,
+MRS TPIDR_EL0, IC IVAU (drops the translations of the line). Everything else
+runs in the interpreter, one instruction at a time. Translated code needs
+SSE4.1 and uses FMA3 and AVX2 when the CPU has them.
 
 Benchmarks in the emulator (ms; native x86 is the ceiling):
 
@@ -120,17 +122,23 @@ samples are region entries loading cached registers.
 
 ## Next steps
 
-1. **Fixed register assignment across regions.** Every region entry loads
-   its cached registers from `Cpu` and every exit stores them; il2cpp code is
-   call-heavy (a call and its return are two region changes). A fixed mapping
-   of the hottest guest registers (sp, x0-x3, x19-x21, x29, x30 ...) to host
-   registers in all regions removes most of that traffic. Touches load /
-   write-back, helper calls, thunk exits, signal register maps.
-2. **One translation cache per process.** Today every thread translates its
-   own copy. Needs: translation under a lock with lock-free execution, table
-   slots published entry-first, patchable jumps aligned so their rel32 is
-   written atomically, an append-only region map for signal handlers, and
-   IC IVAU patching a region's entry with one aligned 8-byte store.
+1. **Fixed register assignment across regions** (built, off by default).
+   `debug.nyanslator.globals=<n>` keeps the n hottest guest registers in the
+   same host registers in all regions. Azur Lane's title screen, three runs
+   each: 4 globals 22.3 % UnityMain CPU vs 20.8 % without, so no measurable
+   gain; 7 made the loop benchmarks slower (stores around helper calls).
+2. **One translation cache per process** (built, on). All
+   threads' translators share one cache of translated code (`jit::Cache`,
+   1 GiB reserved); each thread keeps its own lookup table (`cpu.table`).
+   Translation runs without the lock and is added under it (a thread that
+   lost the race drops its copy); links are aligned rel32 fields written in
+   one store; IC IVAU writes `jmp` over an aligned 8-byte NOP at the region's
+   body, and other threads clear dropped regions from their tables at their
+   next dispatch. Signal handlers keep small private caches. Developer
+   switch `debug.nyanslator.shared=0` gives every thread its own cache again.
+   Azur Lane's title screen, two runs each: UnityMain 22.4 % vs 22.8 %, whole
+   process 30.1 % vs 31.6 %, RSS 1.63 vs 1.67 GB; 92 MiB of code in 245,000
+   regions for all threads, worker threads translate almost nothing.
 3. **Translations on disk.** Per library, keyed by its file hash (bring your
    own files: built locally from the installed game, never shipped). Code
    must be relocatable: guest addresses relative to the library base, host
@@ -138,6 +146,6 @@ samples are region entries loading cached registers.
 4. **Ahead-of-time translation of `libil2cpp.so`** on the PC with whole
    functions (`.eh_frame` gives their bounds, `.rela.dyn` the pointer
    targets), better register allocation than a JIT can afford.
-5. Remaining interpreter work from the profile: across-lanes (ADDV), vector
-   shifts by register (USHL), SHL/USHR/SSHR immediate, conversions
-   (FCVTZS/SCVTF vector), byte permutes (TBL), LDXP/STXP.
+5. Remaining interpreter work from the profile: SMAXP / UMAXP and other
+   pairwise integer ops, SSHL, SHL/USHR/SSHR immediate, conversions
+   (FCVTZS/SCVTF vector), byte permutes (TBL), LD1 single lane, LDXP/STXP.

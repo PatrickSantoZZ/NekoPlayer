@@ -91,6 +91,11 @@ extern "C" fn initialize(cbs: *const jni::RuntimeCallbacks, private_dir: *const 
     if prop_value("debug.nyanslator.interp_atomics").as_deref() == Some("1") {
         unsafe { std::env::set_var("NYAN_INTERP_ATOMICS", "1") };
     }
+    // debug.nyanslator.shared=0: a cache of translated code per thread
+    // instead of one per process (comparison runs).
+    if prop_value("debug.nyanslator.shared").as_deref() == Some("0") {
+        unsafe { std::env::set_var("NYAN_PRIVATE_CACHE", "1") };
+    }
     if let Some(n) = prop_value("debug.nyanslator.globals") {
         // SAFETY: before any thread runs ARM code; nothing reads the
         // environment concurrently this early.

@@ -33,9 +33,16 @@ pub struct Cpu {
     /// Scratch for translated code: x86 flags kept across an instruction that
     /// would destroy them (not architectural state).
     pub flag_save: u64,
+    /// Scratch for translated code: one vector value kept across a few
+    /// instructions (not architectural state).
+    pub vtmp: [u64; 2],
     /// Address of the last IC IVAU (code at it changed): the translator
     /// drops its translations of that cache line.
     pub ic_inval: u64,
+    /// For translated code: the lookup table of the thread's translator
+    /// (set by `Jit::run`; indirect branches look their target up in it).
+    /// Translated code is shared between threads, the tables are not.
+    pub table: u64,
     /// SIMD & FP registers v0..v31: [low 64 bits, high 64 bits].
     pub v: [[u64; 2]; 32],
 }

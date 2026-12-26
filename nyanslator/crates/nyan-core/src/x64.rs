@@ -495,6 +495,37 @@ impl Asm {
         f
     }
 
+    /// One NOP instruction of `n` bytes (0..=8).
+    pub fn nop(&mut self, n: usize) {
+        const NOPS: [&[u8]; 9] = [
+            &[],
+            &[0x90],
+            &[0x66, 0x90],
+            &[0x0f, 0x1f, 0x00],
+            &[0x0f, 0x1f, 0x40, 0x00],
+            &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ];
+        self.buf.extend_from_slice(NOPS[n]);
+    }
+
+    /// Pads with one NOP to a multiple of `n` (a power of two up to 8).
+    pub fn align(&mut self, n: usize) {
+        let pad = self.pos().wrapping_neg() & (n - 1);
+        self.nop(pad);
+    }
+
+    /// A jump whose rel32 field is 4-byte aligned (when the code is placed
+    /// at an address aligned to 4), so another thread may repoint it with
+    /// one atomic store while this code runs.
+    pub fn jmp_aligned(&mut self) -> Fixup {
+        let pad = (self.pos() + 1).wrapping_neg() & 3;
+        self.nop(pad);
+        self.jmp()
+    }
+
     /// Points a jump at the current position.
     pub fn bind(&mut self, f: Fixup) {
         self.bind_to(f, self.pos());
@@ -718,6 +749,36 @@ impl Asm {
         self.b(imm);
     }
 
+    /// An SSE register-register instruction with REX.W `w` and an 8-bit
+    /// immediate (pinsrq, pextrw r32 ...); `reg` / `rm` as ModRM fields.
+    pub fn sse_w_imm(&mut self, prefix: Option<u8>, w: bool, ops: &[u8], reg: u8, rm: u8, imm: u8) {
+        self.sse_rr(prefix, w, ops, reg, rm);
+        self.b(imm);
+    }
+
+    /// Three-operand VEX.128 instruction `d = a op b` (registers), opcode map
+    /// `map` (1 = 0F, 2 = 0F38, 3 = 0F3A), `pp` (0 none, 1 = 66, 2 = F3,
+    /// 3 = F2), `w` = VEX.W.
+    pub fn vex_rr(&mut self, map: u8, pp: u8, w: bool, op: u8, d: u8, a: u8, b: u8) {
+        self.b(0xc4);
+        self.b((((d >> 3) ^ 1) << 7) | (1 << 6) | (((b >> 3) ^ 1) << 5) | map);
+        self.b(((w as u8) << 7) | ((!a & 15) << 3) | pp);
+        self.b(op);
+        self.b(0xc0 | ((d & 7) << 3) | (b & 7));
+    }
+
+    /// The same with `b` in memory at `base + disp` (base not rsp/r12).
+    pub fn vex_rm(&mut self, map: u8, pp: u8, w: bool, op: u8, d: u8, a: u8, base: R, disp: i32) {
+        let b = base as u8;
+        assert!(b & 7 != 4, "vex_rm: base needs SIB");
+        self.b(0xc4);
+        self.b((((d >> 3) ^ 1) << 7) | (1 << 6) | (((b >> 3) ^ 1) << 5) | map);
+        self.b(((w as u8) << 7) | ((!a & 15) << 3) | pp);
+        self.b(op);
+        self.b(0x80 | ((d & 7) << 3) | (b & 7));
+        self.buf.extend_from_slice(&disp.to_le_bytes());
+    }
+
     /// Any SSE register-memory instruction.
     pub fn sse_mem(&mut self, prefix: Option<u8>, ops: &[u8], reg: u8, m: Mem) {
         self.sse_rm(prefix, false, ops, reg, m);
@@ -789,6 +850,39 @@ mod tests {
         // vmaxps 0x2a8(%r15), %xmm0, %xmm0 and vminpd 0x10(%r15), %xmm1, %xmm1 (clang).
         assert_eq!(enc(|a| a.vex_mem(0, 0x5f, 0, 0, R::R15, 0x2a8)), [0xc4, 0xc1, 0x78, 0x5f, 0x87, 0xa8, 0x02, 0, 0]);
         assert_eq!(enc(|a| a.vex_mem(1, 0x5d, 1, 1, R::R15, 0x10)), [0xc4, 0xc1, 0x71, 0x5d, 0x8f, 0x10, 0, 0, 0]);
+    }
+
+    #[test]
+    fn avx2_and_insert_encodings() {
+        // References from clang/llvm-objdump.
+        assert_eq!(enc(|a| a.vex_rr(2, 1, false, 0x47, 1, 0, 1)), [0xc4, 0xe2, 0x79, 0x47, 0xc9]); // vpsllvd
+        assert_eq!(enc(|a| a.vex_rr(2, 1, true, 0x45, 1, 12, 9)), [0xc4, 0xc2, 0x99, 0x45, 0xc9]); // vpsrlvq
+        assert_eq!(enc(|a| a.vex_rm(1, 1, false, 0xeb, 0, 1, R::R15, 0x2a8)), [0xc4, 0xc1, 0x71, 0xeb, 0x87, 0xa8, 0x02, 0, 0]);
+        assert_eq!(enc(|a| a.vex_rm(1, 1, false, 0xfa, 1, 1, R::R15, 0x10)), [0xc4, 0xc1, 0x71, 0xfa, 0x8f, 0x10, 0, 0, 0]);
+        assert_eq!(enc(|a| a.sse_w_imm(Some(0x66), false, &[0x3a, 0x22], 0, R::Rax as u8, 2)), [0x66, 0x0f, 0x3a, 0x22, 0xc0, 2]);
+        assert_eq!(enc(|a| a.sse_w_imm(Some(0x66), true, &[0x3a, 0x22], 10, R::R9 as u8, 1)), [0x66, 0x4d, 0x0f, 0x3a, 0x22, 0xd1, 1]);
+        assert_eq!(enc(|a| a.sse_w_imm(Some(0x66), false, &[0xc4], 0, R::Rcx as u8, 3)), [0x66, 0x0f, 0xc4, 0xc1, 3]);
+        assert_eq!(enc(|a| a.sse_w_imm(Some(0x66), false, &[0x3a, 0x20], 0, R::Rax as u8, 5)), [0x66, 0x0f, 0x3a, 0x20, 0xc0, 5]);
+        assert_eq!(enc(|a| a.sse_w_imm(Some(0x66), false, &[0xc5], R::Rax as u8, 0, 0)), [0x66, 0x0f, 0xc5, 0xc0, 0]); // pextrw
+        assert_eq!(enc(|a| a.sse_w_imm(Some(0x66), false, &[0x3a, 0x14], 0, R::Rax as u8, 0)), [0x66, 0x0f, 0x3a, 0x14, 0xc0, 0]); // pextrb
+        assert_eq!(enc(|a| a.sse(Some(0x66), &[0xf6], 0, 1)), [0x66, 0x0f, 0xf6, 0xc1]); // psadbw
+        assert_eq!(enc(|a| a.sse(Some(0x66), &[0x38, 0x1e], 0, 3)), [0x66, 0x0f, 0x38, 0x1e, 0xc3]); // pabsd
+    }
+
+    #[test]
+    fn aligned_jumps_and_nops() {
+        for start in 0..8 {
+            let mut a = Asm::default();
+            a.nop(start);
+            assert_eq!(a.pos(), start);
+            let f = a.jmp_aligned();
+            assert_eq!(link_offset(f) % 4, 0);
+            let mut a = Asm::default();
+            a.nop(start);
+            a.align(8);
+            assert_eq!(a.pos() % 8, 0);
+            assert!(a.pos() - start < 8);
+        }
     }
 
     #[test]

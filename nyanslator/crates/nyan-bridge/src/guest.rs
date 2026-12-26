@@ -1,23 +1,29 @@
 //! Running ARM code on the current thread.
 //!
 //! Every x86 thread that calls into ARM code gets its own guest context:
-//! CPU state, an ARM stack, a TLS area for TPIDR_EL0 and (for now) its own
-//! translator. Calls nest: ARM code calls an x86 function, which calls back
+//! CPU state, an ARM stack, a TLS area for TPIDR_EL0 and its own translator
+//! (lookup table and statistics) over the process's one cache of translated
+//! code, so each region is translated once, not once per thread. Calls nest: ARM code calls an x86 function, which calls back
 //! into ARM code (JNI does this all the time); each call saves the CPU state
 //! and runs below the caller's frames on the same ARM stack.
 
 use std::cell::Cell;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nyan_core::interp::{Cpu, Stop};
-use nyan_core::jit::Jit;
+use nyan_core::jit::{Cache, Jit};
 
 use crate::loader::GuestLib;
 use crate::{log, sys, thunks};
 
 const STACK_SIZE: u64 = 8 << 20;
+/// Translated code of all threads together.
+const CACHE_SIZE: usize = 1 << 30;
+/// Per-thread caches (developer switch debug.nyanslator.shared=0).
 const JIT_SIZE: usize = 128 << 20;
+
+static CACHE: OnceLock<Arc<Cache>> = OnceLock::new();
 
 pub struct Guest {
     pub cpu: Cpu,
@@ -45,11 +51,22 @@ static PROF_THREADS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 const SIGJIT_SIZE: usize = 32 << 20;
 
-fn new_jit(size: usize) -> Jit {
-    // Lookup tables: 64K entries (2 MiB, only the touched pages cost
-    // memory) per thread, 4K for signal handlers.
-    let slots = if size == SIGJIT_SIZE { 1 << 12 } else { 1 << 16 };
-    let mut j = Jit::with_sizes(size, slots);
+/// A thread's main translator: over the shared cache. Lookup tables have
+/// 64K entries (2 MiB, only the touched pages cost memory).
+fn main_jit() -> Jit {
+    let mut j = if std::env::var_os("NYAN_PRIVATE_CACHE").is_some() {
+        Jit::with_sizes(JIT_SIZE, 1 << 16)
+    } else {
+        Jit::shared(CACHE.get_or_init(|| Cache::new(CACHE_SIZE, 1 << 16)))
+    };
+    j.foreign = Some(is_host_code);
+    j
+}
+
+/// A translator for signal handlers: its own small cache, since a signal may
+/// arrive while this thread holds the shared cache's lock.
+fn signal_jit() -> Jit {
+    let mut j = Jit::with_sizes(SIGJIT_SIZE, 1 << 12);
     j.foreign = Some(is_host_code);
     j
 }
@@ -153,7 +170,7 @@ pub fn current() -> *mut Guest {
             }
             let guest = Box::new(Guest {
                 cpu,
-                jit: new_jit(JIT_SIZE),
+                jit: main_jit(),
                 stack_top: stack + STACK_SIZE,
                 depth: 0,
                 in_host: AtomicU64::new(0),
@@ -212,7 +229,12 @@ pub fn call(f: u64, ints: &[u64], floats: &[u64], stack: &[u64]) -> Ret {
     cpu.x[30] = thunks::exit_address();
     cpu.pc = f;
     guest.depth += 1;
-    let jit: *mut Jit = &raw mut guest.jit;
+    // Inside an ARM signal handler: that level's translator (this thread
+    // may hold the shared cache's lock in the code the signal interrupted).
+    let jit: *mut Jit = match guest.sig_depth {
+        0 => &raw mut guest.jit,
+        n => &raw mut *guest.sigjits[n - 1],
+    };
     run_loop(g, jit, f);
     let guest = unsafe { &mut *g };
     guest.depth -= 1;
@@ -335,6 +357,10 @@ fn dump() {
         FREED_AT_EXIT.load(Ordering::Relaxed),
         REAPED.load(Ordering::Relaxed)
     ));
+    if let Some(c) = CACHE.get() {
+        let (used, cap) = c.code_use();
+        log::info(&format!("dump: shared code {} of {} MiB, {} regions", used >> 20, cap >> 20, c.regions()));
+    }
     let mut threads = Vec::new();
     {
         let all = ALL.lock().unwrap();
@@ -346,16 +372,14 @@ fn dump() {
                 (std::ptr::read_volatile(&g.cpu.pc), std::ptr::read_volatile(&g.cpu.x[30]), std::ptr::read_volatile(&g.depth))
             };
             let st = unsafe { std::ptr::read_volatile(&g.jit.stats) };
-            let (used, cap) = g.jit.code_use();
             let at = if host != 0 { format!("in {}", thunks::name_at(host)) } else { format!("near {}", describe(pc)) };
             log::info(&format!(
-                "  {} ({}) depth {depth}: {at}, lr {}; code {} of {} MiB, {} insns, {} IC, {} dropped, {} dispatches, {} signal translators",
+                "  {} ({}) depth {depth}: {at}, lr {}; translated {} insns ({} lost races), {} IC, {} dropped, {} dispatches, {} signal translators",
                 comm.trim(),
                 g.tid,
                 describe(lr),
-                used >> 20,
-                cap >> 20,
                 st.insns,
+                st.lost_races,
                 st.ic,
                 st.invalidated,
                 st.dispatches,
@@ -595,7 +619,7 @@ pub fn run_signal(handler: u64, sig: i32, info: u64, host_uc: *mut u8) {
     cpu.pc = handler;
     let level = guest.sig_depth;
     while guest.sigjits.len() <= level {
-        guest.sigjits.push(Box::new(new_jit(SIGJIT_SIZE)));
+        guest.sigjits.push(Box::new(signal_jit()));
     }
     let jit: *mut Jit = &raw mut *guest.sigjits[level];
     guest.sig_depth += 1;

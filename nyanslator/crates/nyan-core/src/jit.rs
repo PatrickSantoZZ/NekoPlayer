@@ -18,6 +18,8 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::decode::*;
 use crate::interp::{Cpu, Stop, cond_holds};
@@ -41,6 +43,8 @@ const OFF_EXCL_V1: i32 = offset_of!(Cpu, excl_v1) as i32;
 const OFF_NZCV: i32 = offset_of!(Cpu, nzcv) as i32;
 const OFF_FLAG_SAVE: i32 = offset_of!(Cpu, flag_save) as i32;
 const OFF_V: i32 = offset_of!(Cpu, v) as i32;
+const OFF_TABLE: i32 = offset_of!(Cpu, table) as i32;
+const OFF_VTMP: i32 = offset_of!(Cpu, vtmp) as i32;
 
 type BlockFn = unsafe extern "sysv64" fn(*mut Cpu) -> u64;
 
@@ -153,8 +157,8 @@ fn cond_mask(cond: u8) -> u32 {
     (0..16u32).filter(|&i| cond_holds(cond, i << 28)).fold(0, |m, i| m | 1 << i)
 }
 
-/// One slot of the lookup table shared by the dispatcher and translated code
-/// (indirect branches look their target up inline).
+/// One slot of a thread's lookup table, used by the dispatcher and by
+/// translated code (indirect branches look their target up inline).
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Slot {
@@ -169,18 +173,232 @@ struct Slot {
 const SLOT_BITS: u32 = 16;
 const SLOTS: usize = 1 << SLOT_BITS;
 
-pub struct Jit {
+/// Translated code, shared by the translators of all threads that use it
+/// (one [`Jit`] per thread): a region is translated once per process, not
+/// once per thread.
+///
+/// Code is only ever added. Changes that other threads may be running
+/// through are single aligned stores: a jump's rel32 field (linking a jump
+/// to a new region) and the 8-byte patch site at a region's body (dropping
+/// it). Lookups from signal handlers ([`Cache::locate`], [`Cache::owns`])
+/// take no lock.
+pub struct Cache {
+    base: usize,
+    size: usize,
+    used: AtomicUsize,
+    /// Lookup table size of the translators using this cache (the mask is
+    /// part of the translated code).
+    slots: usize,
+    inner: Mutex<Inner>,
+    maps: MapList,
+    /// Regions dropped so far (length of `Inner::dropped`): a translator that
+    /// has seen fewer clears their slots from its table first.
+    epoch: AtomicUsize,
+    /// Bumped by every invalidation, also one that dropped nothing: a
+    /// translation made while code changed is made anew.
+    changes: AtomicU64,
+}
+
+struct Inner {
     mem: ExecMem,
     /// pc -> (entry, body)
     blocks: HashMap<u64, (usize, usize)>,
-    table: Box<[Slot]>,
     /// Jumps waiting for a block at this pc: addresses of their rel32 fields.
     pending: HashMap<u64, Vec<usize>>,
-    /// Where each region's code is, in translation order (so by address).
-    maps: Vec<CodeMap>,
     /// Guest code page (pc >> 12) -> indices into `maps` of the regions with
     /// instructions on it, for dropping translations of changed code.
     pages: HashMap<u64, Vec<usize>>,
+    /// Start pcs of the dropped regions, in order.
+    dropped: Vec<u64>,
+}
+
+// SAFETY: the raw memory behind ExecMem is owned by it alone; access goes
+// through the cache's mutex.
+unsafe impl Send for ExecMem {}
+
+/// The regions' code maps in translation order (so by address), readable
+/// without a lock: chunks of pointers, each set once and never moved.
+struct MapList {
+    chunks: Box<[AtomicPtr<AtomicPtr<CodeMap>>]>,
+    len: AtomicUsize,
+}
+
+const MAP_CHUNK: usize = 4096;
+const MAP_CHUNKS: usize = 1024;
+
+impl MapList {
+    fn new() -> MapList {
+        MapList { chunks: (0..MAP_CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), len: AtomicUsize::new(0) }
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    /// The map at `i` (< len()).
+    fn get(&self, i: usize) -> &CodeMap {
+        let chunk = self.chunks[i / MAP_CHUNK].load(Ordering::Acquire);
+        unsafe { &*(*chunk.add(i % MAP_CHUNK)).load(Ordering::Acquire) }
+    }
+
+    /// Appends a map (callers hold the cache's mutex) and returns its index.
+    fn push(&self, m: CodeMap) -> usize {
+        let i = self.len.load(Ordering::Relaxed);
+        assert!(i < MAP_CHUNK * MAP_CHUNKS, "too many translated regions");
+        if i % MAP_CHUNK == 0 {
+            let chunk: Box<[AtomicPtr<CodeMap>]> =
+                (0..MAP_CHUNK).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
+            self.chunks[i / MAP_CHUNK].store(Box::into_raw(chunk) as *mut AtomicPtr<CodeMap>, Ordering::Release);
+        }
+        let chunk = self.chunks[i / MAP_CHUNK].load(Ordering::Relaxed);
+        unsafe { (*chunk.add(i % MAP_CHUNK)).store(Box::into_raw(Box::new(m)), Ordering::Release) };
+        self.len.store(i + 1, Ordering::Release);
+        i
+    }
+}
+
+impl Drop for MapList {
+    fn drop(&mut self) {
+        let n = *self.len.get_mut();
+        for (c, chunk) in self.chunks.iter_mut().enumerate() {
+            let p = *chunk.get_mut();
+            if p.is_null() {
+                break;
+            }
+            for j in 0..MAP_CHUNK.min(n.saturating_sub(c * MAP_CHUNK)) {
+                drop(unsafe { Box::from_raw((*p.add(j)).load(Ordering::Relaxed)) });
+            }
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, MAP_CHUNK)) });
+        }
+    }
+}
+
+impl Cache {
+    /// A cache with room for `bytes` of translated code, for translators
+    /// with lookup tables of `slots` entries (a power of two, 32 bytes each).
+    pub fn new(bytes: usize, slots: usize) -> Arc<Cache> {
+        assert!(slots.is_power_of_two());
+        let mem = ExecMem::new(bytes);
+        Arc::new(Cache {
+            base: mem.base as usize,
+            size: bytes,
+            used: AtomicUsize::new(0),
+            slots,
+            maps: MapList::new(),
+            epoch: AtomicUsize::new(0),
+            changes: AtomicU64::new(0),
+            inner: Mutex::new(Inner {
+                mem,
+                blocks: HashMap::new(),
+                pending: HashMap::new(),
+                pages: HashMap::new(),
+                dropped: Vec::new(),
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A thread that panicked while holding it left nothing half done
+        // that matters more than going on.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The region and guest instruction whose code contains `host`. Takes
+    /// no lock (safe in a signal handler).
+    pub fn locate(&self, host: usize) -> Option<(&CodeMap, u64)> {
+        let (mut lo, mut hi) = (0, self.maps.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.maps.get(mid).entry <= host { lo = mid + 1 } else { hi = mid }
+        }
+        let m = self.maps.get(lo.checked_sub(1)?);
+        if host >= m.end {
+            return None;
+        }
+        let off = (host - m.entry) as u32;
+        let j = m.insns.partition_point(|&(o, _)| o <= off).checked_sub(1)?;
+        Some((m, m.insns[j].1))
+    }
+
+    /// Whether `host` is inside this cache's code memory.
+    pub fn owns(&self, host: usize) -> bool {
+        host >= self.base && host < self.base + self.size
+    }
+
+    /// Bytes of translated code so far, and the capacity.
+    pub fn code_use(&self) -> (usize, usize) {
+        (self.used.load(Ordering::Relaxed), self.size)
+    }
+
+    /// Regions translated so far.
+    pub fn regions(&self) -> usize {
+        self.maps.len()
+    }
+
+    /// Drops every translation of guest code in [addr, addr + len): code
+    /// there changed (IC IVAU). Each such region is removed from the lookup
+    /// structures, and the patch site at its body (where direct jumps from
+    /// other regions arrive) becomes a jump to a stub that leaves to the
+    /// dispatcher at the region's start pc, which translates it anew. The
+    /// translators of other threads clear the region from their tables at
+    /// their next dispatch. Returns the number of regions dropped.
+    pub fn invalidate(&self, addr: u64, len: u64) -> usize {
+        let end = addr + len;
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        let mut hit: Vec<usize> = Vec::new();
+        for page in (addr >> 12)..=((end - 1) >> 12) {
+            if let Some(v) = inner.pages.get(&page) {
+                for &i in v {
+                    let m = self.maps.get(i);
+                    if !m.dead.load(Ordering::Relaxed) && m.insns.iter().any(|&(_, pc)| pc >= addr && pc < end) {
+                        hit.push(i);
+                    }
+                }
+            }
+        }
+        hit.sort_unstable();
+        hit.dedup();
+        for &i in &hit {
+            let m = self.maps.get(i);
+            let (start, body) = (m.start, m.body);
+            m.dead.store(true, Ordering::Relaxed);
+            inner.blocks.remove(&start);
+            inner.dropped.push(start);
+            // Stub: the global registers back, cpu.pc = start, status 0, then
+            // the common epilogue.
+            let mut a = Asm::default();
+            for &(i, h) in globals() {
+                a.store(3, R15, Translator::slot(i), h);
+            }
+            a.mov_ri(Rax, start);
+            a.store(3, R15, OFF_PC, Rax);
+            a.alu_rr(Alu::Xor, false, Rax, Rax);
+            a.alu_ri(Alu::Add, true, Rsp, 8);
+            for r in [R15, R14, R13, R12, Rbp, Rbx] {
+                a.pop(r);
+            }
+            a.ret();
+            let stub = inner.mem.add(&a.buf);
+            self.used.store(inner.mem.used, Ordering::Relaxed);
+            // jmp rel32 + a 3-byte NOP over the 8-byte NOP, in one store.
+            let rel = (stub as i64 - (body as i64 + 5)) as i32 as u32 as u64;
+            let site = 0xe9 | rel << 8 | 0x00_1f_0f << 40;
+            unsafe { (*(body as *const AtomicU64)).store(site, Ordering::Release) };
+        }
+        self.epoch.store(inner.dropped.len(), Ordering::Release);
+        hit.len()
+    }
+}
+
+/// A thread's translator: its own lookup table over a [`Cache`] that may be
+/// shared with other threads.
+pub struct Jit {
+    cache: Arc<Cache>,
+    table: Box<[Slot]>,
+    /// Dropped regions of the cache already cleared from `table`.
+    seen: usize,
     /// Says whether a pc about to be translated is not ARM code (for
     /// example a function of the host's own libraries reached through a
     /// function pointer); such a pc stops `run` with `Stop::Foreign`.
@@ -201,14 +419,18 @@ pub struct CodeMap {
     pub start: u64,
     body: usize,
     /// Dropped (its guest code changed).
-    pub dead: bool,
+    pub dead: AtomicBool,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Stats {
+    /// Blocks and instructions this thread translated.
     pub blocks: u64,
     pub insns: u64,
     pub helper_insns: u64,
+    /// Regions this thread translated that another thread had translated
+    /// meanwhile (the work was thrown away).
+    pub lost_races: u64,
     /// IC IVAU instructions run, and the regions they dropped.
     pub ic: u64,
     pub invalidated: u64,
@@ -240,10 +462,12 @@ fn slot_of(pc: u64, mask: usize) -> usize {
     ((pc >> 2) as usize) & mask
 }
 
-/// Points the rel32 jump field at `field` to `target`.
+/// Points the rel32 jump field at `field` (4-byte aligned) to `target`, in
+/// one store: other threads may be running that code.
 unsafe fn patch(field: usize, target: usize) {
     let rel = target as i64 - (field as i64 + 4);
-    unsafe { (field as *mut i32).write_unaligned(rel as i32) };
+    debug_assert!(field % 4 == 0);
+    unsafe { (*(field as *const AtomicU32)).store(rel as i32 as u32, Ordering::Release) };
 }
 
 impl Jit {
@@ -251,7 +475,7 @@ impl Jit {
         Jit::with_capacity(256 << 20)
     }
 
-    /// A translator with `bytes` of room for translated code.
+    /// A translator with its own cache of `bytes` for translated code.
     pub fn with_capacity(bytes: usize) -> Jit {
         Jit::with_sizes(bytes, SLOTS)
     }
@@ -260,17 +484,23 @@ impl Jit {
     /// bytes each). A smaller table only costs more trips through the
     /// dispatcher when many targets collide.
     pub fn with_sizes(bytes: usize, slots: usize) -> Jit {
-        assert!(slots.is_power_of_two());
+        Jit::shared(&Cache::new(bytes, slots))
+    }
+
+    /// A translator over `cache`, which other threads' translators may use
+    /// too.
+    pub fn shared(cache: &Arc<Cache>) -> Jit {
         Jit {
-            mem: ExecMem::new(bytes),
-            blocks: HashMap::new(),
-            table: zeroed_table(slots),
-            pending: HashMap::new(),
-            maps: Vec::new(),
-            pages: HashMap::new(),
+            cache: cache.clone(),
+            table: zeroed_table(cache.slots),
+            seen: cache.epoch.load(Ordering::Acquire),
             foreign: None,
             stats: Stats::default(),
         }
+    }
+
+    pub fn cache(&self) -> &Arc<Cache> {
+        &self.cache
     }
 
     /// Runs translated code until an SVC or an unknown instruction.
@@ -278,15 +508,20 @@ impl Jit {
     /// # Safety
     /// Executes guest code.
     pub unsafe fn run(&mut self, cpu: &mut Cpu) -> Stop {
+        let mask = self.table.len() - 1;
         loop {
             self.stats.dispatches += 1;
+            if self.cache.epoch.load(Ordering::Acquire) != self.seen {
+                self.forget_dropped();
+            }
             let pc = cpu.pc;
-            let slot = slot_of(pc, self.table.len() - 1);
+            let slot = slot_of(pc, mask);
             let entry = if self.table[slot].pc == pc && pc != 0 {
                 self.table[slot].entry
             } else {
-                let (entry, body) = match self.blocks.get(&pc) {
-                    Some(&b) => b,
+                let known = self.cache.lock().blocks.get(&pc).copied();
+                let (entry, body) = match known {
+                    Some(b) => b,
                     None => {
                         if self.foreign.is_some_and(|f| f(pc)) {
                             return Stop::Foreign(pc);
@@ -300,6 +535,7 @@ impl Jit {
                 self.table[slot] = Slot { pc, entry, body, _pad: 0 };
                 entry
             };
+            cpu.table = self.table.as_ptr() as u64;
             let f: BlockFn = unsafe { std::mem::transmute(entry) };
             phase::set(phase::CODE);
             let status = unsafe { f(cpu) };
@@ -309,7 +545,7 @@ impl Jit {
                 s if s & 0xffff == STATUS_SVC => return Stop::Svc((s >> 16) as u16),
                 STATUS_IC => {
                     self.stats.ic += 1;
-                    self.invalidate(cpu.ic_inval, 64)
+                    self.stats.invalidated += self.cache.invalidate(cpu.ic_inval, 64) as u64;
                 }
                 _ => {
                     let word = unsafe { (cpu.pc as *const u32).read() };
@@ -319,144 +555,134 @@ impl Jit {
         }
     }
 
-    /// The region and guest instruction whose code contains `host`.
-    pub fn locate(&self, host: usize) -> Option<(&CodeMap, u64)> {
-        let i = self.maps.partition_point(|m| m.entry <= host).checked_sub(1)?;
-        let m = &self.maps[i];
-        if host >= m.end {
-            return None;
-        }
-        let off = (host - m.entry) as u32;
-        let j = m.insns.partition_point(|&(o, _)| o <= off).checked_sub(1)?;
-        Some((m, m.insns[j].1))
-    }
-
-    /// Drops every translation of guest code in [addr, addr + len): code
-    /// there changed (IC IVAU). Each such region is removed from the lookup
-    /// structures, and its code after the prologue (where direct jumps from
-    /// other regions arrive) is overwritten with a jump to a stub that leaves
-    /// to the dispatcher at the region's start pc, which translates it anew.
-    pub fn invalidate(&mut self, addr: u64, len: u64) {
-        let end = addr + len;
-        let mut hit: Vec<usize> = Vec::new();
-        for page in (addr >> 12)..=((end - 1) >> 12) {
-            if let Some(v) = self.pages.get(&page) {
-                for &i in v {
-                    let m = &self.maps[i];
-                    if !m.dead && m.insns.iter().any(|&(_, pc)| pc >= addr && pc < end) {
-                        hit.push(i);
-                    }
-                }
-            }
-        }
-        hit.sort_unstable();
-        hit.dedup();
-        self.stats.invalidated += hit.len() as u64;
-        for i in hit {
-            let (start, body) = (self.maps[i].start, self.maps[i].body);
-            self.maps[i].dead = true;
-            self.blocks.remove(&start);
-            let slot = slot_of(start, self.table.len() - 1);
-            if self.table[slot].pc == start {
+    /// Clears the regions other threads dropped from this thread's table.
+    #[cold]
+    fn forget_dropped(&mut self) {
+        let mask = self.table.len() - 1;
+        let inner = self.cache.lock();
+        for &pc in &inner.dropped[self.seen..] {
+            let slot = slot_of(pc, mask);
+            if self.table[slot].pc == pc {
                 self.table[slot] = Slot { pc: 0, entry: 0, body: 0, _pad: 0 };
             }
-            // Stub: the global registers back, cpu.pc = start, status 0, then
-            // the common epilogue.
-            let mut a = Asm::default();
-            for &(i, h) in globals() {
-                a.store(3, R15, Translator::slot(i), h);
-            }
-            a.mov_ri(Rax, start);
-            a.store(3, R15, OFF_PC, Rax);
-            a.alu_rr(Alu::Xor, false, Rax, Rax);
-            a.alu_ri(Alu::Add, true, Rsp, 8);
-            for r in [R15, R14, R13, R12, Rbp, Rbx] {
-                a.pop(r);
-            }
-            a.ret();
-            let stub = self.mem.add(&a.buf);
-            unsafe {
-                (body as *mut u8).write(0xe9); // jmp rel32
-                patch(body + 1, stub);
-            }
         }
+        self.seen = inner.dropped.len();
+    }
+
+    /// The region and guest instruction whose code contains `host`.
+    pub fn locate(&self, host: usize) -> Option<(&CodeMap, u64)> {
+        self.cache.locate(host)
+    }
+
+    /// Drops every translation of guest code in [addr, addr + len) (see
+    /// [`Cache::invalidate`]).
+    pub fn invalidate(&mut self, addr: u64, len: u64) {
+        self.stats.invalidated += self.cache.invalidate(addr, len) as u64;
     }
 
     /// Bytes of translated code so far, and the capacity (for diagnostics;
-    /// may be read from another thread, roughly).
+    /// may be read from another thread).
     pub fn code_use(&self) -> (usize, usize) {
-        (unsafe { std::ptr::read_volatile(&self.mem.used) }, self.mem.size)
+        self.cache.code_use()
     }
 
     /// Whether `host` is inside this translator's code memory.
     pub fn owns(&self, host: usize) -> bool {
-        let b = self.mem.base as usize;
-        host >= b && host < b + self.mem.size
+        self.cache.owns(host)
     }
 
+    /// Translates the region at `start` (without holding the cache's lock),
+    /// then adds it to the cache unless another thread was faster.
     fn translate(&mut self, start: u64) -> (usize, usize) {
-        let region = layout(discover(start));
-        let all: Vec<(u64, u32, Insn)> = region.iter().flat_map(|b| b.iter().copied()).collect();
-        let labels: Vec<u64> = region.iter().map(|b| b[0].0).collect();
-        let mut t = Translator::new(start, self.table.as_ptr() as u64, &all, labels);
-        t.slot_mask = self.table.len() - 1;
-        t.clean_in = region.iter().zip(clean_at_starts(&region)).map(|(b, (s, d))| (b[0].0, s, d)).collect();
-        t.prologue();
-        let body_off = t.a.pos();
-        t.load_cached();
-        let cache = t.cache.map(|r| r.map(|r| r as u8));
-        let mut positions = Vec::with_capacity(all.len());
-        for (bi, block) in region.iter().enumerate() {
-            t.begin_block(block[0].0);
-            t.next_block = region.get(bi + 1).map(|b| b[0].0);
-            for (i, &(pc, word, insn)) in block.iter().enumerate() {
-                positions.push((t.a.pos() as u32, pc));
-                let ends = t.insn(pc, word, insn, None);
-                clean_after(&insn, &mut t.sclean, &mut t.dclean);
-                if ends {
-                    break;
+        loop {
+            let changes = self.cache.changes.load(Ordering::Acquire);
+            let region = layout(discover(start));
+            let all: Vec<(u64, u32, Insn)> = region.iter().flat_map(|b| b.iter().copied()).collect();
+            let labels: Vec<u64> = region.iter().map(|b| b[0].0).collect();
+            let mut t = Translator::new(start, &all, labels);
+            t.slot_mask = self.cache.slots - 1;
+            t.clean_in = region.iter().zip(clean_at_starts(&region)).map(|(b, (s, d))| (b[0].0, s, d)).collect();
+            t.prologue();
+            // The patch site for dropping the region: an aligned 8-byte NOP
+            // where jumps from other regions arrive.
+            t.a.align(8);
+            let body_off = t.a.pos();
+            t.a.nop(8);
+            t.load_cached();
+            let cache = t.cache.map(|r| r.map(|r| r as u8));
+            let mut positions = Vec::with_capacity(all.len());
+            for (bi, block) in region.iter().enumerate() {
+                t.begin_block(block[0].0);
+                t.next_block = region.get(bi + 1).map(|b| b[0].0);
+                for (i, &(pc, word, insn)) in block.iter().enumerate() {
+                    positions.push((t.a.pos() as u32, pc));
+                    let ends = t.insn(pc, word, insn, None);
+                    clean_after(&insn, &mut t.sclean, &mut t.dclean);
+                    if ends {
+                        break;
+                    }
+                    if i + 1 == block.len() {
+                        t.exit_last(pc + 4);
+                    }
                 }
-                if i + 1 == block.len() {
-                    t.exit_last(pc + 4);
+            }
+            t.bind_internal();
+            t.epilogue();
+
+            let mut guard = self.cache.lock();
+            let inner = &mut *guard;
+            if let Some(&b) = inner.blocks.get(&start) {
+                self.stats.lost_races += 1;
+                return b;
+            }
+            if self.cache.changes.load(Ordering::Acquire) != changes {
+                // Guest code changed while it was being read: read it again.
+                continue;
+            }
+            self.stats.blocks += region.len() as u64;
+            self.stats.insns += all.len() as u64;
+            self.stats.helper_insns += t.helper;
+            let entry = inner.mem.add(&t.a.buf);
+            self.cache.used.store(inner.mem.used, Ordering::Relaxed);
+            let body = entry + body_off;
+            let mut pages: Vec<u64> = positions.iter().map(|&(_, pc)| pc >> 12).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            let map = CodeMap {
+                entry,
+                end: entry + t.a.buf.len(),
+                insns: positions,
+                cache,
+                start,
+                body,
+                dead: AtomicBool::new(false),
+            };
+            let index = self.cache.maps.push(map);
+            for p in pages {
+                inner.pages.entry(p).or_default().push(index);
+            }
+            if let Some(dir) = std::env::var_os("NYAN_DUMP") {
+                // Developer aid: every block as raw x86 code, named by guest pc.
+                let path = std::path::Path::new(&dir).join(format!("{start:x}.bin"));
+                let _ = std::fs::write(path, &t.a.buf);
+            }
+            inner.blocks.insert(start, (entry, body));
+            // Jumps from this block to blocks that exist; the rest wait.
+            for (off, target) in t.links {
+                let field = entry + off;
+                match inner.blocks.get(&target) {
+                    Some(&(_, b)) => unsafe { patch(field, b) },
+                    None => inner.pending.entry(target).or_default().push(field),
                 }
             }
-        }
-        t.bind_internal();
-        t.epilogue();
-        self.stats.blocks += region.len() as u64;
-        self.stats.insns += all.len() as u64;
-        self.stats.helper_insns += t.helper;
-        let entry = self.mem.add(&t.a.buf);
-        let body = entry + body_off;
-        let index = self.maps.len();
-        let mut pages: Vec<u64> = positions.iter().map(|&(_, pc)| pc >> 12).collect();
-        pages.sort_unstable();
-        pages.dedup();
-        for p in pages {
-            self.pages.entry(p).or_default().push(index);
-        }
-        self.maps.push(CodeMap { entry, end: entry + t.a.buf.len(), insns: positions, cache, start, body, dead: false });
-        if let Some(dir) = std::env::var_os("NYAN_DUMP") {
-            // Developer aid: every block as raw x86 code, named by guest pc.
-            let path = std::path::Path::new(&dir).join(format!("{start:x}.bin"));
-            let _ = std::fs::write(path, &t.a.buf);
-        }
-        self.blocks.insert(start, (entry, body));
-        // Jumps from this block to blocks that exist; the rest wait.
-        for (off, target) in t.links {
-            let field = entry + off;
-            match self.blocks.get(&target) {
-                Some(&(_, b)) => unsafe { patch(field, b) },
-                None => self.pending.entry(target).or_default().push(field),
+            // Jumps from earlier blocks to this one.
+            if let Some(fields) = inner.pending.remove(&start) {
+                for field in fields {
+                    unsafe { patch(field, body) };
+                }
             }
+            return (entry, body);
         }
-        // Jumps from earlier blocks to this one.
-        if let Some(fields) = self.pending.remove(&start) {
-            for field in fields {
-                unsafe { patch(field, body) };
-            }
-        }
-        (entry, body)
     }
 }
 
@@ -750,6 +976,18 @@ enum NeonOp {
     ScalarDup { size: u8, index: u8 },
     /// FMUL (scalar, by element).
     ScalarMulElem { dbl: bool, index: u8 },
+    /// ADDV: sum of all lanes (8/16/32-bit), wrapping, into a scalar.
+    AddV { size: u8 },
+    /// NEG / ABS (integer lanes; ABS not for 64-bit lanes).
+    IntNegAbs { neg: bool, size: u8 },
+    /// USHL by register: per lane, the signed low byte of rm shifts left
+    /// (positive) or right (negative); 32- or 64-bit lanes, AVX2.
+    Ushl { dbl: bool },
+    /// FCMGT / FCMGE / FCMEQ / FCMLE / FCMLT against zero: cmpps `pred` on
+    /// (0, n) if `zero_first`, else (n, 0).
+    FpCmpZero { pred: u8, zero_first: bool, dbl: bool },
+    /// SCVTF (scalar, integer in a SIMD register).
+    ScalarScvtf { dbl: bool },
 }
 
 /// LDXR / STXR and BFI / BFXIL in native code (developer switch
@@ -758,6 +996,13 @@ fn native_atomics() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NYAN_INTERP_ATOMICS").is_none())
+}
+
+/// Whether the host has AVX2 (per-lane variable shifts).
+fn have_avx2() -> bool {
+    use std::sync::OnceLock;
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
 /// Whether the host has FMA3 (fused multiply-add like A64's FMLA).
@@ -833,6 +1078,9 @@ fn neon(w: u32) -> Option<Neon> {
                     (_, 0b10010, 2) => {
                         return Some(Neon { op: NeonOp::IntMla { mul: &[0x38, 0x40], add: &[0xfe], sub: u }, q, rd, rn, rm });
                     }
+                    (true, 0b01000, 2 | 3) if have_avx2() => {
+                        return Some(Neon { op: NeonOp::Ushl { dbl: size == 3 }, q, rd, rn, rm });
+                    }
                     _ => return None,
                 };
                 NeonOp::IntBin { ops }
@@ -876,6 +1124,18 @@ fn neon(w: u32) -> Option<Neon> {
                 (0, false) if (1..=2).contains(&size) => NeonOp::Rev64 { size },
                 (0b01111, _) if size >= 2 && (size == 2 || q) => NeonOp::FpAbsNeg { neg: u, dbl: size == 3 },
                 (0b00101, true) if size == 0 => NeonOp::Not,
+                (0b01011, neg) if (size < 3 || (q && neg)) => NeonOp::IntNegAbs { neg, size },
+                (0b01100..=0b01110, _) if size >= 2 && (size == 2 || q) => {
+                    let (pred, zero_first) = match ((w >> 12) & 31, u) {
+                        (0b01100, false) => (1, true),  // gt: 0 < n
+                        (0b01100, true) => (2, true),   // ge: 0 <= n
+                        (0b01101, false) => (0, false), // eq
+                        (0b01101, true) => (2, false),  // le: n <= 0
+                        (0b01110, false) => (1, false), // lt: n < 0
+                        _ => return None,
+                    };
+                    NeonOp::FpCmpZero { pred, zero_first, dbl: size == 3 }
+                }
                 _ => return None,
             }
         }
@@ -897,6 +1157,20 @@ fn neon(w: u32) -> Option<Neon> {
                 return None;
             }
             NeonOp::ScalarMulElem { dbl, index: if dbl { h } else { h << 1 | l } }
+        }
+        Group::AcrossLanes => {
+            let size = ((w >> 22) & 3) as u8;
+            if u || (w >> 12) & 31 != 0b11011 || size == 3 || (size == 2 && !q) {
+                return None;
+            }
+            NeonOp::AddV { size }
+        }
+        Group::ScalarTwoMisc => {
+            // SCVTF (integer in a SIMD register): U0, size 0x, opcode 11101.
+            if u || (w >> 12) & 31 != 0b11101 || (w >> 23) & 1 != 0 {
+                return None;
+            }
+            NeonOp::ScalarScvtf { dbl: bit(22) }
         }
         Group::Extract => {
             let imm = ((w >> 11) & 15) as u8;
@@ -941,7 +1215,14 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
                 f((n.rd + i) & 31, load);
             }
         }
-        NeonOp::Rev64 { .. } | NeonOp::FpAbsNeg { .. } | NeonOp::Not | NeonOp::ScalarDup { .. } => {
+        NeonOp::Rev64 { .. }
+        | NeonOp::FpAbsNeg { .. }
+        | NeonOp::Not
+        | NeonOp::ScalarDup { .. }
+        | NeonOp::AddV { .. }
+        | NeonOp::IntNegAbs { .. }
+        | NeonOp::FpCmpZero { .. }
+        | NeonOp::ScalarScvtf { .. } => {
             f(n.rn, false);
             f(n.rd, true);
         }
@@ -1358,7 +1639,10 @@ fn global_count() -> usize {
     })
 }
 
-const DEFAULT_GLOBALS: usize = 4;
+/// Off by default: in Azur Lane (title screen, three runs each) 4 globals
+/// gave no measurable gain (UnityMain 22.3 % vs 20.8 % CPU), and 7 made the
+/// loop benchmarks slower (more registers to store around helper calls).
+const DEFAULT_GLOBALS: usize = 0;
 
 /// The global registers in effect: (guest index, x86 register).
 fn globals() -> &'static [(usize, R)] {
@@ -1399,8 +1683,6 @@ struct Translator {
     exits_mem: Vec<Fixup>,
     /// Direct jumps to other blocks: (offset of the rel32 field, guest pc).
     links: Vec<(usize, u64)>,
-    /// Address of the dispatcher's lookup table.
-    table: u64,
     /// Lookup table size - 1.
     slot_mask: usize,
     helper: u64,
@@ -1424,7 +1706,7 @@ struct Translator {
 use R::*;
 
 impl Translator {
-    fn new(_start: u64, table: u64, code: &[(u64, u32, Insn)], labels: Vec<u64>) -> Translator {
+    fn new(_start: u64, code: &[(u64, u32, Insn)], labels: Vec<u64>) -> Translator {
         // Backward branches inside the region mark loops: their registers
         // count more (each enclosing loop multiplies by 8).
         // One loop per header: from the header to its last back edge.
@@ -1507,7 +1789,6 @@ impl Translator {
             exits: Vec::new(),
             exits_mem: Vec::new(),
             links: Vec::new(),
-            table,
             slot_mask: SLOTS - 1,
             helper: 0,
             cache,
@@ -1730,7 +2011,7 @@ impl Translator {
         self.write_back();
         // A direct jump to the target's block comes first; until that block
         // exists it jumps to the next instruction, back to the dispatcher.
-        let link = self.a.jmp();
+        let link = self.a.jmp_aligned();
         self.links.push((link_offset(link), target));
         self.a.bind(link);
         self.a.mov_ri(Rax, target);
@@ -2336,6 +2617,16 @@ impl Translator {
                 }
                 self.vst_full(rd, 0);
             }
+            Insn::InsGp { size, rd, index, rn } => {
+                self.vreg_into(rd, 0);
+                let g = self.src(rn, Rax);
+                match size {
+                    0 => self.a.sse_w_imm(Some(0x66), false, &[0x3a, 0x20], 0, g as u8, index), // pinsrb
+                    1 => self.a.sse_w_imm(Some(0x66), false, &[0xc4], 0, g as u8, index),       // pinsrw
+                    _ => self.a.sse_w_imm(Some(0x66), size == 3, &[0x3a, 0x22], 0, g as u8, index), // pinsrd/q
+                }
+                self.vst_full(rd, 0);
+            }
             Insn::InsElem { size: 2, rd, dst, rn, src } => {
                 self.vreg_into(rd, 0);
                 let x = self.vsrc(rn, 1);
@@ -2618,6 +2909,95 @@ impl Translator {
                 self.a.sse(pfx(dbl), &[0x50], Rax as u8, 1);
                 self.a.alu_ri(Alu::And, false, Rax, 1);
                 self.with_slow_path(Cc::Ne, pc, word, |t| t.vst_full(n.rd, 0));
+            }
+            NeonOp::AddV { size } => {
+                self.vreg_into(n.rn, 0);
+                match size {
+                    0 => {
+                        // psadbw against zero: the byte sum of each quadword.
+                        self.a.sse(Some(0x66), &[0xef], 1, 1);
+                        self.a.sse(Some(0x66), &[0xf6], 0, 1);
+                        if n.q {
+                            self.a.sse_imm(Some(0x66), &[0x70], 1, 0, 0x4e);
+                            self.a.sse(Some(0x66), &[0xd4], 0, 1); // paddq
+                        }
+                        self.a.sse_w_imm(Some(0x66), false, &[0x3a, 0x14], 0, Rax as u8, 0); // pextrb
+                    }
+                    1 => {
+                        if n.q {
+                            self.a.sse_imm(Some(0x66), &[0x70], 1, 0, 0x4e);
+                            self.a.sse(Some(0x66), &[0xfd], 0, 1); // paddw
+                        }
+                        self.a.sse_imm(Some(0xf2), &[0x70], 1, 0, 0x4e); // pshuflw
+                        self.a.sse(Some(0x66), &[0xfd], 0, 1);
+                        self.a.sse_imm(Some(0xf2), &[0x70], 1, 0, 0xb1);
+                        self.a.sse(Some(0x66), &[0xfd], 0, 1);
+                        self.a.sse_w_imm(Some(0x66), false, &[0xc5], Rax as u8, 0, 0); // pextrw
+                    }
+                    _ => {
+                        self.a.sse_imm(Some(0x66), &[0x70], 1, 0, 0x4e);
+                        self.a.sse(Some(0x66), &[0xfe], 0, 1); // paddd
+                        self.a.sse_imm(Some(0x66), &[0x70], 1, 0, 0xb1);
+                        self.a.sse(Some(0x66), &[0xfe], 0, 1);
+                        self.a.movd_from_xmm(false, Rax, 0);
+                    }
+                }
+                self.a.movd_to_xmm(false, 0, Rax); // zero above the scalar
+                self.vst_full(n.rd, 0);
+            }
+            NeonOp::IntNegAbs { neg, size } => {
+                if neg {
+                    let x = self.vsrc(n.rn, 1);
+                    self.a.sse(Some(0x66), &[0xef], 0, 0);
+                    self.a.sse(Some(0x66), &[0xf8 + size], 0, x); // psubb..psubq
+                } else {
+                    let x = self.vsrc(n.rn, 1);
+                    self.a.sse(Some(0x66), &[0x38, 0x1c + size], 0, x); // pabsb/w/d
+                }
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::Ushl { dbl } => {
+                // A count of 64 (32) or more gives 0 in vpsllv / vpsrlv, so
+                // left = n << (s & 0xff) and right = n >> (-s & 0xff) are each
+                // zero unless the shift goes their way: the result is their OR.
+                let keep_low_byte = |t: &mut Self, x: u8| {
+                    let (op, bits) = if dbl { (0x73, 56) } else { (0x72, 24) };
+                    t.a.sse_imm(Some(0x66), &[op], 6, x, bits); // psll
+                    t.a.sse_imm(Some(0x66), &[op], 2, x, bits); // psrl
+                };
+                self.vreg_into(n.rm, 1);
+                keep_low_byte(self, 1);
+                self.vreg_into(n.rn, 0);
+                self.a.vex_rr(2, 1, dbl, 0x47, 1, 0, 1); // vpsllv xmm1, xmm0, xmm1
+                self.a.movups_store(Mem::at(R15, OFF_VTMP), 1);
+                self.a.sse(Some(0x66), &[0xef], 1, 1);
+                match self.vcache[n.rm as usize] {
+                    Some(m) => self.a.vex_rr(1, 1, false, 0xfa, 1, 1, m), // vpsubd
+                    None => self.a.vex_rm(1, 1, false, 0xfa, 1, 1, R15, OFF_V + 16 * n.rm as i32),
+                }
+                keep_low_byte(self, 1);
+                self.a.vex_rr(2, 1, dbl, 0x45, 1, 0, 1); // vpsrlv xmm1, xmm0, xmm1
+                self.a.vex_rm(1, 1, false, 0xeb, 0, 1, R15, OFF_VTMP); // vpor
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::FpCmpZero { pred, zero_first, dbl } => {
+                if zero_first {
+                    let x = self.vsrc(n.rn, 1);
+                    self.a.sse(None, &[0x57], 0, 0); // xorps
+                    self.a.sse_imm(pfx(dbl), &[0xc2], 0, x, pred);
+                } else {
+                    self.vreg_into(n.rn, 0);
+                    self.a.sse(None, &[0x57], 1, 1);
+                    self.a.sse_imm(pfx(dbl), &[0xc2], 0, 1, pred);
+                }
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::ScalarScvtf { dbl } => {
+                let x = self.vsrc(n.rn, 1);
+                self.a.movd_from_xmm(dbl, Rax, x);
+                self.a.sse(None, &[0x57], 0, 0);
+                self.a.cvtsi2s(dbl, dbl, 0, Rax);
+                self.vst_full(n.rd, 0);
             }
             NeonOp::Rev64 { size } => {
                 let x = self.vsrc(n.rn, 0);
@@ -3420,8 +3800,7 @@ impl Translator {
                 self.a.shift_ri(Sh::Shr, true, Rax, 2);
                 self.a.alu_ri(Alu::And, false, Rax, self.slot_mask as i32);
                 self.a.shift_ri(Sh::Shl, true, Rax, 5);
-                self.a.mov_ri(Rdx, self.table);
-                self.a.alu_rr(Alu::Add, true, Rax, Rdx);
+                self.a.alu_rm(Alu::Add, true, Rax, R15, OFF_TABLE);
                 self.a.alu_rm(Alu::Cmp, true, Rcx, Rax, 0);
                 let miss = self.a.jcc(Cc::Ne);
                 self.a.jmp_mem(Rax, offset_of!(Slot, body) as i32);
@@ -3481,6 +3860,8 @@ mod tests {
         assert_eq!(unsafe { jit.run(&mut b) }, Stop::Svc(0));
         b.sp = b.sp - stack_b.as_ptr() as u64 + stack_a.as_ptr() as u64;
         b.flag_save = a.flag_save; // translator scratch, not guest state
+        b.table = a.table;
+        b.vtmp = a.vtmp;
         assert_eq!(format!("{a:x?}"), format!("{b:x?}"));
         b
     }
@@ -3577,7 +3958,13 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 15 {
+                    let (fixed, free) = match rnd() % 21 {
+                        15 => (0x0e31_b800, 0x40c0_03ff), // ADDV
+                        16 => (0x0e20_b800, 0x60c0_03ff), // ABS / NEG (vector)
+                        17 => (0x0e20_4400, 0x60df_03ff), // SSHL / USHL
+                        18 => (0x0ea0_c800, 0x6040_33ff), // FCMxx against zero
+                        19 => (0x5e21_d800, 0x2040_03ff), // SCVTF / UCVTF (scalar, SIMD register)
+                        20 => (0x4e00_1c00, 0x001f_03ff), // INS (general register)
                         11 => (0x0ea0_f800, 0x6040_03ff), // FABS / FNEG (vector)
                         12 => (0x0e20_9400, 0x60df_03ff), // MLA / MLS
                         13 => (0x5e00_0400, 0x001f_03ff), // DUP (element) to scalar
@@ -3778,6 +4165,8 @@ mod tests {
             let sb = unsafe { jit.run(&mut b) };
             assert_eq!(sa, sb, "round {round}: stop differs");
             b.flag_save = a.flag_save; // translator scratch, not guest state
+            b.table = a.table;
+            b.vtmp = a.vtmp;
             assert_eq!(a.x[28] - buf_a.as_ptr() as u64, b.x[28] - buf_b.as_ptr() as u64, "round {round}: base");
             b.x[28] = a.x[28];
             // The exclusive monitor's address points into the buffer too.
@@ -3896,6 +4285,62 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, rounds);
+    }
+
+    #[test]
+    fn shared_cache_between_threads() {
+        // x1 = sum of 1..=x0, then x0 = x1.
+        let code = [0xd280_0001u32, 0x8b00_0021, 0xf100_0400, 0x54ff_ffc1, 0xaa01_03e0, SVC];
+        let pc = code.as_ptr() as u64;
+        let cache = Cache::new(1 << 20, 1 << 10);
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    let mut jit = Jit::shared(&cache);
+                    for i in 0..200u64 {
+                        let n = 100 + t + i;
+                        let mut c = Cpu { pc, ..Cpu::default() };
+                        c.x[0] = n;
+                        assert_eq!(unsafe { jit.run(&mut c) }, Stop::Svc(0));
+                        assert_eq!(c.x[0], n * (n + 1) / 2);
+                    }
+                    jit.stats
+                })
+            })
+            .collect();
+        let translated: u64 = threads.into_iter().map(|h| h.join().unwrap().insns).sum();
+        // Each region is in the cache once, however many threads ran it
+        // (a thread that lost a race for one threw its translation away).
+        assert!(translated >= 6);
+        assert!((1..=2).contains(&cache.regions()), "{} regions", cache.regions());
+    }
+
+    #[test]
+    fn dropped_region_through_a_direct_jump() {
+        // bl f; svc; nop; f: movz x0, #1; ret
+        let mut code = vec![0x9400_0003u32, SVC, 0xd503_201f, 0xd280_0020, 0xd65f_03c0];
+        let pc = code.as_ptr() as u64;
+        let f = pc + 12;
+        let cache = Cache::new(1 << 20, 1 << 10);
+        let (mut a, mut b) = (Jit::shared(&cache), Jit::shared(&cache));
+        let run = |j: &mut Jit| {
+            let mut c = Cpu { pc, ..Cpu::default() };
+            assert_eq!(unsafe { j.run(&mut c) }, Stop::Svc(0));
+            c.x[0]
+        };
+        assert_eq!(run(&mut a), 1);
+        assert_eq!(run(&mut a), 1);
+        assert_eq!(run(&mut b), 1);
+        assert_eq!(b.stats.insns, 0, "b translated nothing: the cache had it all");
+        // f changes: the bl's jump into f's old code goes through the patch site.
+        unsafe { std::ptr::write_volatile(&mut code[3], 0xd280_0040) };
+        a.invalidate(f, 8);
+        assert_eq!(a.stats.invalidated, 1);
+        assert_eq!(run(&mut b), 2);
+        assert_eq!(run(&mut a), 2);
+        let m = cache.maps.get(0);
+        assert_eq!(cache.locate(m.entry + m.insns[0].0 as usize).map(|(_, pc)| pc), Some(pc));
     }
 
     #[test]

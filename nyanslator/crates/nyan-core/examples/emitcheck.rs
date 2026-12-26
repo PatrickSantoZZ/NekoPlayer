@@ -9,6 +9,7 @@ fn main() {
         cpu.sp = 0x1000_0000;
         let mut jit = nyan_core::jit::Jit::with_capacity(1 << 20);
         let stop = unsafe { jit.run(&mut cpu) };
-        println!("{w:08x}: {stop:?}");
+        let how = if jit.stats.helper_insns > 0 { "interpreter" } else { "native" };
+        println!("{w:08x}: {stop:?}, {how}");
     }
 }
