@@ -887,14 +887,9 @@ impl NekoApp {
                 egui::Grid::new("audio-streams").num_columns(4).spacing([10.0, 10.0]).show(ui, |ui| {
                     for row in rows.iter_mut() {
                         let mute_key = if row.muted { "audio-unmute" } else { "audio-mute" };
-                        // Android keeps its alarm stream audible (at least 1, no mute).
-                        let mutable = row.stream != ALARM_STREAM;
-                        let mute = ui
-                            .add_enabled(
-                                mutable,
-                                egui::Button::new(self.i18n.tr(mute_key)).selected(row.muted).min_size(Vec2::new(64.0, 0.0)),
-                            )
-                            .on_disabled_hover_text(self.i18n.tr("audio-alarm-no-mute"));
+                        let mute = ui.add(
+                            egui::Button::new(self.i18n.tr(mute_key)).selected(row.muted).min_size(Vec2::new(64.0, 0.0)),
+                        );
                         if mute.clicked() {
                             row.muted = !row.muted;
                             actions.push(Action::SetMute { stream: row.stream, muted: row.muted });
@@ -919,10 +914,10 @@ impl NekoApp {
             ui.separator();
             // The own engine mutes at the emulator (also the alarm); other
             // engines only have Android's streams.
-            let all_muted = state.master.unwrap_or_else(|| state.rows.iter().all(|r| r.muted || r.stream == ALARM_STREAM));
+            let all_muted = state.master.unwrap_or_else(|| state.rows.iter().all(|r| r.muted));
             let key = if all_muted { "audio-unmute-all" } else { "audio-mute-all" };
             if ui.add(egui::Button::new(self.i18n.tr(key)).selected(all_muted)).clicked() {
-                for row in state.rows.iter_mut().filter(|r| r.stream != ALARM_STREAM) {
+                for row in state.rows.iter_mut() {
                     row.muted = !all_muted;
                 }
                 if state.master.is_some() {
@@ -1718,9 +1713,6 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-/// Android's alarm stream (`AudioManager.STREAM_ALARM`): it cannot be muted.
-const ALARM_STREAM: u32 = 4;
-
 /// What the audio panel shows.
 #[derive(Debug, Clone, PartialEq)]
 struct AudioState {
@@ -1760,7 +1752,6 @@ fn stream_key(stream: u32) -> &'static str {
         3 => "audio-stream-media",
         2 => "audio-stream-ring",
         5 => "audio-stream-notification",
-        4 => "audio-stream-alarm",
         _ => "audio-stream-other",
     }
 }

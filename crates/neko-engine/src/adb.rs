@@ -34,8 +34,10 @@ pub(crate) fn parse_media_volume(text: &str) -> Option<MediaVolume> {
 
 /// Android's audio streams NekoPlayer's audio panel sets
 /// (`AudioManager.STREAM_*`): media (games), ring (Android also plays its
-/// system sounds such as taps on it), notifications, alarms.
-pub const STREAMS: [u32; 4] = [STREAM_MUSIC, 2, 5, 4];
+/// system sounds such as taps on it), notifications. Not alarms: Android keeps
+/// them at a volume of at least 1 and ignores mute ("mute all" silences them
+/// at the emulator instead).
+pub const STREAMS: [u32; 3] = [STREAM_MUSIC, 2, 5];
 
 /// One audio stream: its level in Android's own steps, and whether it is muted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +230,8 @@ mod tests {
                 StreamVolume { stream: 2, level: 5, max: 7, muted: false },
             ]
         );
-        assert!(volumes_script().contains("is-stream-mute 4"));
+        assert!(volumes_script().contains("is-stream-mute 5"));
+        assert!(!volumes_script().contains("stream 4"), "no alarm stream");
         assert_eq!(mute_command(2, true), "cmd audio adj-mute 2");
     }
 
