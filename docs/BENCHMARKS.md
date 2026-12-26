@@ -39,6 +39,7 @@ nobody has to try the same thing again.
 | 2026-12-26 | Nyanslator + memory fences (freeze fix), one translation cache per process, more native NEON | **46.5** | **48.0** | (22.0) | (14.3) |
 | 2026-12-26 | same + native calls/returns, host calls straight from translated code | 46.0 | 47.3 | (22.9) | (17.5) |
 | 2026-12-26 | same + GL shadow maps (vertex uploads without a round trip to the host) | **54.0** | **58.9** | (24.5) | (16.6) |
+| 2026-12-26 | same + translated code quality (per-point write-backs, loop tail copies, fewer interpreter fallbacks) | **55.3** | **59.8** | (26.1) | (17.0) |
 
 The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
 menu into the map, so their worst values are not comparable with the rows
@@ -56,6 +57,8 @@ UNSYNCHRONIZED through GL_COPY_WRITE_BUFFER). Nyanslator now serves those
 mappings itself and uploads the flushed ranges with `glBufferSubData` (no
 answer needed): render thread 19.8 %, host render thread 6.7 % (was 16 %),
 `UnityMain` 77.8 % (p90 95 %) is the limit again.
+With the better translated code `UnityMain` used 71.6 % (p90 88.7 %), the
+render thread 18.9 %, the three job workers 10.2 / 9.4 / 8.6 %.
 
 One recording per row; runs of the same setup differ by about 2 FPS, because
 no two battles play out the same. In battle Azur Lane's main thread is bound
