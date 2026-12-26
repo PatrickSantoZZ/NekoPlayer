@@ -40,6 +40,11 @@ const APP_WINDOW: Duration = Duration::from_secs(120);
 const LIST_HEADER: &str = "# NekoPlayer boot readahead 1";
 /// A list older than this is recorded again.
 const REFRESH_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+/// An app's list older than this is recorded again at its next start (it is
+/// still read ahead then): apps update often, and a stale list misses most of
+/// what the app reads (Chrome: 313 pieces left of 1,306, "not responding"
+/// right after a boot).
+const APP_REFRESH_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// How long crosvm records (it stops by itself after this, or at 256 MB).
 const TRACE_SECS: u64 = 3 * 3600;
 /// Pieces closer than this are read as one: reading the gap costs less than
@@ -414,10 +419,13 @@ impl AppReadahead {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < REFRESH_AFTER);
-        if fresh {
+            .is_some_and(|age| age < APP_REFRESH_AFTER);
+        // An old list is still better than none: read it ahead, and record a
+        // new one meanwhile (crosvm records the guest's reads either way).
+        if list.is_file() {
             self.prefetch(&list);
-        } else {
+        }
+        if !fresh {
             let this = self.clone();
             let elapsed = self.started.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
             let from_ms = (elapsed.as_millis() as u64).saturating_sub(1000);
