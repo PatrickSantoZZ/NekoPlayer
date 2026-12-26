@@ -51,13 +51,17 @@ static PROF_THREADS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 const SIGJIT_SIZE: usize = 32 << 20;
 
-/// A thread's main translator: over the shared cache. Lookup tables have
-/// 64K entries (2 MiB, only the touched pages cost memory).
+/// Lookup table entries of a thread's main translator: 256K (8 MiB, only
+/// the touched pages cost memory). With 64K, hot targets of Azur Lane's
+/// main thread evicted each other ~50,000 times a second.
+const MAIN_SLOTS: usize = 1 << 18;
+
+/// A thread's main translator: over the shared cache.
 fn main_jit() -> Jit {
     let mut j = if std::env::var_os("NYAN_PRIVATE_CACHE").is_some() {
-        Jit::with_sizes(JIT_SIZE, 1 << 16)
+        Jit::with_sizes(JIT_SIZE, MAIN_SLOTS)
     } else {
-        Jit::shared(CACHE.get_or_init(|| Cache::new(CACHE_SIZE, 1 << 16)))
+        Jit::shared(CACHE.get_or_init(|| Cache::new(CACHE_SIZE, MAIN_SLOTS)))
     };
     j.foreign = Some(is_host_code);
     j
@@ -374,15 +378,19 @@ fn dump() {
             let st = unsafe { std::ptr::read_volatile(&g.jit.stats) };
             let at = if host != 0 { format!("in {}", thunks::name_at(host)) } else { format!("near {}", describe(pc)) };
             log::info(&format!(
-                "  {} ({}) depth {depth}: {at}, lr {}; translated {} insns ({} lost races), {} IC, {} dropped, {} dispatches, {} signal translators",
+                "  {} ({}) depth {depth}: {at}, lr {}; translated {} insns in {:.2} s ({} lost races), {} IC, {} dropped, {} dispatches ({} SVC, {} table misses, {} x86 by pointer), {} signal translators",
                 comm.trim(),
                 g.tid,
                 describe(lr),
                 st.insns,
+                st.translate_ns as f64 / 1e9,
                 st.lost_races,
                 st.ic,
                 st.invalidated,
                 st.dispatches,
+                st.svc_exits,
+                st.table_misses,
+                st.foreign_stops,
                 g.sigjits.len()
             ));
             threads.push(g.tid);
@@ -525,6 +533,17 @@ fn run_loop(g: *mut Guest, jit: *mut Jit, entry: u64) {
             Stop::Foreign(pc) => unsafe { call_foreign(g, pc) },
         }
     }
+}
+
+/// Host call from translated code (`svc #HOSTCALL` of a thunk, see
+/// `nyan_core::jit::set_inline_svc`): the same as the guest loop does for
+/// it, without leaving translated code.
+pub fn inline_hostcall(cpu: &mut Cpu, _imm: u16) {
+    let g = current();
+    let thunk = cpu.pc - 4;
+    let outer = unsafe { (*g).in_host.swap(thunk, Ordering::Relaxed) };
+    thunks::dispatch(cpu);
+    unsafe { (*g).in_host.store(outer, Ordering::Relaxed) };
 }
 
 /// Whether `pc` is x86 code of a system library (not ARM code).

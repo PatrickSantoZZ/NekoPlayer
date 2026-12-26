@@ -32,6 +32,40 @@ const STATUS_SVC: u64 = 1;
 const STATUS_UNDEFINED: u64 = 2;
 /// IC IVAU ran: drop the translations of cpu.ic_inval's cache line.
 const STATUS_IC: u64 = 3;
+/// Continue at cpu.pc through the dispatcher (an inline SVC moved pc).
+const STATUS_REDISPATCH: u64 = 4;
+
+/// Handler for an SVC that translated code calls directly instead of
+/// stopping `Jit::run` (see [`set_inline_svc`]).
+pub type SvcHook = fn(&mut Cpu, u16);
+
+static INLINE_SVC: std::sync::OnceLock<(u16, SvcHook)> = std::sync::OnceLock::new();
+
+/// Makes `svc #imm` a direct call of `hook` from translated code, with
+/// every guest register in the Cpu and cpu.pc past the SVC: no return to the
+/// dispatcher, no trip through `run`'s caller. For SVCs that are host calls
+/// (thousands per frame in a game). The hook may change any register; if
+/// it moves pc, execution continues there through the dispatcher. Set once,
+/// before anything is translated.
+pub fn set_inline_svc(imm: u16, hook: SvcHook) {
+    let _ = INLINE_SVC.set((imm, hook));
+}
+
+fn inline_svc(imm: u16) -> bool {
+    INLINE_SVC.get().is_some_and(|&(i, _)| i == imm)
+}
+
+/// Called by translated code for an inline SVC.
+unsafe extern "sysv64" fn svc_inline(cpu: *mut Cpu, imm: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu };
+    let next = cpu.pc;
+    if let Some(&(_, hook)) = INLINE_SVC.get() {
+        hook(cpu, imm as u16);
+    }
+    // A nested run (the hook called ARM code) left its own phase.
+    phase::set(phase::CODE);
+    if cpu.pc != next { STATUS_REDISPATCH } else { 0 }
+}
 
 const OFF_X: i32 = offset_of!(Cpu, x) as i32;
 const OFF_SP: i32 = offset_of!(Cpu, sp) as i32;
@@ -436,6 +470,15 @@ pub struct Stats {
     pub invalidated: u64,
     /// Returns to the dispatcher (each costs a call from Rust and a lookup).
     pub dispatches: u64,
+    /// Dispatches that came back with an SVC (system and host calls), and
+    /// lookups the thread's table missed.
+    pub svc_exits: u64,
+    pub table_misses: u64,
+    /// Stops at x86 code reached by a pointer (each a table miss too).
+    pub foreign_stops: u64,
+    /// Time this thread spent translating (nanoseconds; regions it lost
+    /// races for included).
+    pub translate_ns: u64,
 }
 
 impl Default for Jit {
@@ -519,15 +562,19 @@ impl Jit {
             let entry = if self.table[slot].pc == pc && pc != 0 {
                 self.table[slot].entry
             } else {
+                self.stats.table_misses += 1;
                 let known = self.cache.lock().blocks.get(&pc).copied();
                 let (entry, body) = match known {
                     Some(b) => b,
                     None => {
                         if self.foreign.is_some_and(|f| f(pc)) {
+                            self.stats.foreign_stops += 1;
                             return Stop::Foreign(pc);
                         }
                         phase::set(phase::TRANSLATE);
+                        let t0 = std::time::Instant::now();
                         let r = self.translate(pc);
+                        self.stats.translate_ns += t0.elapsed().as_nanos() as u64;
                         phase::set(phase::DISPATCH);
                         r
                     }
@@ -542,7 +589,11 @@ impl Jit {
             phase::set(phase::DISPATCH);
             match status {
                 0 => {}
-                s if s & 0xffff == STATUS_SVC => return Stop::Svc((s >> 16) as u16),
+                s if s & 0xffff == STATUS_SVC => {
+                    self.stats.svc_exits += 1;
+                    return Stop::Svc((s >> 16) as u16);
+                }
+                STATUS_REDISPATCH => {}
                 STATUS_IC => {
                     self.stats.ic += 1;
                     self.stats.invalidated += self.cache.invalidate(cpu.ic_inval, 64) as u64;
@@ -3810,6 +3861,27 @@ impl Translator {
                 self.exits.push(f);
                 return true;
             }
+            Insn::Svc { imm } if inline_svc(imm) => {
+                // Direct call of the SVC's handler: the Cpu current, then
+                // every register reloaded (the handler may change any).
+                self.materialize();
+                self.write_back();
+                self.store_globals();
+                self.a.mov_ri(Rax, pc + 4);
+                self.a.store(3, R15, OFF_PC, Rax);
+                self.a.mov_rr(true, Rdi, R15);
+                self.a.mov_ri(Rsi, imm as u64);
+                self.a.mov_ri(Rax, svc_inline as *const () as usize as u64);
+                self.a.call_r(Rax);
+                self.a.test_rr(true, Rax, Rax);
+                let f = self.a.jcc(Cc::Ne);
+                self.exits_mem.push(f);
+                self.load_globals();
+                self.load_cached();
+                // Like a call: no guest register is known any more.
+                self.sclean = 0;
+                self.dclean = 0;
+            }
             Insn::Svc { imm } => {
                 self.exit_status(pc + 4, STATUS_SVC | (imm as u64) << 16);
                 return true;
@@ -4285,6 +4357,23 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, rounds);
+    }
+
+    #[test]
+    fn inline_svc_calls_its_hook() {
+        fn hook(cpu: &mut Cpu, imm: u16) {
+            assert_eq!(imm, 0x123);
+            cpu.x[0] = cpu.x[0] * 2 + cpu.x[1];
+        }
+        set_inline_svc(0x123, hook);
+        // add x1, x1, #1; svc #0x123; svc #0x123; svc #0
+        let code = [0x9100_0421u32, 0xd400_2461, 0xd400_2461, SVC];
+        let mut c = Cpu { pc: code.as_ptr() as u64, ..Cpu::default() };
+        c.x[0] = 5;
+        let mut jit = Jit::with_capacity(1 << 20);
+        assert_eq!(unsafe { jit.run(&mut c) }, Stop::Svc(0));
+        assert_eq!(c.x[0], 23); // (5 * 2 + 1) * 2 + 1
+        assert_eq!(jit.stats.svc_exits, 1, "only svc #0 left translated code");
     }
 
     #[test]

@@ -101,6 +101,11 @@ extern "C" fn initialize(cbs: *const jni::RuntimeCallbacks, private_dir: *const 
         // environment concurrently this early.
         unsafe { std::env::set_var("NYAN_GLOBALS", n) };
     }
+    // Host calls straight from translated code; debug.nyanslator.inline_calls=0
+    // sends each through the guest loop instead (comparison runs).
+    if prop_value("debug.nyanslator.inline_calls").as_deref() != Some("0") {
+        nyan_core::jit::set_inline_svc(thunks::HOSTCALL, guest::inline_hostcall);
+    }
     jni::set_runtime(cbs);
     crash::install();
     guest::start_watchdog();

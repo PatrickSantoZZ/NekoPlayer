@@ -79,7 +79,14 @@ Developer properties (set with adb before the app starts unless noted):
 numbers, a 3 s profile), `debug.nyanslator.globals=<0-7>` (fixed global
 registers), `debug.nyanslator.interp_atomics=1` (LDXR/STXR and BFI/BFXIL in
 the interpreter), `debug.nyanslator.shared=0` (a translation cache per thread
-instead of one per process).
+instead of one per process), `debug.nyanslator.inline_calls=0` (host calls
+through the guest loop instead of straight from translated code).
+
+Host calls (ARM code calling GL, libc, pthread ... through a thunk's
+`svc #0x4e59`) run straight from translated code (`jit::set_inline_svc`):
+registers into the Cpu, the call, registers back, on to the thunk's `ret`.
+Azur Lane's main thread makes ~270,000 of them a second on the title screen;
+before, each one left translated code and went through the dispatcher.
 
 ## State (2026-12-25, evening)
 
