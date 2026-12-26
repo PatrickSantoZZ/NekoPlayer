@@ -37,6 +37,8 @@ than on Linux; `0007` adds a device, `0008` helps NekoPlayer's boot readahead:
 | `0010-windows-deferred-discard` | Guest discards no longer empty Windows' cache of the whole data disk (NTFS drops the cache of the entire file on every punched hole, so apps stalled on the hard disk and Android reported them as not responding): discards are kept, writes cut their ranges out, the rest is punched when the disk closes; write-zeroes writes real zeroes |
 | `0011-disk-chunk-cache` | Read cache of large chunks for writable disks (`CROSVM_DISK_CACHE_MB`, NekoPlayer sets 1/16 of the PC's memory, at most 4 GiB): Windows drops its whole cache of a sparse file on every write, so crosvm keeps read chunks (256 KiB) itself; a missing chunk is one disk read instead of up to 64 single-page requests. Only reads are cached; changes drop the chunks they touch |
 | `0012-disk-prefetch` | Prefetch requests from NekoPlayer (`CROSVM_DISK_CONTROL`): a disk reads the listed parts (what an app read when it started before) into its chunk cache, sorted, in runs of up to 4 MiB; the read trace stops at 256 MB |
+| `0013-mouse-wheel-and-back` | Mouse wheel (and tilt wheel) scrolls in touchscreen mode: a second finger is moved at an even pace with easing, so Android's scroll prediction does not overshoot; right button and the back side button send Back; side buttons are told apart correctly |
+| `0014-clean-shutdown` | Shutdown no longer ends in a forced kill (exit 0xe000007c): disks flush before punching their deferred discards, punch only whole 64 KiB units, largest first, within 2 s; the generic metrics process is killed at once instead of after a 3 s wait |
 
 Fixes that are bugs in crosvm itself are candidates to send upstream; each one
 accepted there makes this folder smaller.

@@ -1,0 +1,139 @@
+NekoPlayer: clean shutdown without a forced kill.
+
+Every shutdown ended with "device exited, but other broker children did not
+exit within the timeout" (exit 0xe000007c, a crash-*.log each time):
+
+- The userdata disk punched its deferred discards (over 1 GiB, many ranges)
+  one by one and was killed by the broker after 3 s, before its final flush.
+  Now it flushes first, punches only whole 64 KiB units (NTFS frees nothing
+  smaller), largest first, and stops after 2 s.
+- The broker waited 3 s for the metrics process, which in this build is the
+  generic one that sleeps until killed. It is now killed right away.
+
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -348,6 +348,9 @@
+ 
+ /// The disk closes: gives the space of the discards kept until now back to the
+ /// host, if they add up to enough to be worth it (see `deferred_discard`).
++/// The broker kills a device that has not exited 3 s after shutdown, so this
++/// stops at `PUNCH_AT_CLOSE_BUDGET` (largest ranges first; what is left the
++/// guest's next trim reports again).
+ async fn punch_deferred_discards(disk_state: &DiskState) {
+     let Some(deferred) = &disk_state.deferred_discards else { return };
+     let total = deferred.total();
+@@ -355,11 +358,25 @@
+         info!("keeping {} MiB of discards unpunched (below the minimum)", total >> 20);
+         return;
+     }
+-    let ranges = deferred.take();
++    let ranges = crate::deferred_discard::punch_order(deferred.take());
++    let started = std::time::Instant::now();
++    let (mut count, mut bytes) = (0usize, 0u64);
+     for &(offset, length) in &ranges {
+-        let _ = disk_state.disk_image.punch_hole(offset, length).await;
++        if started.elapsed() >= crate::deferred_discard::PUNCH_AT_CLOSE_BUDGET {
++            break;
++        }
++        if disk_state.disk_image.punch_hole(offset, length).await.is_ok() {
++            count += 1;
++            bytes += length;
++        }
+     }
+-    info!("punched {} discarded ranges ({} MiB) at close", ranges.len(), total >> 20);
++    info!(
++        "punched {count} of {} discarded ranges ({} of {} MiB) at close in {} ms",
++        ranges.len(),
++        bytes >> 20,
++        total >> 20,
++        started.elapsed().as_millis()
++    );
+ }
+ 
+ /// Tracks the state of an anynchronous disk.
+@@ -1331,11 +1348,12 @@
+                         let (hits, misses, chunks) = cache.stats();
+                         info!("disk read cache: {hits} hits, {misses} misses, {chunks} chunks held");
+                     }
+-                    punch_deferred_discards(&*disk_state.lock().await).await;
+-                    // Flush any in-memory disk image state to file.
++                    // Flush any in-memory disk image state to file. First, so
++                    // that punching below can never keep it from happening.
+                     if let Err(e) = disk_state.lock().await.disk_image.flush().await {
+                         error!("failed to flush disk image when stopping worker: {e:?}");
+                     }
++                    punch_deferred_discards(&*disk_state.lock().await).await;
+                     r
+                 })
+                 .expect("run_until failed")
+--- a/devices/device_virtio_block/src/deferred_discard.rs
++++ b/devices/device_virtio_block/src/deferred_discard.rs
+@@ -26,6 +26,29 @@
+ /// Noted ranges are punched when the disk closes only from this total on.
+ pub const PUNCH_AT_CLOSE_MIN: u64 = 1 << 30;
+ 
++/// Time punching at close may take: the broker kills a device process that has
++/// not exited 3 s after shutdown.
++pub const PUNCH_AT_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2000);
++
++/// NTFS frees the space of a sparse file in units of 64 KiB (16 clusters of
++/// 4 KiB); zeroing less only writes zeroes and frees nothing.
++const PUNCH_UNIT: u64 = 64 << 10;
++
++/// The ranges worth punching, cut to whole [`PUNCH_UNIT`]s, largest first, so
++/// that a punch stopped early has already freed the most space.
++pub fn punch_order(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
++    let mut out: Vec<(u64, u64)> = ranges
++        .into_iter()
++        .filter_map(|(offset, length)| {
++            let start = offset.checked_add(PUNCH_UNIT - 1)? / PUNCH_UNIT * PUNCH_UNIT;
++            let end = (offset + length) / PUNCH_UNIT * PUNCH_UNIT;
++            (end > start).then(|| (start, end - start))
++        })
++        .collect();
++    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++    out
++}
++
+ #[derive(Default)]
+ pub struct DeferredDiscards {
+     /// Non-overlapping, non-adjacent ranges: start -> end (exclusive).
+@@ -137,6 +160,21 @@
+     }
+ 
+     #[test]
++    fn punch_order_keeps_whole_units_largest_first() {
++        const K: u64 = 1024;
++        let ranges = vec![
++            (0, 4 * K),             // below one unit: dropped
++            (60 * K, 200 * K),      // 60K..260K -> 64K..256K
++            (1024 * K, 1024 * K),   // aligned 1 MiB: kept as is
++            (3010 * K, 50 * K),     // 3010K..3060K holds no whole unit
++        ];
++        assert_eq!(
++            punch_order(ranges),
++            vec![(1024 * K, 1024 * K), (64 * K, 192 * K)]
++        );
++    }
++
++    #[test]
+     fn a_written_range_is_never_punched() {
+         let d = DeferredDiscards::default();
+         d.add(4096, 8192);
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -865,6 +865,14 @@
+     // process shutdown.
+     metrics::get_destructor().cleanup();
+ 
++    // NekoPlayer: without crash-report the metrics process is the generic one
++    // (sys/windows/generic.rs), which sleeps until it is killed. Waiting for it
++    // only added EXIT_TIMEOUT to every shutdown; it is killed on drop.
++    if !cfg!(feature = "crash-report") {
++        drop(metrics_child);
++        return Ok(());
++    }
++
+     // However, we still want to wait for the metrics process to finish
+     // flushing any pending logs before exiting.
+     let metrics_cleanup_wait = WaitContext::<u32>::new().exit_context(

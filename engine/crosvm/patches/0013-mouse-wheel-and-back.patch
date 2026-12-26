@@ -1,0 +1,422 @@
+Mouse wheel, right and back buttons on the touchscreen: the wheel (and a
+touchpad's two-finger scroll, also sideways) drags a second finger from the
+cursor, one move per timer step (an even pace, so Android's and Chrome's scroll
+prediction does not overshoot), easing out, and rests it 60 ms before lifting,
+so Android scrolls the view under the cursor without flinging; the right and
+the back mouse button send Android's Back. Also reads the X buttons from the
+high word of wParam (the MK_ flags cannot tell a button release apart).
+diff --git a/gpu_display/src/gpu_display_win/mouse_input_manager.rs b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+index 44a08df..3fa9c63 100644
+--- a/gpu_display/src/gpu_display_win/mouse_input_manager.rs
++++ b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+@@ -7,6 +7,8 @@ use std::mem;
+ use std::ops::ControlFlow;
+ use std::ptr::null;
+ use std::ptr::null_mut;
++use std::time::Duration;
++use std::time::Instant;
+ 
+ use anyhow::Context;
+ use anyhow::Result;
+@@ -36,10 +38,13 @@ use winapi::um::winuser::ClipCursor;
+ use winapi::um::winuser::GetRawInputData;
+ use winapi::um::winuser::GetSystemMetrics;
+ use winapi::um::winuser::IntersectRect;
++use winapi::um::winuser::KillTimer;
+ use winapi::um::winuser::ReleaseCapture;
+ use winapi::um::winuser::SetCapture;
+ use winapi::um::winuser::SetCursor;
+ use winapi::um::winuser::SetRect;
++use winapi::um::winuser::SetTimer;
++use winapi::um::winuser::WM_TIMER;
+ use winapi::um::winuser::GET_WHEEL_DELTA_WPARAM;
+ use winapi::um::winuser::HRAWINPUT;
+ use winapi::um::winuser::HTCLIENT;
+@@ -78,6 +83,38 @@ use crate::EventDeviceKind;
+ // See https://www.kernel.org/doc/html/latest/input/multi-touch-protocol.html for further details.
+ const PRIMARY_FINGER_ID: i32 = 0;
+ 
++// Mouse wheel on the touchscreen (NekoPlayer): the wheel drags a second finger from the cursor,
++// in small steps, and lets it rest before lifting it, so Android scrolls the view under the
++// cursor by a fixed amount and does not fling. Its own slot keeps it apart from the left button.
++const WHEEL_FINGER_ID: i32 = 1;
++const WHEEL_TIMER_ID: usize = 0x4e4b;
++const WHEEL_TICK_MS: u32 = 8;
++/// Guest pixels one wheel notch (`WHEEL_DELTA`) drags.
++const WHEEL_NOTCH_PX: f64 = 160.0;
++/// Share of the remaining distance the finger moves per timer step: fast wheel turns scroll
++/// fast, and the scroll eases out. Every move waits for a timer step, so moves come at even
++/// intervals; a move right after another (or after the finger went down) looks to Android and
++/// Chrome like a jump at enormous speed, which their scroll prediction overshoots and pulls back.
++const WHEEL_EASE: f64 = 0.35;
++/// Smallest step in guest pixels, so the ease-out does not crawl.
++const WHEEL_MIN_STEP_PX: f64 = 16.0;
++/// How long the finger rests before it lifts; Android treats a finger as stopped after 40 ms.
++const WHEEL_REST: Duration = Duration::from_millis(60);
++/// Linux KEY_BACK: Android's Back, sent for the right and the back mouse button.
++const KEY_BACK: u16 = 158;
++
++/// A wheel scroll in progress.
++struct WheelDrag {
++    /// Where the finger went down (the cursor); a long scroll starts over from here.
++    start: Point2D<f64, VirtualDisplaySpace>,
++    pos: Point2D<f64, VirtualDisplaySpace>,
++    /// Distance still to drag.
++    remaining: Vector2D<f64, VirtualDisplaySpace>,
++    /// When the finger last moved.
++    moved_at: Instant,
++    down: bool,
++}
++
+ // The fixed amount of pixels to remove in each side of the client window when confining the cursor
+ // in relative mouse mode
+ const BORDER_OFFSET: i32 = 10;
+@@ -98,6 +135,8 @@ pub(crate) struct MouseInputManager {
+     /// A 2D box in virtual device coordinate space. If a touch event happens outside the box, the
+     /// event won't be processed.
+     virtual_display_box: Box2D<f64, VirtualDisplaySpace>,
++    wheel: Option<WheelDrag>,
++    left_down: bool,
+ }
+ 
+ impl MouseInputManager {
+@@ -119,6 +158,8 @@ impl MouseInputManager {
+             mouse_mode: MouseMode::Touchscreen,
+             transform,
+             virtual_display_box,
++            wheel: None,
++            left_down: false,
+         }
+     }
+ 
+@@ -373,6 +414,11 @@ impl MouseInputManager {
+         self.adjust_capture_on_mouse_button(down, window);
+         match self.mouse_mode {
+             MouseMode::Touchscreen => {
++                if down {
++                    // A click ends a wheel scroll first: one finger at a time.
++                    self.cancel_wheel(window);
++                }
++                self.left_down = down;
+                 self.handle_multi_touch_finger(window, pos, down, PRIMARY_FINGER_ID);
+             }
+             MouseMode::Relative => {
+@@ -386,15 +432,25 @@ impl MouseInputManager {
+     }
+ 
+     fn handle_mouse_button_right(&mut self, window: &GuiWindow, down: bool) {
+-        if let MouseMode::Relative = self.mouse_mode {
+-            self.display_event_dispatcher.dispatch(
++        match self.mouse_mode {
++            MouseMode::Relative => self.display_event_dispatcher.dispatch(
+                 window,
+                 &[virtio_input_event::right_click(down)],
+                 EventDeviceKind::Mouse,
+-            );
++            ),
++            // Touchscreen: the right button is Android's Back, as with a mouse on a phone.
++            MouseMode::Touchscreen => self.send_back_key(window, down),
+         }
+     }
+ 
++    fn send_back_key(&self, window: &GuiWindow, down: bool) {
++        self.display_event_dispatcher.dispatch(
++            window,
++            &[virtio_input_event::key(KEY_BACK, down, false)],
++            EventDeviceKind::Keyboard,
++        );
++    }
++
+     fn handle_mouse_button_middle(&mut self, window: &GuiWindow, down: bool) {
+         if let MouseMode::Relative = self.mouse_mode {
+             self.display_event_dispatcher.dispatch(
+@@ -416,12 +472,13 @@ impl MouseInputManager {
+     }
+ 
+     fn handle_mouse_button_back(&mut self, window: &GuiWindow, down: bool) {
+-        if let MouseMode::Relative = self.mouse_mode {
+-            self.display_event_dispatcher.dispatch(
++        match self.mouse_mode {
++            MouseMode::Relative => self.display_event_dispatcher.dispatch(
+                 window,
+                 &[virtio_input_event::back_click(down)],
+                 EventDeviceKind::Mouse,
+-            );
++            ),
++            MouseMode::Touchscreen => self.send_back_key(window, down),
+         }
+     }
+ 
+@@ -434,6 +491,7 @@ impl MouseInputManager {
+             return;
+         }
+ 
++        self.cancel_wheel(window);
+         self.mouse_mode = mode;
+         self.mouse_pos = None;
+         if let Err(e) = self.adjust_cursor_capture(window) {
+@@ -448,8 +506,15 @@ impl MouseInputManager {
+         &mut self,
+         window: &GuiWindow,
+         z_delta: i16,
+-        _cursor_pos: Option<Point2D<i32, HostWindowSpace>>,
++        cursor_pos: Option<Point2D<i32, HostWindowSpace>>,
+     ) {
++        if let MouseMode::Touchscreen = self.mouse_mode {
++            // Wheel away from the user scrolls up: the content follows a finger moving down.
++            // Touchpads send fractions of a notch; they scroll by the same fraction.
++            let dy = z_delta as f64 / WHEEL_DELTA as f64 * WHEEL_NOTCH_PX;
++            self.wheel_scroll(window, Vector2D::new(0.0, dy), cursor_pos);
++            return;
++        }
+         let accumulated_delta = self.accumulated_wheel_delta + z_delta;
+         self.accumulated_wheel_delta = accumulated_delta % WHEEL_DELTA;
+         let scaled_delta = accumulated_delta / WHEEL_DELTA;
+@@ -467,6 +532,158 @@ impl MouseInputManager {
+         );
+     }
+ 
++    /// `WM_MOUSEHWHEEL` (tilt wheel, touchpad sideways): a positive delta scrolls right, so the
++    /// finger moves left. Only on the touchscreen; the virtio mouse has no horizontal wheel.
++    fn handle_mouse_hwheel(
++        &mut self,
++        window: &GuiWindow,
++        delta: i16,
++        cursor_pos: Option<Point2D<i32, HostWindowSpace>>,
++    ) {
++        if let MouseMode::Touchscreen = self.mouse_mode {
++            let dx = -(delta as f64) / WHEEL_DELTA as f64 * WHEEL_NOTCH_PX;
++            self.wheel_scroll(window, Vector2D::new(dx, 0.0), cursor_pos);
++        }
++    }
++
++    /// Adds `delta` to the wheel scroll in progress, or starts one at the cursor.
++    fn wheel_scroll(
++        &mut self,
++        window: &GuiWindow,
++        delta: Vector2D<f64, VirtualDisplaySpace>,
++        cursor_pos: Option<Point2D<i32, HostWindowSpace>>,
++    ) {
++        if self.left_down {
++            return;
++        }
++        if self.wheel.is_none() {
++            let Some(start) = cursor_pos.and_then(|pos| self.to_guest_point(pos)) else {
++                return;
++            };
++            // SAFETY: the window is alive during the call; a failed timer only drops this
++            // scroll, which the next wheel event retries.
++            if unsafe { SetTimer(window.handle(), WHEEL_TIMER_ID, WHEEL_TICK_MS, None) } == 0 {
++                warn!("failed to start the wheel timer: {}", unsafe { GetLastError() });
++                return;
++            }
++            let start = start.to_f64();
++            self.wheel = Some(WheelDrag {
++                start,
++                pos: start,
++                remaining: Vector2D::zero(),
++                moved_at: Instant::now(),
++                down: false,
++            });
++        }
++        let Some(wheel) = self.wheel.as_mut() else {
++            return;
++        };
++        wheel.remaining += delta;
++        if !wheel.down {
++            // The finger goes down at once; it moves from the next timer step on.
++            wheel.down = true;
++            wheel.moved_at = Instant::now();
++            let pos = wheel.pos;
++            self.wheel_finger(window, Some(pos));
++        }
++    }
++
++    /// One step of the wheel scroll: put the finger down, move it, let it rest, lift it.
++    fn wheel_tick(&mut self, window: &GuiWindow) {
++        let Some(mut wheel) = self.wheel.take() else {
++            self.stop_wheel_timer(window);
++            return;
++        };
++        if !wheel.down {
++            wheel.down = true;
++            self.wheel_finger(window, Some(wheel.pos));
++        }
++        let length = wheel.remaining.length();
++        if length >= 0.5 {
++            let want = (length * WHEEL_EASE).max(WHEEL_MIN_STEP_PX).min(length);
++            let step = wheel.remaining * (want / length);
++            let target = self.clamp_to_display(wheel.pos + step);
++            let moved = target - wheel.pos;
++            if moved.length() >= 0.5 {
++                wheel.pos = target;
++                wheel.remaining -= moved;
++                wheel.moved_at = Instant::now();
++                self.wheel_finger(window, Some(wheel.pos));
++                self.wheel = Some(wheel);
++                return;
++            }
++            // The finger reached the screen edge. Rest, lift, and go on from the start point,
++            // unless the start point is at that edge too.
++            if wheel.moved_at.elapsed() < WHEEL_REST {
++                self.wheel = Some(wheel);
++                return;
++            }
++            self.wheel_finger(window, None);
++            if (self.clamp_to_display(wheel.start + step) - wheel.start).length() < 0.5 {
++                self.stop_wheel_timer(window);
++                return;
++            }
++            wheel.pos = wheel.start;
++            wheel.down = false;
++            self.wheel = Some(wheel);
++            return;
++        }
++        if wheel.moved_at.elapsed() < WHEEL_REST {
++            self.wheel = Some(wheel);
++            return;
++        }
++        self.wheel_finger(window, None);
++        self.stop_wheel_timer(window);
++    }
++
++    /// Ends a wheel scroll at once (click, mouse mode change, window deactivated).
++    fn cancel_wheel(&mut self, window: &GuiWindow) {
++        if let Some(wheel) = self.wheel.take() {
++            if wheel.down {
++                self.wheel_finger(window, None);
++            }
++            self.stop_wheel_timer(window);
++        }
++    }
++
++    fn stop_wheel_timer(&self, window: &GuiWindow) {
++        // SAFETY: the window is alive during the call; failing means there was no timer.
++        unsafe { KillTimer(window.handle(), WHEEL_TIMER_ID) };
++    }
++
++    /// Puts the wheel finger down at / moves it to `pos`, or lifts it for `None`.
++    fn wheel_finger(&self, window: &GuiWindow, pos: Option<Point2D<f64, VirtualDisplaySpace>>) {
++        let events: SmallVec<[virtio_input_event; 5]> = match pos {
++            Some(pos) => {
++                let pos = pos.round().to_i32();
++                smallvec![
++                    virtio_input_event::multitouch_slot(WHEEL_FINGER_ID),
++                    virtio_input_event::multitouch_tracking_id(WHEEL_FINGER_ID),
++                    virtio_input_event::multitouch_absolute_x(pos.x),
++                    virtio_input_event::multitouch_absolute_y(pos.y),
++                    virtio_input_event::touch(true),
++                ]
++            }
++            None => smallvec![
++                virtio_input_event::multitouch_slot(WHEEL_FINGER_ID),
++                virtio_input_event::multitouch_tracking_id(-1),
++                virtio_input_event::touch(false),
++            ],
++        };
++        self.display_event_dispatcher
++            .dispatch(window, events.as_slice(), EventDeviceKind::Touchscreen);
++    }
++
++    /// Keeps a point inside the guest display (one pixel off the far edges).
++    fn clamp_to_display(
++        &self,
++        pos: Point2D<f64, VirtualDisplaySpace>,
++    ) -> Point2D<f64, VirtualDisplaySpace> {
++        let min = self.virtual_display_box.min;
++        let max = self.virtual_display_box.max - Vector2D::new(1.0, 1.0);
++        pos.clamp(min, max)
++    }
++
+     pub fn update_host_to_guest_transform(
+         &mut self,
+         transform: Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>,
+@@ -486,6 +703,19 @@ impl MouseInputManager {
+         message: &WindowMessage,
+     ) -> ControlFlow<Option<LRESULT>> {
+         match message {
++            WindowMessage::Other(packet)
++                if packet.msg == WM_TIMER && packet.w_param == WHEEL_TIMER_ID =>
++            {
++                self.wheel_tick(window);
++                return ControlFlow::Break(Some(0));
++            }
++            WindowMessage::WindowActivate { is_activated } if !*is_activated => {
++                // No finger may stay down while another window has the mouse.
++                self.cancel_wheel(window);
++                if let Err(e) = self.adjust_cursor_capture(window) {
++                    error!("Failed to adjust cursor capture on {:?}: {:?}", message, e)
++                }
++            }
+             WindowMessage::WindowActivate { .. }
+             | WindowMessage::WindowPos(WindowPosMessage::EnterSizeMove)
+             | WindowMessage::WindowPos(WindowPosMessage::ExitSizeMove)
+@@ -557,6 +787,11 @@ impl MouseInputManager {
+                 let z_delta = GET_WHEEL_DELTA_WPARAM(*w_param);
+                 self.handle_mouse_wheel(window, z_delta, cursor_pos.ok());
+             }
++            MouseMessage::MouseHWheel { w_param, l_param } => {
++                let (x, y) = get_x_y_from_lparam(*l_param);
++                let cursor_pos = window.screen_to_client(Point2D::new(x, y)).ok();
++                self.handle_mouse_hwheel(window, GET_WHEEL_DELTA_WPARAM(*w_param), cursor_pos);
++            }
+             MouseMessage::SetCursor => {
+                 return if self.should_capture_cursor(window) {
+                     // Hide the cursor and skip default processing.
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+index 21da773..7cf7a91 100644
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -19,8 +19,9 @@ use winapi::shared::minwindef::LPARAM;
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::UINT;
+ use winapi::shared::minwindef::WPARAM;
++use winapi::shared::minwindef::HIWORD;
+ use winapi::um::winuser::HRAWINPUT;
+-use winapi::um::winuser::MK_XBUTTON1;
++use winapi::um::winuser::XBUTTON1;
+ use winapi::um::winuser::SWP_HIDEWINDOW;
+ use winapi::um::winuser::SWP_SHOWWINDOW;
+ use winapi::um::winuser::WINDOWPOS;
+@@ -35,6 +36,7 @@ use winapi::um::winuser::WM_LBUTTONUP;
+ use winapi::um::winuser::WM_MBUTTONDOWN;
+ use winapi::um::winuser::WM_MBUTTONUP;
+ use winapi::um::winuser::WM_MOUSEACTIVATE;
++use winapi::um::winuser::WM_MOUSEHWHEEL;
+ use winapi::um::winuser::WM_MOUSEMOVE;
+ use winapi::um::winuser::WM_MOUSEWHEEL;
+ use winapi::um::winuser::WM_RBUTTONDOWN;
+@@ -337,6 +339,9 @@ pub enum MouseMessage {
+     BackMouseButton { is_down: bool },
+     /// `WM_MOUSEWHEEL`, "sent to the focus window when the mouse wheel is rotated."
+     MouseWheel { w_param: WPARAM, l_param: LPARAM },
++    /// `WM_MOUSEHWHEEL`, "sent to the active window when the mouse's horizontal scroll wheel is
++    /// tilted or rotated."
++    MouseHWheel { w_param: WPARAM, l_param: LPARAM },
+     /// `WM_SETCURSOR`, "sent to a window if the mouse causes the cursor to move within a window
+     /// and mouse input is not captured."
+     SetCursor,
+@@ -386,16 +391,20 @@ impl From<&MessagePacket> for WindowMessage {
+             WM_MBUTTONDOWN | WM_MBUTTONUP => Self::Mouse(MouseMessage::MiddleMouseButton {
+                 is_down: msg == WM_MBUTTONDOWN,
+             }),
+-            WM_XBUTTONDOWN | WM_XBUTTONUP => Self::Mouse(if w_param & MK_XBUTTON1 == MK_XBUTTON1 {
+-                MouseMessage::ForwardMouseButton {
++            // The high word names the button that changed (XBUTTON1: back, XBUTTON2: forward);
++            // the MK_ flags in the low word are the buttons still held, so they cannot tell an
++            // XBUTTONUP apart.
++            WM_XBUTTONDOWN | WM_XBUTTONUP => Self::Mouse(if HIWORD(w_param as u32) == XBUTTON1 {
++                MouseMessage::BackMouseButton {
+                     is_down: msg == WM_XBUTTONDOWN,
+                 }
+             } else {
+-                MouseMessage::BackMouseButton {
++                MouseMessage::ForwardMouseButton {
+                     is_down: msg == WM_XBUTTONDOWN,
+                 }
+             }),
+             WM_MOUSEWHEEL => Self::Mouse(MouseMessage::MouseWheel { w_param, l_param }),
++            WM_MOUSEHWHEEL => Self::Mouse(MouseMessage::MouseHWheel { w_param, l_param }),
+             WM_SETCURSOR => Self::Mouse(MouseMessage::SetCursor),
+             WM_SETFOCUS => Self::KeyboardFocus,
+             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => Self::Key {
