@@ -229,6 +229,19 @@ impl Vm {
             .and_then(|()| AdbKey::load(&layout.engine().join("home").join("adbkey")))
             .ok();
         let mut params = bootconfig::ranchu_params(&serial, LOGCAT_FILTER, &vbmeta);
+        // Developer switch while Nyanslator is being built (see nyanslator/tools):
+        // NEKO_NYANSLATOR_DIR holds `initrd.cpio` (first-stage fstab with
+        // Nyanslator's overlay) and `nyanslator.img` (its disk at PCI 00:11.0).
+        if let Some(dir) = nyanslator_dir() {
+            // An LZ4 legacy frame: Google's ramdisk is one, and that format has no
+            // end, so whatever follows must continue it (see nyanslator/tools/mkcpio.py).
+            initrd.extend(fs::read(dir.join("initrd.cpio"))?);
+            for (k, v) in params.iter_mut() {
+                if k == "androidboot.boot_devices" {
+                    v.push_str(" pci0000:00/0000:00:11.0");
+                }
+            }
+        }
         if let Some(key) = &adb_key {
             params.push(("androidboot.qemu.adb.pubkey".into(), format!("{} @unknown", key.public_key())));
         }
@@ -240,9 +253,14 @@ impl Vm {
         let log = layout.logs().join(format!("{instance_id}-vm.log"));
         let logcat = layout.logs().join(format!("{instance_id}-logcat.log"));
         let kernel = layout.logs().join(format!("{instance_id}-kernel.log"));
-        // crosvm appends to these files: start each run with fresh logs.
-        let _ = fs::remove_file(&logcat);
-        let _ = fs::remove_file(&kernel);
+        // crosvm appends to these files: start each run with fresh logs, and
+        // keep the previous run's as `*.prev.log` (a run that hung or crashed
+        // is usually only looked at after the next start).
+        for path in [&log, &logcat, &kernel] {
+            let prev = path.with_extension("prev.log");
+            let _ = fs::remove_file(&prev);
+            let _ = fs::rename(path, &prev);
+        }
         let out = File::create(&log)?;
         let err = out.try_clone()?;
 
@@ -910,12 +928,21 @@ fn arguments(
     let p = |path: &Path| path.display().to_string();
     let read_only = |path: &Path, slot: &str| format!("path={},ro=true,lock=false,sparse=false,pci-address={slot},{DISK_IO}", p(path));
     let (w, h, dpi, hz) = (spec.width, spec.height, spec.dpi, spec.refresh_rate);
-    // Developer switch for measurements: gfxstream features, e.g.
+    // gfxstream features. One timeline for all fences: with a timeline per context
+    // (VirtioGpuFenceContexts), Chrome's GPU process sooner or later waits for a
+    // fence that never signals, and every page stops drawing until Chrome restarts
+    // (measured 2026-12-25: frozen after 2–13 page loads; none in 110 without).
+    // Developer switch for measurements, added after the defaults (later wins), e.g.
     // NEKO_GFX_FEATURES="GlAsyncSwap:enabled,GlDirectMem:enabled".
-    let features = std::env::var("NEKO_GFX_FEATURES")
+    let mut features = String::from("VirtioGpuFenceContexts:disabled");
+    if let Some(extra) = std::env::var("NEKO_GFX_FEATURES")
         .ok()
         .filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | ',' | '_')))
-        .map_or_else(String::new, |f| format!(",renderer-features=\"{f}\""));
+    {
+        features.push(',');
+        features.push_str(&extra);
+    }
+    let features = format!(",renderer-features=\"{features}\"");
     let mut args: Vec<String> = vec![
         if logs.is_some() { "--log-level=info" } else { "--log-level=warn" }.into(),
         "run-mp".into(),
@@ -961,6 +988,11 @@ fn arguments(
         format!("path={},pci-address=00:06.0,{DISK_IO}", p(&disks.metadata)),
         "--block".into(),
         read_only(&image.join("vendor.img"), "00:07.0"),
+    ];
+    if let Some(dir) = nyanslator_dir() {
+        args.extend(["--block".into(), read_only(&dir.join("nyanslator.img"), "00:11.0")]);
+    }
+    args.extend([
         // One display, and one sound card through Windows audio: on Windows crosvm
         // creates the sound card together with the display (`audio-device-mode`).
         "--gpu".into(),
@@ -979,7 +1011,7 @@ fn arguments(
         "type=goldfish".into(),
         // Wi-Fi with the emulator's access point; see NETWORK_SETUP.
         "--wifi".into(),
-    ];
+    ]);
     // "Game first": every virtual CPU at real-time priority.
     if spec.priority == Priority::Game && spec.cores > 0 {
         args.push("--rt-cpus".into());
@@ -993,6 +1025,12 @@ fn arguments(
     }
     args.push(p(&image.join("kernel-ranchu")));
     args
+}
+
+/// The developer directory with Nyanslator's boot files, if set and complete.
+fn nyanslator_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("NEKO_NYANSLATOR_DIR")?);
+    (dir.join("initrd.cpio").is_file() && dir.join("nyanslator.img").is_file()).then_some(dir)
 }
 
 #[cfg(test)]

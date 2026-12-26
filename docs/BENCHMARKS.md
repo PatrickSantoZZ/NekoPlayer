@@ -34,10 +34,36 @@ nobody has to try the same thing again.
 | 2026-12-13 | same, Vulkan (ANGLE) | 46.2 | 49 | | |
 | 2026-12-22 | **NekoPlayer 0.1.3**, OpenGL, 4 cores / 5 GB | **42.6** | 42.1 | 30.1 | 25.4 |
 | 2026-12-22 | 0.1.3 + own cores per vCPU + 0.5 ms timer (experiment, dropped) | 44.3 | 44.8 | 31.0 | 24.6 |
+| 2026-12-25 | 0.1.3 + one fence timeline (Chrome fix) + mouse/shutdown patches | 44.2 | 45.0 | (19.0) | (11.2) |
+| 2026-12-26 | same, ARM code through **Nyanslator** (own translator, native NEON paths) instead of Google's | 41.4 | 40.2 | (20.9) | (15.3) |
+
+The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
+menu into the map, so their worst values are not comparable with the rows
+above (only with each other). In the Nyanslator run `UnityMain` used 78.5 % of
+a core (Google run: 77.8 %), the render thread 23.1 %, CRI audio 20.5 %.
 
 One recording per row; runs of the same setup differ by about 2 FPS, because
 no two battles play out the same. In battle Azur Lane's main thread is bound
 by Google's ARM translation (`libndk_translation`), see the roadmap.
+
+## Where the time goes in battle (2026-12-25)
+
+Recorded with `research/tools/battle-probe` during the 7-minute run above:
+CPU time per thread of the game in Android, per crosvm thread on Windows, and
+FPS, every 2 s. In % of one core:
+
+| Thread | Average | Busiest 10 % |
+|---|---|---|
+| Azur Lane `UnityMain` (game logic: il2cpp, Lua, Unity) | 77.8 | 87.7 |
+| Azur Lane `UnityGfxDeviceW` (Unity's render thread) | 26.4 | 39.7 |
+| Azur Lane `Job.Worker 0` | 12.1 | 17.6 |
+| Windows: each of the 4 vCPUs | 35–44 | 67–79 |
+| Windows: gfxstream's busiest render thread | 15.3 | 24.1 |
+
+`UnityMain` stays at about 78 % no matter whether the game shows 35 or 60 FPS:
+in heavy moments each frame simply costs it more (about 22 ms at 35 FPS, 12 ms
+at 60). Graphics is far from its limit on both sides. The main thread, which
+runs ARM code through the translation, is what sets the frame rate.
 
 ## Boot (Android 17, Azur Lane installed, hard disk)
 
