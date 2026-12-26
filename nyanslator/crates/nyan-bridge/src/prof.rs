@@ -215,4 +215,25 @@ fn report() {
         let name = if name.is_empty() { guest::describe(a) } else { name };
         log::info(&format!("    {:5.2}%  {}", pct(c), name.chars().take(140).collect::<String>()));
     }
+    // Wall time includes waiting (a futex wait sleeps): calls say more.
+    let (calls, futex) = crate::syscall::take_counts();
+    let total: u64 = calls.iter().map(|c| c.1).sum();
+    log::info(&format!("  system calls from ARM code since the last report: {total}"));
+    for (nr, count, ns) in calls.iter().take(14) {
+        log::info(&format!(
+            "    {count:8} x {:<16} {:8.1} ms wall, {:6.1} us each",
+            crate::syscall::name(*nr),
+            *ns as f64 / 1e6,
+            *ns as f64 / 1e3 / (*count).max(1) as f64
+        ));
+    }
+    const FUTEX_NAMES: [&str; 16] = [
+        "wait", "wake", "fd", "requeue", "cmp_requeue", "wake_op", "lock_pi", "unlock_pi", "trylock_pi", "wait_bitset",
+        "wake_bitset", "wait_requeue_pi", "cmp_requeue_pi", "lock_pi2", "op14", "op15",
+    ];
+    let ops: Vec<String> =
+        futex.iter().enumerate().filter(|(_, c)| **c > 0).map(|(i, c)| format!("{} {c}", FUTEX_NAMES[i])).collect();
+    if !ops.is_empty() {
+        log::info(&format!("    futex by operation: {}", ops.join(", ")));
+    }
 }

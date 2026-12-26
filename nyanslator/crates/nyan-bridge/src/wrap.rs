@@ -226,7 +226,7 @@ fn syscall(cpu: &mut Cpu, _: u32) {
     unsafe extern "C" {
         fn __errno() -> *mut c_int;
     }
-    let saved = (cpu.x[0..7].to_vec(), cpu.x[8]);
+    let saved: ([u64; 7], u64) = (cpu.x[0..7].try_into().unwrap(), cpu.x[8]);
     cpu.x[8] = cpu.x[0];
     for i in 0..6 {
         cpu.x[i] = cpu.x[i + 1];

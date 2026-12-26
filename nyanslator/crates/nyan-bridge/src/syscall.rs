@@ -6,7 +6,78 @@
 //! converted. ARM code and x86 code share the address space, so pointers
 //! pass through unchanged.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nyan_core::interp::Cpu;
+
+/// Counted while the profiler runs (see `prof`): calls and wall time (ns) per
+/// ARM64 system call number, and futex calls per operation.
+const COUNTED: usize = 512;
+static CALLS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+static NANOS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+static FUTEX_OPS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// The counts since the last call, busiest first: (number, calls, wall ns),
+/// and futex calls per operation (index = FUTEX_* op).
+pub fn take_counts() -> (Vec<(u64, u64, u64)>, [u64; 16]) {
+    let mut out: Vec<(u64, u64, u64)> = (0..COUNTED)
+        .filter_map(|n| {
+            let calls = CALLS[n].swap(0, Ordering::Relaxed);
+            let ns = NANOS[n].swap(0, Ordering::Relaxed);
+            (calls > 0).then_some((n as u64, calls, ns))
+        })
+        .collect();
+    out.sort_by_key(|x| std::cmp::Reverse(x.1));
+    (out, std::array::from_fn(|i| FUTEX_OPS[i].swap(0, Ordering::Relaxed)))
+}
+
+/// Name of an ARM64 system call number (the common ones).
+pub fn name(nr: u64) -> String {
+    match nr {
+        17 => "getcwd",
+        22 => "epoll_pwait",
+        23 => "dup",
+        25 => "fcntl",
+        29 => "ioctl",
+        48 => "faccessat",
+        56 => "openat",
+        57 => "close",
+        61 => "getdents64",
+        62 => "lseek",
+        63 => "read",
+        64 => "write",
+        65 => "readv",
+        66 => "writev",
+        67 => "pread64",
+        68 => "pwrite64",
+        73 => "ppoll",
+        78 => "readlinkat",
+        79 => "newfstatat",
+        80 => "fstat",
+        96 => "set_tid_address",
+        98 => "futex",
+        101 => "nanosleep",
+        113 => "clock_gettime",
+        115 => "clock_nanosleep",
+        123 => "sched_getaffinity",
+        124 => "sched_yield",
+        129 => "kill",
+        131 => "tgkill",
+        135 => "rt_sigprocmask",
+        167 => "prctl",
+        172 => "getpid",
+        178 => "gettid",
+        214 => "brk",
+        215 => "munmap",
+        222 => "mmap",
+        226 => "mprotect",
+        232 => "mincore",
+        233 => "madvise",
+        278 => "getrandom",
+        _ => return format!("#{nr}"),
+    }
+    .to_owned()
+}
 
 #[inline]
 unsafe fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
@@ -176,6 +247,22 @@ fn same_args(nr: u64) -> Option<u64> {
 }
 
 pub fn handle(cpu: &mut Cpu) {
+    if !crate::prof::enabled() {
+        return handle_call(cpu);
+    }
+    let (nr, op) = (cpu.x[8], cpu.x[1]);
+    let started = std::time::Instant::now();
+    handle_call(cpu);
+    if let Some(i) = Some(nr as usize).filter(|&i| i < COUNTED) {
+        CALLS[i].fetch_add(1, Ordering::Relaxed);
+        NANOS[i].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if nr == 98 {
+        FUTEX_OPS[(op & 0xf) as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn handle_call(cpu: &mut Cpu) {
     let nr = cpu.x[8];
     let a = &cpu.x;
     let (a0, a1, a2, a3, a4, a5) = (a[0], a[1], a[2], a[3], a[4], a[5]);
