@@ -1113,6 +1113,8 @@ enum NeonOp {
     FpStep { rsqrt: bool, dbl: bool },
     /// FABD: |n - m|.
     FpAbd { dbl: bool },
+    /// FABD (scalar): |n - m| in lane 0, the rest of rd zeroed.
+    ScalarFabd { dbl: bool },
     /// FMAX / FMIN (A64: +0 above -0; NaN inputs go to the interpreter).
     FpMinMax { max: bool, dbl: bool },
     /// FADDP.
@@ -1395,6 +1397,13 @@ fn neon(w: u32) -> Option<Neon> {
                 return None;
             }
             NeonOp::AddV { size }
+        }
+        Group::ScalarThreeSame => {
+            // FABD (scalar): U1, size 1x, opcode 11010.
+            if !u || (w >> 23) & 1 != 1 || (w >> 11) & 31 != 0b11010 {
+                return None;
+            }
+            NeonOp::ScalarFabd { dbl: bit(22) }
         }
         Group::ScalarTwoMisc => {
             // SCVTF (integer in a SIMD register): U0, size 0x, opcode 11101.
@@ -1944,6 +1953,7 @@ fn insn_class(insn: &Insn) -> Class {
                     | NeonOp::FpFmaElem { .. }
                     | NeonOp::FpStep { .. }
                     | NeonOp::FpAbd { .. }
+                    | NeonOp::ScalarFabd { .. }
                     | NeonOp::FpMinMax { .. }
                     | NeonOp::FpAddPair { .. }
                     | NeonOp::ScalarMulElem { .. }
@@ -3541,6 +3551,20 @@ impl Translator {
                 self.a.sse(None, &[0x54], 0, 1); // andps: clear the sign
                 fp_finish(self, dbl, n.q, n.rd);
             }
+            NeonOp::ScalarFabd { dbl } => {
+                self.vreg_into(n.rn, 0);
+                let m = self.vsrc(n.rm, 1);
+                self.a.sse(pfx(dbl), &[0x5c], 0, m);
+                self.sign_mask(1, dbl, false);
+                self.a.sse(None, &[0x54], 0, 1); // andps: clear the sign
+                if dbl {
+                    self.a.movq_xx(0, 0);
+                } else {
+                    self.a.sse_imm(Some(0x66), &[0x3a, 0x21], 0, 0, 0x0e); // insertps: lanes 1-3 zero
+                }
+                // A NaN result: interpreter (the other lanes are zero now).
+                fp_finish(self, dbl, true, n.rd);
+            }
             NeonOp::FpMinMax { max, dbl } => {
                 // A NaN in an input lane: interpreter. Else maxps/minps both
                 // ways, combined so that max(+0, -0) = +0 and min = -0.
@@ -5115,7 +5139,8 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 31 {
+                    let (fixed, free) = match rnd() % 32 {
+                        31 => (0x7ea0_d400, 0x005f_03ff), // FABD (scalar)
                         30 => (0x0e00_0c00, 0x401f_03ff), // DUP (general)
                         29 => (0x0ea1_d800, 0x6000_03ff), // FRECPE / FRSQRTE (vector, single)
                         28 => (0x0e20_1c00, 0x60df_03ff), // AND / BIC / ORR / ORN / EOR / BSL / BIT / BIF
