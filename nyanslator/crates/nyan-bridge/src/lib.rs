@@ -10,6 +10,7 @@
 mod abi;
 mod crash;
 mod format;
+mod gl;
 mod guest;
 mod host;
 mod jni;
@@ -114,6 +115,7 @@ extern "C" fn initialize(cbs: *const jni::RuntimeCallbacks, private_dir: *const 
     jni::set_runtime(cbs);
     crash::install();
     guest::start_watchdog();
+    guest::start_wallprof();
     guest::start_diagnostics();
     prof::init();
     log::info(&format!("Nyanslator {} ready (app data {}, {})", env!("CARGO_PKG_VERSION"), s(private_dir), s(isa)));

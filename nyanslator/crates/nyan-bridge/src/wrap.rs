@@ -15,6 +15,9 @@ use crate::{guest, log};
 
 /// The special handling for system function `name`, if it needs one.
 pub fn special(name: &str) -> Option<(Special, u32)> {
+    if let Some(f) = crate::gl::special(name) {
+        return Some((f, 0));
+    }
     let f: Special = match name {
         "dlopen" | "android_dlopen_ext" => dlopen,
         "dlsym" => dlsym,
@@ -353,6 +356,13 @@ fn proc_address(cpu: &mut Cpu, lib: &CStr, getter: &CStr, nargs: usize) {
 }
 
 fn egl_get_proc_address(cpu: &mut Cpu, _: u32) {
+    if cpu.x[0] != 0 {
+        let name = unsafe { CStr::from_ptr(cpu.x[0] as *const c_char) };
+        if let Some(t) = crate::gl::proc_thunk(name) {
+            cpu.x[0] = t;
+            return;
+        }
+    }
     proc_address(cpu, c"libEGL.so", c"eglGetProcAddress", 1);
 }
 

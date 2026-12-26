@@ -38,6 +38,7 @@ nobody has to try the same thing again.
 | 2026-12-26 | same, ARM code through **Nyanslator** (own translator, native NEON paths) instead of Google's | 41.4 | 40.2 | (20.9) | (15.3) |
 | 2026-12-26 | Nyanslator + memory fences (freeze fix), one translation cache per process, more native NEON | **46.5** | **48.0** | (22.0) | (14.3) |
 | 2026-12-26 | same + native calls/returns, host calls straight from translated code | 46.0 | 47.3 | (22.9) | (17.5) |
+| 2026-12-26 | same + GL shadow maps (vertex uploads without a round trip to the host) | **54.0** | **58.9** | (24.5) | (16.6) |
 
 The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
 menu into the map, so their worst values are not comparable with the rows
@@ -47,6 +48,14 @@ In the later Nyanslator run (shared cache) `UnityMain` used 76.7 %, the render
 thread 27.4 %, the three job workers 14.4 / 9.2 / 8.3 %.
 With native calls and returns `UnityMain` used 69.8 % (p90 83.3 %) for the
 same frame rate, the render thread 26.3 %.
+Before the shadow maps the render thread (`UnityGfxDeviceW`) spent 60-68 % of
+its wall-clock time in `glUnmapBuffer`: the emulator's GL driver waits for the
+host's answer on every unmap (70-260 us), and Unity maps several hundred
+vertex buffers a second (WRITE | INVALIDATE_RANGE | FLUSH_EXPLICIT |
+UNSYNCHRONIZED through GL_COPY_WRITE_BUFFER). Nyanslator now serves those
+mappings itself and uploads the flushed ranges with `glBufferSubData` (no
+answer needed): render thread 19.8 %, host render thread 6.7 % (was 16 %),
+`UnityMain` 77.8 % (p90 95 %) is the limit again.
 
 One recording per row; runs of the same setup differ by about 2 FPS, because
 no two battles play out the same. In battle Azur Lane's main thread is bound

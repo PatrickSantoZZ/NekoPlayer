@@ -399,6 +399,88 @@ fn dump() {
     crate::prof::snapshot(&threads, 3);
 }
 
+/// Developer aid (property debug.nyanslator.wallprof=1): where the game's
+/// main threads spend wall-clock time, waits included (the CPU profiler only
+/// sees running time). Every 2 ms each Unity thread is looked at: the x86
+/// function it is in (or ARM code) and whether it runs or sleeps. Every 15 s
+/// the shares go to logcat.
+pub fn start_wallprof() {
+    use std::collections::HashMap;
+    if crate::prop_value("debug.nyanslator.wallprof").as_deref() != Some("1") {
+        return;
+    }
+    std::thread::spawn(|| {
+        // tid -> (name, (place, running) -> samples)
+        let mut stats: HashMap<i32, (String, HashMap<(u64, bool), u64>)> = HashMap::new();
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let threads: Vec<(i32, u64)> = {
+                let all = ALL.lock().unwrap();
+                all.iter()
+                    .map(|&p| {
+                        let g = unsafe { &*(p as *const Guest) };
+                        (g.tid, g.in_host.load(Ordering::Relaxed))
+                    })
+                    .collect()
+            };
+            for (tid, host) in threads {
+                let e = stats.entry(tid).or_insert_with(|| {
+                    let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
+                    (comm.trim().to_owned(), HashMap::new())
+                });
+                if !(e.0.starts_with("Unity") || e.0.starts_with("Job.")) {
+                    continue;
+                }
+                // Field 3 of stat: R running, S/D sleeping.
+                let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap_or_default();
+                let running = stat.rsplit(')').next().and_then(|r| r.trim_start().chars().next()) == Some('R');
+                *e.1.entry((host, running)).or_default() += 1;
+            }
+            if last.elapsed().as_secs() >= 15 {
+                last = std::time::Instant::now();
+                let mut list: Vec<_> = stats.iter().filter(|(_, (_, m))| !m.is_empty()).collect();
+                // Busiest first (every thread gets the same number of samples).
+                list.sort_by_key(|(_, (_, m))| {
+                    std::cmp::Reverse(m.iter().filter(|((h, r), _)| *r || *h != 0).map(|(_, c)| *c).sum::<u64>())
+                });
+                log::info("wallprof: wall-clock time of the Unity threads (last 15 s)");
+                for (tid, (name, m)) in list.iter().take(10) {
+                    let total: u64 = m.values().sum();
+                    let run: u64 = m.iter().filter(|((_, r), _)| *r).map(|(_, c)| c).sum();
+                    let mut v: Vec<_> = m.iter().collect();
+                    v.sort_by_key(|x| std::cmp::Reverse(*x.1));
+                    let parts: Vec<String> = v
+                        .iter()
+                        .take(8)
+                        .map(|((h, r), c)| {
+                            let place = if *h == 0 { "ARM code".to_owned() } else { short_name(&thunks::name_at(*h)) };
+                            format!("{:.1}% {}{}", 100.0 * **c as f64 / total as f64, place, if *r { "" } else { " (asleep)" })
+                        })
+                        .collect();
+                    log::info(&format!(
+                        "  {name} ({tid}): running {:.0}%: {}",
+                        100.0 * run as f64 / total as f64,
+                        parts.join(", ")
+                    ));
+                }
+                for (_, (_, m)) in stats.iter_mut() {
+                    m.clear();
+                }
+            }
+        }
+    });
+}
+
+/// "0x7c.. (x86 /apex/.../libc.so+0x68100 pthread_cond_wait)" -> the symbol
+/// (or library+offset when there is none).
+fn short_name(full: &str) -> String {
+    let inner = full.rsplit('(').next().unwrap_or(full).trim_end_matches(')');
+    let last = inner.rsplit(' ').next().unwrap_or(inner);
+    let last = last.rsplit('/').next().unwrap_or(last);
+    last.chars().take(48).collect()
+}
+
 /// Developer aid (property debug.nyanslator.watch=1): every 5 s, where each
 /// thread running ARM code is: in which x86 function, or near which pc.
 pub fn start_watchdog() {
