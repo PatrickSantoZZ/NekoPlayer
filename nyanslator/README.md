@@ -182,6 +182,12 @@ samples are region entries loading cached registers.
 4. **Ahead-of-time translation of `libil2cpp.so`** on the PC with whole
    functions (`.eh_frame` gives their bounds, `.rela.dyn` the pointer
    targets), better register allocation than a JIT can afford.
-5. Remaining interpreter work from the profile: SMAXP / UMAXP and other
+5. **Check the GL shadow maps beyond Azur Lane.** Tested on 2026-12-26 with
+   Azur Lane's lobby and a 14-4 battle only (no visual faults seen). Other
+   games, other Azur Lane scenes (story, dorm, Live2D, events) and other map
+   patterns (several targets, buffers shared between contexts, maps with
+   READ or without INVALIDATE stay with the driver) still to be checked; if
+   anything renders wrong, `debug.nyanslator.gl_shadow_maps=0` turns it off.
+6. Remaining interpreter work from the profile: SMAXP / UMAXP and other
    pairwise integer ops, SSHL, SHL/USHR/SSHR immediate, conversions
    (FCVTZS/SCVTF vector), byte permutes (TBL), LD1 single lane, LDXP/STXP.
