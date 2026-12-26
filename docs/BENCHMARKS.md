@@ -37,6 +37,7 @@ nobody has to try the same thing again.
 | 2026-12-25 | 0.1.3 + one fence timeline (Chrome fix) + mouse/shutdown patches | 44.2 | 45.0 | (19.0) | (11.2) |
 | 2026-12-26 | same, ARM code through **Nyanslator** (own translator, native NEON paths) instead of Google's | 41.4 | 40.2 | (20.9) | (15.3) |
 | 2026-12-26 | Nyanslator + memory fences (freeze fix), one translation cache per process, more native NEON | **46.5** | **48.0** | (22.0) | (14.3) |
+| 2026-12-26 | same + native calls/returns, host calls straight from translated code | 46.0 | 47.3 | (22.9) | (17.5) |
 
 The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
 menu into the map, so their worst values are not comparable with the rows
@@ -44,6 +45,8 @@ above (only with each other). In the Nyanslator run `UnityMain` used 78.5 % of
 a core (Google run: 77.8 %), the render thread 23.1 %, CRI audio 20.5 %.
 In the later Nyanslator run (shared cache) `UnityMain` used 76.7 %, the render
 thread 27.4 %, the three job workers 14.4 / 9.2 / 8.3 %.
+With native calls and returns `UnityMain` used 69.8 % (p90 83.3 %) for the
+same frame rate, the render thread 26.3 %.
 
 One recording per row; runs of the same setup differ by about 2 FPS, because
 no two battles play out the same. In battle Azur Lane's main thread is bound
