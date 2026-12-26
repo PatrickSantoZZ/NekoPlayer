@@ -271,7 +271,10 @@ pub fn prof_sample(rip: usize) -> u64 {
                 if jit.owns(rip) {
                     return match jit.locate(rip) {
                         Some((map, _)) => encode(KIND_JIT, id, map.start),
-                        None => encode(KIND_JIT, id, 0),
+                        None => match jit.region_at(rip) {
+                            Some(map) => encode(KIND_ENTRY, id, map.start),
+                            None => encode(KIND_JIT, id, 0),
+                        },
                     };
                 }
             }

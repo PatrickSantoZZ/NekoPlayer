@@ -17,6 +17,7 @@ pub const KIND_TRANSLATE: u64 = 4;
 pub const KIND_DISPATCH: u64 = 5;
 pub const KIND_OUTSIDE: u64 = 6; // the thread runs no ARM code right now
 pub const KIND_OTHER: u64 = 7; // value: x86 rip
+pub const KIND_ENTRY: u64 = 8; // value: guest pc of the region whose entry code runs
 
 const SIGPROF: c_int = 27;
 const RING: usize = 1 << 22;
@@ -142,6 +143,7 @@ fn kind_name(k: u64) -> &'static str {
         KIND_TRANSLATE => "translating",
         KIND_DISPATCH => "dispatcher",
         KIND_OUTSIDE => "outside ARM code",
+        KIND_ENTRY => "region entries",
         _ => "other x86 (Nyanslator glue)",
     }
 }
@@ -153,6 +155,7 @@ fn report() {
     let mut jit: HashMap<u64, u64> = HashMap::new();
     let mut helper: HashMap<u64, u64> = HashMap::new();
     let mut host: HashMap<u64, u64> = HashMap::new();
+    let mut entry: HashMap<u64, u64> = HashMap::new();
     let mut helper_kind: HashMap<String, (u64, u32)> = HashMap::new();
     for &s in all {
         let (k, t, v) = (s >> 56, (s >> 48) as u8, s & 0xffff_ffff_ffff);
@@ -166,6 +169,7 @@ fn report() {
                 e.0 += 1;
             }
             KIND_HOST => *host.entry(v).or_default() += 1,
+            KIND_ENTRY => *entry.entry(v).or_default() += 1,
             _ => {}
         }
     }
@@ -199,6 +203,10 @@ fn report() {
     }
     log::info("  translated code, top regions:");
     for (pc, c) in top(&jit, 25) {
+        log::info(&format!("    {:5.2}%  {}", pct(c), guest::describe(pc)));
+    }
+    log::info("  region entries (loading registers), top regions:");
+    for (pc, c) in top(&entry, 12) {
         log::info(&format!("    {:5.2}%  {}", pct(c), guest::describe(pc)));
     }
     log::info("  x86 system functions called from ARM code:");

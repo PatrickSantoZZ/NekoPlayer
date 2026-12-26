@@ -137,11 +137,35 @@ Native in the translator (besides the integer set and scalar FP): FADD /
 FSUB / FMUL / FDIV / FMLA / FMLS vector and by element (FMA3, fused like
 A64), integer vector add / sub / mul / compares, EXT, ZIP / UZP / TRN,
 REV64, DUP / INS (element), INS (general register), ADDV, NEG / ABS,
-USHL (AVX2), FCMxx against zero, SCVTF (scalar, SIMD register), LD1 / ST1
-(1-4 registers), LDXR / STXR (monitor in `Cpu`, `lock cmpxchg`), BFI / BFXIL,
-MRS TPIDR_EL0, IC IVAU (drops the translations of the line). Everything else
-runs in the interpreter, one instruction at a time. Translated code needs
-SSE4.1 and uses FMA3 and AVX2 when the CPU has them.
+USHL (AVX2), FCMxx against zero, SCVTF (scalar, SIMD register), XTN / XTN2,
+SMAXP / SMINP / UMAXP / UMINP (32-bit lanes), LD1 / ST1 (1-4 registers, and
+one lane), LDXR / STXR (monitor in `Cpu`, `lock cmpxchg`), BFI / BFXIL, MRS
+TPIDR_EL0, IC IVAU (drops the translations of the line), FCVTZS / FCVTZU /
+SCVTF / UCVTF with fractional bits (general register), SCVTF / FCVTZS
+(vector, 32-bit lanes; invalid lanes to the interpreter); scalar FMIN / FMAX
+natively also for equal operands (+0 / -0). Everything else runs in the
+interpreter, one instruction at a time. Translated code needs SSE4.1 and uses
+FMA3 and AVX2 when the CPU has them.
+
+Code quality (2026-12-26/27): registers the entry block writes before reading
+them are not loaded at the region entry; write-backs store only registers
+that may differ from the Cpu at that point (a data flow over the region's
+blocks: none at the entry, the union over the ways in), so a call in a large
+il2cpp function stores the 3 registers it changed instead of every register
+the region writes (11 + 8 vector in one hot function); a block that reaches a
+small block ending in B.cond with its flags still in x86 form gets a copy of
+it (loops entered at their condition kept going through cpu.nzcv, about 15
+instructions per iteration); LDAR / MOV from a register in the Cpu load
+straight into the cached register. `examples/regiondump.rs` translates
+regions of a library file offline to look at the x86 code. The profiler
+counts region entry code (the loads before a region's first instruction)
+separately ("region entries", with the regions it happens in): about 9 % of
+Azur Lane's main thread in the lobby, spread over many small il2cpp
+functions. Fixed global registers (`debug.nyanslator.globals`) cut that
+(10 % -> 5 % with 7) and make `tests/arm64/callbench.c` about 20 % faster
+since the native calls, but the lobby profile shows no clear gain overall
+(saving them around helper and host calls costs about as much), so they stay
+off until a battle says otherwise.
 
 Benchmarks in the emulator (ms; native x86 is the ceiling):
 
@@ -188,6 +212,8 @@ samples are region entries loading cached registers.
    patterns (several targets, buffers shared between contexts, maps with
    READ or without INVALIDATE stay with the driver) still to be checked; if
    anything renders wrong, `debug.nyanslator.gl_shadow_maps=0` turns it off.
-6. Remaining interpreter work from the profile: SMAXP / UMAXP and other
-   pairwise integer ops, SSHL, SHL/USHR/SSHR immediate, conversions
-   (FCVTZS/SCVTF vector), byte permutes (TBL), LD1 single lane, LDXP/STXP.
+6. Remaining interpreter work from the profile (Azur Lane's main thread is
+   at about 1 % interpreter now; job workers and the audio thread more):
+   pairwise ops of 8/16-bit lanes, SSHL, SHL/USHR/SSHR immediate, the
+   unsigned and double forms of the vector conversions, byte permutes (TBL),
+   DUP from a general register of 32-bit lanes, LDXP/STXP.

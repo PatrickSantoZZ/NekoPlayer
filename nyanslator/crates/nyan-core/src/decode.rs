@@ -15,7 +15,7 @@ pub enum Reg {
 
 impl Reg {
     /// Register 31 is the zero register.
-    fn zr(n: u32) -> Reg {
+    pub(crate) fn zr(n: u32) -> Reg {
         if n == 31 { Reg::Zr } else { Reg::X(n as u8) }
     }
     /// Register 31 is the stack pointer.

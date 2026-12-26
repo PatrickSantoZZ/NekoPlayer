@@ -381,6 +381,18 @@ impl Cache {
         Some((m, m.insns[j].1))
     }
 
+    /// The region whose code contains `host`, also before its first
+    /// instruction (entry code); for profilers.
+    pub fn region_at(&self, host: usize) -> Option<&CodeMap> {
+        let (mut lo, mut hi) = (0, self.maps.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.maps.get(mid).entry <= host { lo = mid + 1 } else { hi = mid }
+        }
+        let m = self.maps.get(lo.checked_sub(1)?);
+        (host < m.end).then_some(m)
+    }
+
     /// Whether `host` is inside this cache's code memory.
     pub fn owns(&self, host: usize) -> bool {
         host >= self.base && host < self.base + self.size
@@ -653,6 +665,21 @@ impl Jit {
         self.cache.locate(host)
     }
 
+    /// See [`Cache::region_at`].
+    pub fn region_at(&self, host: usize) -> Option<&CodeMap> {
+        self.cache.region_at(host)
+    }
+
+    /// Developer aid: translates the region at `pc` without running it and
+    /// returns its x86 code and the (offset, guest pc) of each instruction.
+    pub fn inspect(&mut self, pc: u64) -> (Vec<u8>, Vec<(u32, u64)>) {
+        let (entry, _) = self.translate(pc);
+        let maps = &self.cache.maps;
+        let map = (0..maps.len()).rev().map(|i| maps.get(i)).find(|m| m.entry == entry).expect("translated region");
+        let code = unsafe { std::slice::from_raw_parts(map.entry as *const u8, map.end - map.entry) }.to_vec();
+        (code, map.insns.clone())
+    }
+
     /// Drops every translation of guest code in [addr, addr + len) (see
     /// [`Cache::invalidate`]).
     pub fn invalidate(&mut self, addr: u64, len: u64) {
@@ -681,13 +708,39 @@ impl Jit {
             let mut t = Translator::new(start, &all, labels);
             t.slot_mask = self.cache.slots - 1;
             t.clean_in = region.iter().zip(clean_at_starts(&region)).map(|(b, (s, d))| (b[0].0, s, d)).collect();
+            t.dirty_in = region.iter().zip(dirty_at_starts(&region)).map(|(b, (g, v))| (b[0].0, g, v)).collect();
+            for b in &region {
+                let (last, rest) = b.split_last().unwrap();
+                if b.len() <= 4
+                    && matches!(last.2, Insn::BCond { cond, .. } if cond < 14)
+                    && rest.iter().all(|(_, _, i)| Translator::keeps_flags(i))
+                {
+                    t.tails.insert(b[0].0, b.clone());
+                }
+            }
             t.prologue();
             // The patch site for dropping the region: an aligned 8-byte NOP
             // where jumps from other regions arrive.
             t.a.align(8);
             let body_off = t.a.pos();
             t.a.nop(8);
-            t.load_cached();
+            // Registers the entry block writes before it reads them need no
+            // load (also right for jumps back to the region start: that
+            // code writes them first just the same).
+            let mut decided = 0u32;
+            let mut skip = 0u32;
+            for &(_, _, ref insn) in &region[0] {
+                let (mut reads, mut writes) = (0u32, 0u32);
+                each_reg(insn, &mut |r, w| {
+                    if let Some(i) = reg_index(r) {
+                        if w { writes |= 1 << i } else { reads |= 1 << i }
+                    }
+                });
+                skip |= writes & !reads & !decided;
+                decided |= reads | writes;
+            }
+            let cached = (0..32).filter(|&i| t.cache[i].is_some()).fold(0u32, |m, i| m | 1 << i);
+            t.load_cached_except(skip & cached & !global_mask());
             let cache = t.cache.map(|r| r.map(|r| r as u8));
             let mut positions = Vec::with_capacity(all.len());
             for (bi, block) in region.iter().enumerate() {
@@ -695,7 +748,15 @@ impl Jit {
                 t.next_block = region.get(bi + 1).map(|b| b[0].0);
                 for (i, &(pc, word, insn)) in block.iter().enumerate() {
                     positions.push((t.a.pos() as u32, pc));
+                    t.mark_writes(&insn);
                     let ends = t.insn(pc, word, insn, None);
+                    if t.unloaded != 0 {
+                        each_reg(&insn, &mut |r, w| {
+                            if let (true, Some(i)) = (w, reg_index(r)) {
+                                t.unloaded &= !(1 << i);
+                            }
+                        });
+                    }
                     clean_after(&insn, &mut t.sclean, &mut t.dclean);
                     if ends {
                         break;
@@ -731,7 +792,12 @@ impl Jit {
             let map = CodeMap {
                 entry,
                 end: entry + t.a.buf.len(),
-                insns: positions,
+                insns: {
+                    let mut p = positions;
+                    p.extend(t.tail_positions.iter().copied());
+                    p.sort_by_key(|&(o, _)| o);
+                    p
+                },
                 cache,
                 start,
                 body,
@@ -990,7 +1056,14 @@ fn each_reg(insn: &Insn, f: &mut impl FnMut(Reg, bool)) {
         IntToFp { rn, .. } | FmovFromGp { rn, .. } | DupGp { rn, .. } | InsGp { rn, .. } => f(rn, false),
         IcInvalidate { rt } => f(rt, false),
         Simd(w) => {
-            if let Some(Neon { op: NeonOp::Ld1 { post, .. }, rn, .. }) = neon(w) {
+            if let Some(fc) = fixed_conv(w) {
+                if fc.to_int {
+                    f(Reg::zr(fc.rd as u32), true);
+                } else {
+                    f(Reg::zr(fc.rn as u32), false);
+                }
+            }
+            if let Some(Neon { op: NeonOp::Ld1 { post, .. } | NeonOp::LdSt1Lane { post, .. }, rn, .. }) = neon(w) {
                 let base = if rn == 31 { Reg::Sp } else { Reg::X(rn) };
                 f(base, false);
                 if post {
@@ -1068,6 +1141,18 @@ enum NeonOp {
     FpCmpZero { pred: u8, zero_first: bool, dbl: bool },
     /// SCVTF (scalar, integer in a SIMD register).
     ScalarScvtf { dbl: bool },
+    /// XTN / XTN2: the low half of each lane (16, 32 or 64 bits wide).
+    Xtn { size: u8 },
+    /// SMAXP / SMINP / UMAXP / UMINP of 32-bit lanes (SSE4.1 pmax / pmin).
+    MinMaxPair { op: u8 },
+    /// LD1 / ST1 of one lane (element size log2, lane), no offset or
+    /// post-index by the element size.
+    LdSt1Lane { load: bool, esize: u8, index: u8, post: bool },
+    /// SCVTF (vector, 32-bit lanes): cvtdq2ps, rounded like A64.
+    ScvtfV,
+    /// FCVTZS (vector, 32-bit lanes): cvttps2dq; lanes x86 marks invalid
+    /// (0x80000000: out of range or NaN) go to the interpreter.
+    FcvtzsV,
 }
 
 /// LDXR / STXR and BFI / BFXIL in native code (developer switch
@@ -1076,6 +1161,46 @@ fn native_atomics() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NYAN_INTERP_ATOMICS").is_none())
+}
+
+/// FCVTZS / FCVTZU / SCVTF / UCVTF with fractional bits (scalar, general
+/// register): an Advanced SIMD encoding, but a general register on one side.
+#[derive(Clone, Copy, Debug)]
+struct FixedConv {
+    to_int: bool,
+    sf: bool,
+    dbl: bool,
+    unsigned: bool,
+    fbits: u32,
+    rd: u8,
+    rn: u8,
+}
+
+fn fixed_conv(w: u32) -> Option<FixedConv> {
+    if crate::simd::classify(w)? != crate::simd::Group::FixedConv {
+        return None;
+    }
+    let sf = (w >> 31) & 1 == 1;
+    let scale = (w >> 10) & 63;
+    if !sf && scale < 32 {
+        return None;
+    }
+    let (to_int, unsigned) = match ((w >> 19) & 3, (w >> 16) & 7) {
+        (0, 2) => (false, false),
+        (0, 3) => (false, true),
+        (3, 0) => (true, false),
+        (3, 1) => (true, true),
+        _ => return None,
+    };
+    Some(FixedConv {
+        to_int,
+        sf,
+        dbl: (w >> 22) & 3 == 1,
+        unsigned,
+        fbits: 64 - scale,
+        rd: (w & 31) as u8,
+        rn: ((w >> 5) & 31) as u8,
+    })
 }
 
 /// Whether the host has AVX2 (per-lane variable shifts).
@@ -1161,6 +1286,16 @@ fn neon(w: u32) -> Option<Neon> {
                     (true, 0b01000, 2 | 3) if have_avx2() => {
                         return Some(Neon { op: NeonOp::Ushl { dbl: size == 3 }, q, rd, rn, rm });
                     }
+                    (_, 0b10100 | 0b10101, 2) => {
+                        // pmaxsd 3d, pminsd 39, pmaxud 3f, pminud 3b
+                        let op = match (u, opcode == 0b10100) {
+                            (false, true) => 0x3d,
+                            (false, false) => 0x39,
+                            (true, true) => 0x3f,
+                            (true, false) => 0x3b,
+                        };
+                        return Some(Neon { op: NeonOp::MinMaxPair { op }, q, rd, rn, rm });
+                    }
                     _ => return None,
                 };
                 NeonOp::IntBin { ops }
@@ -1205,6 +1340,9 @@ fn neon(w: u32) -> Option<Neon> {
                 (0b01111, _) if size >= 2 && (size == 2 || q) => NeonOp::FpAbsNeg { neg: u, dbl: size == 3 },
                 (0b00101, true) if size == 0 => NeonOp::Not,
                 (0b01011, neg) if (size < 3 || (q && neg)) => NeonOp::IntNegAbs { neg, size },
+                (0b10010, false) if size < 3 => NeonOp::Xtn { size },
+                (0b11101, false) if size == 0 => NeonOp::ScvtfV,
+                (0b11011, false) if size == 2 => NeonOp::FcvtzsV,
                 (0b01100..=0b01110, _) if size >= 2 && (size == 2 || q) => {
                     let (pred, zero_first) = match ((w >> 12) & 31, u) {
                         (0b01100, false) => (1, true),  // gt: 0 < n
@@ -1259,6 +1397,21 @@ fn neon(w: u32) -> Option<Neon> {
             }
             NeonOp::Ext { imm }
         }
+        Group::LdStSingle => {
+            let (load, post) = (bit(22), bit(23));
+            if bit(21) || (post && rm != 31) || (!post && rm != 0) {
+                return None; // LD2-LD4, register post-index: interpreter
+            }
+            let (s, size, qb) = (((w >> 12) & 1) as u8, ((w >> 10) & 3) as u8, q as u8);
+            let (esize, index) = match (w >> 13) & 7 {
+                0 => (0, qb << 3 | s << 2 | size),
+                2 if size & 1 == 0 => (1, qb << 2 | s << 1 | size >> 1),
+                4 if size == 0 => (2, qb << 1 | s),
+                4 if size == 1 && s == 0 => (3, qb),
+                _ => return None, // LD1R and others
+            };
+            NeonOp::LdSt1Lane { load, esize, index, post }
+        }
         Group::LdStMulti => {
             let post = bit(23);
             if post && rm != 31 {
@@ -1295,6 +1448,12 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
                 f((n.rd + i) & 31, load);
             }
         }
+        NeonOp::LdSt1Lane { load, .. } => {
+            f(n.rd, false);
+            if load {
+                f(n.rd, true);
+            }
+        }
         NeonOp::Rev64 { .. }
         | NeonOp::FpAbsNeg { .. }
         | NeonOp::Not
@@ -1302,7 +1461,9 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
         | NeonOp::AddV { .. }
         | NeonOp::IntNegAbs { .. }
         | NeonOp::FpCmpZero { .. }
-        | NeonOp::ScalarScvtf { .. } => {
+        | NeonOp::ScalarScvtf { .. }
+        | NeonOp::ScvtfV
+        | NeonOp::FcvtzsV => {
             f(n.rn, false);
             f(n.rd, true);
         }
@@ -1310,6 +1471,13 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
             f(n.rd, false);
             f(n.rn, false);
             f(n.rm, false);
+            f(n.rd, true);
+        }
+        NeonOp::Xtn { .. } => {
+            f(n.rn, false);
+            if n.q {
+                f(n.rd, false); // XTN2 keeps the low half
+            }
             f(n.rd, true);
         }
         _ => {
@@ -1325,6 +1493,8 @@ fn each_vreg(insn: &Insn, f: &mut impl FnMut(u8, bool)) {
     if let Simd(w) = *insn {
         if let Some(n) = neon(w) {
             neon_vregs(&n, f);
+        } else if let Some(fc) = fixed_conv(w) {
+            if fc.to_int { f(fc.rn, false) } else { f(fc.rd, true) }
         }
         return;
     }
@@ -1465,6 +1635,79 @@ fn clean_after(insn: &Insn, s: &mut u32, d: &mut u32) {
         *s = if cs { *s | 1 << r } else { *s & !(1 << r) };
         *d = if cd { *d | 1 << r } else { *d & !(1 << r) };
     }
+}
+
+/// The region blocks each block can go on to (by index), as the translator
+/// links them: branch targets and fall-through.
+fn region_succ(region: &[Vec<(u64, u32, Insn)>]) -> Vec<Vec<usize>> {
+    let index = |pc: u64| region.iter().position(|b| b[0].0 == pc);
+    region
+        .iter()
+        .map(|b| {
+            let (pc, _, insn) = *b.last().unwrap();
+            let targets: Vec<u64> = match insn {
+                Insn::B { offset, link: false } => vec![pc.wrapping_add(offset as u64)],
+                Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
+                    vec![pc + 4, pc.wrapping_add(offset as u64)]
+                }
+                Insn::BranchReg { .. } | Insn::IcInvalidate { .. } | Insn::Undefined(_) | Insn::B { .. } => vec![],
+                // An inline SVC goes on at the next instruction.
+                _ => vec![pc + 4],
+            };
+            targets.into_iter().filter_map(index).collect()
+        })
+        .collect()
+}
+
+/// For each region block: the guest registers (general, vector) that may
+/// hold values not yet in the Cpu when it starts. None at the region entry
+/// (everything was just loaded), then the union over the ways in.
+fn dirty_at_starts(region: &[Vec<(u64, u32, Insn)>]) -> Vec<(u32, u32)> {
+    let succ = region_succ(region);
+    let writes: Vec<(u32, u32)> = region
+        .iter()
+        .map(|b| {
+            let (mut g, mut v) = (0u32, 0u32);
+            for &(_, _, ref insn) in b {
+                each_reg(insn, &mut |r, w| {
+                    if let (true, Some(i)) = (w, reg_index(r)) {
+                        g |= 1 << i;
+                    }
+                });
+                each_vreg(insn, &mut |x, w| {
+                    if w {
+                        v |= 1 << x;
+                    }
+                });
+                if let Insn::Simd(w) = insn {
+                    if neon(*w).is_none() {
+                        // Interpreted: which vector registers it writes is not
+                        // tracked (the helper reloads them all anyway).
+                        v = u32::MAX;
+                    }
+                }
+            }
+            (g, v)
+        })
+        .collect();
+    let mut ins = vec![(0u32, 0u32); region.len()];
+    loop {
+        let mut changed = false;
+        for b in 0..region.len() {
+            let out = (ins[b].0 | writes[b].0, ins[b].1 | writes[b].1);
+            for &t in &succ[b] {
+                let new = (ins[t].0 | out.0, ins[t].1 | out.1);
+                if new != ins[t] {
+                    ins[t] = new;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ins
 }
 
 /// For each region block: which vector registers are known clean (above a
@@ -1615,7 +1858,8 @@ fn insn_class(insn: &Insn) -> Class {
                     | NeonOp::FpAbd { .. }
                     | NeonOp::FpMinMax { .. }
                     | NeonOp::FpAddPair { .. }
-                    | NeonOp::ScalarMulElem { .. },
+                    | NeonOp::ScalarMulElem { .. }
+                    | NeonOp::FcvtzsV,
                 ..
             }) => Class::Control,
             Some(_) => Class::Plain,
@@ -1784,6 +2028,24 @@ struct Translator {
     /// Out-of-line code emitted at the region's end: the jumps to bind there
     /// and what follows them.
     cold: Vec<(Vec<Fixup>, Cold)>,
+    /// Small blocks ending in B.cond, by start pc: a block that reaches one
+    /// with its flags still in x86 form gets a copy of it instead (the flags
+    /// would otherwise go through cpu.nzcv), see `exit_last`.
+    tails: HashMap<u64, Vec<(u64, u32, Insn)>>,
+    /// Inside such a copy (no copies within copies).
+    in_tail: bool,
+    /// (code offset, guest pc) of the instructions of the copies.
+    tail_positions: Vec<(u32, u64)>,
+    /// Cached registers the region entry did not load because the entry
+    /// block writes them before reading them (bit = index), until that
+    /// write: write-backs leave them out (the Cpu holds their value).
+    unloaded: u32,
+    /// Registers (general, vector) that may differ from the Cpu here; a
+    /// write-back stores only these.
+    dirty_now: u32,
+    vdirty_now: u32,
+    /// The same at each block start: (pc, general, vector).
+    dirty_in: Vec<(u64, u32, u32)>,
 }
 
 /// Out-of-line code of a native call: the way to its target.
@@ -1890,6 +2152,13 @@ impl Translator {
             internal: Vec::new(),
             next_block: None,
             cold: Vec::new(),
+            tails: HashMap::new(),
+            in_tail: false,
+            tail_positions: Vec::new(),
+            unloaded: 0,
+            dirty_now: u32::MAX,
+            vdirty_now: u32::MAX,
+            dirty_in: Vec::new(),
         }
     }
 
@@ -1900,6 +2169,9 @@ impl Translator {
         let (s, d) = self.clean_in.iter().find(|c| c.0 == pc).map_or((0, 0), |c| (c.1, c.2));
         self.sclean = s;
         self.dclean = d;
+        let (g, v) = self.dirty_in.iter().find(|c| c.0 == pc).map_or((u32::MAX, u32::MAX), |c| (c.1, c.2));
+        self.dirty_now = g;
+        self.vdirty_now = v;
         let here = self.a.pos();
         if let Some(l) = self.labels.iter_mut().find(|l| l.0 == pc) {
             l.1 = Some(here);
@@ -1976,6 +2248,24 @@ impl Translator {
         self.exits.push(f);
     }
 
+    /// Before translating `insn`: the registers it writes may differ from
+    /// the Cpu from now on (marked first, as its own code may write back).
+    fn mark_writes(&mut self, insn: &Insn) {
+        let (mut g, mut v) = (0u32, 0u32);
+        each_reg(insn, &mut |r, w| {
+            if let (true, Some(i)) = (w, reg_index(r)) {
+                g |= 1 << i;
+            }
+        });
+        each_vreg(insn, &mut |x, w| {
+            if w {
+                v |= 1 << x;
+            }
+        });
+        self.dirty_now |= g;
+        self.vdirty_now |= v;
+    }
+
     fn bind_internal(&mut self) {
         for (f, target) in std::mem::take(&mut self.internal) {
             let pos = self.labels.iter().find(|l| l.0 == target).and_then(|l| l.1).expect("region label");
@@ -2031,14 +2321,31 @@ impl Translator {
         if i == 31 { OFF_SP } else { OFF_X + 8 * i as i32 }
     }
 
+    /// Reloads every cached register from the Cpu (after a helper or host
+    /// call). Leaves `unloaded` and `dirty_now` alone: such reloads often sit
+    /// on a slow path only, and the state must hold for both paths.
     fn load_cached(&mut self) {
+        self.load_regs(0);
+    }
+
+    /// The region entry: loads the cached registers but those in `skip` (see
+    /// `unloaded`); nothing differs from the Cpu after it.
+    fn load_cached_except(&mut self, skip: u32) {
+        self.load_regs(skip);
+        self.unloaded = skip;
+        self.dirty_now = 0;
+        self.vdirty_now = 0;
+    }
+
+    fn load_regs(&mut self, skip: u32) {
         for i in 0..32 {
             if let Some(h) = self.cache[i] {
-                if global_mask() & (1 << i) == 0 {
+                if global_mask() & (1 << i) == 0 && skip & (1 << i) == 0 {
                     self.a.load(3, h, R15, Self::slot(i));
                 }
             }
         }
+
         for i in 0..32 {
             if let Some(x) = self.vcache[i] {
                 self.a.movups_load(x, Self::vslot(i as u8));
@@ -2053,13 +2360,13 @@ impl Translator {
     /// Cached registers the block changed back into the Cpu.
     fn write_back(&mut self) {
         for i in 0..32 {
-            if self.dirty & (1 << i) != 0 {
+            if self.dirty & self.dirty_now & !self.unloaded & (1 << i) != 0 {
                 let h = self.cache[i].unwrap();
                 self.a.store(3, R15, Self::slot(i), h);
             }
         }
         for i in 0..32 {
-            if self.vdirty & (1 << i) != 0 {
+            if self.vdirty & self.vdirty_now & (1 << i) != 0 {
                 let x = self.vcache[i].unwrap();
                 self.a.movups_store(Self::vslot(i as u8), x);
             }
@@ -2199,6 +2506,24 @@ impl Translator {
     fn exit_last(&mut self, target: u64) {
         if self.next_block == Some(target) && self.is_label(target) && !self.flags_out(target) {
             return;
+        }
+        if !self.in_tail && self.flags_out(target) {
+            if let Some(tail) = self.tails.get(&target).cloned() {
+                // A copy of the small block at `target` that uses the flags
+                // as they are (a loop whose condition block starts at a label).
+                self.in_tail = true;
+                for (pc, word, insn) in tail {
+                    self.tail_positions.push((self.a.pos() as u32, pc));
+                    self.mark_writes(&insn);
+                    let ends = self.insn(pc, word, insn, None);
+                    clean_after(&insn, &mut self.sclean, &mut self.dclean);
+                    if ends {
+                        break;
+                    }
+                }
+                self.in_tail = false;
+                return;
+            }
         }
         self.exit_to(target);
     }
@@ -2641,17 +2966,23 @@ impl Translator {
                         }
                     }
                     Fp2Op::Max | Fp2Op::Min | Fp2Op::MaxNm | Fp2Op::MinNm => {
-                        // NaNs and equal operands (+0/-0) go to the interpreter.
+                        // NaNs go to the interpreter. Equal operands: the
+                        // same value, or +0 and -0, where min is -0 (OR of
+                        // the bits) and max is +0 (AND).
+                        let max = matches!(op, Fp2Op::Max | Fp2Op::MaxNm);
                         self.a.ucomis(dbl, n, m);
                         let nan = self.a.jcc(Cc::P);
-                        let to_slow = self.a.jcc(Cc::E);
+                        let equal = self.a.jcc(Cc::E);
                         self.a.movaps(0, n);
-                        let max = matches!(op, Fp2Op::Max | Fp2Op::MaxNm);
                         self.a.sse_scalar(if max { 0x5f } else { 0x5d }, dbl, 0, m);
+                        let store = self.a.jmp();
+                        self.a.bind(equal);
+                        self.a.movaps(0, n);
+                        self.a.sse(None, &[if max { 0x54 } else { 0x56 }], 0, m); // andps / orps
+                        self.a.bind(store);
                         self.vst_scalar(rd, 0, dbl);
                         let done = self.a.jmp();
                         self.a.bind(nan);
-                        self.a.bind(to_slow);
                         self.call_helper(pc, word);
                         self.a.bind(done);
                     }
@@ -2755,9 +3086,10 @@ impl Translator {
                 self.a.cvtsi2s(dbl, w, t, v);
                 self.vfinish(rd);
             }
-            Insn::Simd(w) => match neon(w) {
-                Some(n) => self.emit_neon(pc, w, n),
-                None => return false,
+            Insn::Simd(w) => match (neon(w), fixed_conv(w)) {
+                (Some(n), _) => self.emit_neon(pc, w, n),
+                (None, Some(fc)) => self.emit_fixed_conv(pc, w, fc),
+                _ => return false,
             },
             Insn::DupElem { q, size, rd, rn, index } if size >= 1 && (size < 3 || q) => {
                 let x = self.vsrc(rn, 0);
@@ -2813,6 +3145,62 @@ impl Translator {
             _ => return false,
         }
         true
+    }
+
+    /// FCVTZS / FCVTZU / SCVTF / UCVTF with fractional bits: the integer
+    /// conversion and a multiplication by a power of two (exact here, so the
+    /// result is rounded once, as A64 does). Out-of-range and NaN inputs, and
+    /// unsigned 64-bit sources above i64::MAX, go to the interpreter.
+    fn emit_fixed_conv(&mut self, pc: u64, word: u32, fc: FixedConv) {
+        let (sf, dbl, unsigned) = (fc.sf, fc.dbl, fc.unsigned);
+        let scale = |up: bool| -> u64 {
+            let e = if up { fc.fbits as i32 } else { -(fc.fbits as i32) };
+            if dbl { 2f64.powi(e).to_bits() } else { 2f32.powi(e).to_bits() as u64 }
+        };
+        if fc.to_int {
+            self.vreg_into(fc.rn, 0);
+            self.a.mov_ri(Rax, scale(true));
+            self.a.movd_to_xmm(dbl, 1, Rax);
+            self.a.sse_scalar(0x59, dbl, 0, 1); // mul
+            let wide = sf || unsigned;
+            self.a.cvtts2si(dbl, wide, Rax, 0);
+            let slow = if unsigned && !sf {
+                self.a.mov_rr(true, Rcx, Rax);
+                self.a.shift_ri(Sh::Shr, true, Rcx, 32);
+                Cc::Ne
+            } else if unsigned {
+                self.a.test_rr(true, Rax, Rax);
+                Cc::S
+            } else if sf {
+                self.a.mov_ri(Rcx, 1 << 63);
+                self.a.alu_rr(Alu::Cmp, true, Rax, Rcx);
+                Cc::E
+            } else {
+                self.a.alu_ri(Alu::Cmp, false, Rax, i32::MIN);
+                Cc::E
+            };
+            let rd = Reg::zr(fc.rd as u32);
+            self.with_slow_path(slow, pc, word, |t| t.st(rd, Rax, sf));
+        } else {
+            let v = self.src(Reg::zr(fc.rn as u32), Rax);
+            let convert = |t: &mut Self, v: R, w: bool| {
+                t.a.sse(None, &[0x57], 0, 0); // xorps
+                t.a.cvtsi2s(dbl, w, 0, v);
+                t.a.mov_ri(Rcx, scale(false));
+                t.a.movd_to_xmm(dbl, 1, Rcx);
+                t.a.sse_scalar(0x59, dbl, 0, 1);
+                t.vst_scalar(fc.rd, 0, dbl);
+            };
+            if unsigned && sf {
+                self.a.test_rr(true, v, v);
+                self.with_slow_path(Cc::S, pc, word, |t| convert(t, v, true));
+            } else if unsigned {
+                self.a.mov_rr(false, Rax, v); // zero-extend, convert as 64-bit
+                convert(self, Rax, true);
+            } else {
+                convert(self, v, sf);
+            }
+        }
     }
 
     /// Guest vector `v` copied into scratch xmm `x`.
@@ -3145,6 +3533,74 @@ impl Translator {
                 self.a.vex_rm(1, 1, false, 0xeb, 0, 1, R15, OFF_VTMP); // vpor
                 finish(self, n.q, n.rd);
             }
+            NeonOp::ScvtfV => {
+                let x = self.vsrc(n.rn, 0);
+                self.a.sse(None, &[0x5b], 0, x); // cvtdq2ps
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::FcvtzsV => {
+                let x = self.vsrc(n.rn, 0);
+                self.a.sse(Some(0xf3), &[0x5b], 0, x); // cvttps2dq
+                // Lanes equal to 0x80000000 (invalid, or exactly -2^31).
+                self.a.sse(Some(0x66), &[0x76], 1, 1); // all ones
+                self.a.sse_imm(Some(0x66), &[0x72], 6, 1, 31); // pslld 31
+                self.a.sse(Some(0x66), &[0x76], 1, 0); // pcmpeqd
+                self.a.sse(None, &[0x50], Rax as u8, 1); // movmskps
+                if !n.q {
+                    self.a.alu_ri(Alu::And, false, Rax, 3);
+                } else {
+                    self.a.test_rr(false, Rax, Rax);
+                }
+                self.with_slow_path(Cc::Ne, pc, word, |t| finish(t, n.q, n.rd));
+            }
+            NeonOp::Xtn { size } => {
+                self.vreg_into(n.rn, 0);
+                match size {
+                    0 => {
+                        self.a.sse_imm(Some(0x66), &[0x71], 6, 0, 8); // psllw 8
+                        self.a.sse_imm(Some(0x66), &[0x71], 2, 0, 8); // psrlw 8
+                        self.a.sse(Some(0x66), &[0x67], 0, 0); // packuswb (exact: high bytes are 0)
+                    }
+                    1 => {
+                        self.a.sse_imm(Some(0x66), &[0x72], 6, 0, 16); // pslld 16
+                        self.a.sse_imm(Some(0x66), &[0x72], 2, 0, 16); // psrld 16
+                        self.a.sse(Some(0x66), &[0x38, 0x2b], 0, 0); // packusdw
+                    }
+                    _ => self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0x08), // pshufd: lanes 0, 2 low
+                }
+                if n.q {
+                    // XTN2: into the high half, the low half stays.
+                    self.vreg_into(n.rd, 1);
+                    self.a.punpcklqdq(1, 0);
+                    self.a.movaps(0, 1);
+                } else {
+                    self.a.movq_xx(0, 0);
+                }
+                self.vst_full(n.rd, 0);
+            }
+            NeonOp::MinMaxPair { op } => {
+                if n.q {
+                    // x' = [b0 b2 a0 a2], y' = [b1 b3 a1 a3]; op; swap the halves.
+                    self.vreg_into(n.rn, 0);
+                    self.vreg_into(n.rm, 1);
+                    self.a.movups_store(Mem::at(R15, OFF_VTMP), 0);
+                    self.a.vex_rm(1, 0, false, 0xc6, 0, 1, R15, OFF_VTMP); // vshufps xmm0, xmm1, [vtmp]
+                    self.a.buf.push(0x88);
+                    self.a.vex_rm(1, 0, false, 0xc6, 1, 1, R15, OFF_VTMP); // vshufps xmm1, xmm1, [vtmp]
+                    self.a.buf.push(0xdd);
+                    self.a.sse(Some(0x66), &[0x38, op], 0, 1);
+                    self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0x4e);
+                } else {
+                    // t = [a0 a1 b0 b1]; [a0 b0] op [a1 b1].
+                    self.vreg_into(n.rn, 0);
+                    let m = self.vsrc(n.rm, 1);
+                    self.a.punpcklqdq(0, m);
+                    self.a.sse_imm(Some(0x66), &[0x70], 1, 0, 0x0d);
+                    self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0x08);
+                    self.a.sse(Some(0x66), &[0x38, op], 0, 1);
+                }
+                finish(self, n.q, n.rd);
+            }
             NeonOp::FpCmpZero { pred, zero_first, dbl } => {
                 if zero_first {
                     let x = self.vsrc(n.rn, 1);
@@ -3192,6 +3648,29 @@ impl Translator {
                         let x = self.vsrc(v, 0);
                         if n.q { self.a.movups_store(at, x) } else { self.a.store_xmm(true, at, x) }
                     }
+                }
+                self.post_index(base, m, post_by);
+            }
+            NeonOp::LdSt1Lane { load, esize, index, post } => {
+                let base = if n.rn == 31 { Reg::Sp } else { Reg::X(n.rn) };
+                let (m, post_by) = self.address(base, if post { Addr::Post(1 << esize) } else { Addr::Offset(0) });
+                if load {
+                    self.a.load_m(esize, Rax, m);
+                    self.vreg_into(n.rd, 0);
+                    match esize {
+                        0 => self.a.sse_w_imm(Some(0x66), false, &[0x3a, 0x20], 0, Rax as u8, index), // pinsrb
+                        1 => self.a.sse_w_imm(Some(0x66), false, &[0xc4], 0, Rax as u8, index),       // pinsrw
+                        _ => self.a.sse_w_imm(Some(0x66), esize == 3, &[0x3a, 0x22], 0, Rax as u8, index), // pinsrd/q
+                    }
+                    self.vst_full(n.rd, 0);
+                } else {
+                    let x = self.vsrc(n.rd, 0);
+                    match esize {
+                        0 => self.a.sse_w_imm(Some(0x66), false, &[0x3a, 0x14], x, Rax as u8, index), // pextrb
+                        1 => self.a.sse_w_imm(Some(0x66), false, &[0xc5], Rax as u8, x, index),       // pextrw
+                        _ => self.a.sse_w_imm(Some(0x66), esize == 3, &[0x3a, 0x16], x, Rax as u8, index), // pextrd/q
+                    }
+                    self.a.store_m(esize, m, Rax);
                 }
                 self.post_index(base, m, post_by);
             }
@@ -3543,6 +4022,15 @@ impl Translator {
                     LogicOp::Orr => Alu::Or,
                     LogicOp::Eor => Alu::Xor,
                 };
+                if alu == Alu::Or && rn == Reg::Zr && amount == 0 && !invert {
+                    // MOV from a register in the Cpu into a cached one: one load.
+                    if let (Some(d), Some(i)) = (self.host(rd), reg_index(rm)) {
+                        if self.cache[i].is_none() {
+                            self.a.load(if sf { 3 } else { 2 }, d, R15, Self::slot(i));
+                            return false;
+                        }
+                    }
+                }
                 let m = self.shifted(sf, rm, shift, amount, invert);
                 if alu == Alu::Or && rn == Reg::Zr {
                     // MOV / MVN
@@ -3890,17 +4378,23 @@ impl Translator {
             }
             Insn::Barrier => self.a.mfence(),
             Insn::AcqRel { size, store, rt, rn } => {
-                self.ld(Rcx, rn);
+                let b = self.src(rn, Rcx);
                 if store {
                     // STLR then LDAR stay in order on A64 (sequentially
                     // consistent release / acquire): the store needs a fence
                     // on x86, as compilers emit for seq_cst stores.
-                    self.ld(Rax, rt);
-                    self.a.store(size, Rcx, 0, Rax);
+                    let v = self.src(rt, Rax);
+                    self.a.store(size, b, 0, v);
                     self.a.mfence();
                 } else {
-                    self.a.load(size, Rax, Rcx, 0);
-                    self.st(rt, Rax, true);
+                    // An x86 load already has acquire order.
+                    match self.host(rt) {
+                        Some(h) => self.a.load(size, h, b, 0),
+                        None => {
+                            self.a.load(size, Rax, b, 0);
+                            self.st(rt, Rax, true);
+                        }
+                    }
                 }
             }
             Insn::Nop | Insn::Prefetch => {}
@@ -4137,6 +4631,35 @@ mod tests {
     }
 
     #[test]
+    fn loop_entered_at_its_condition() {
+        // b 2f; 1: add x1, x1, x0; subs x0, x0, #1; 2: add x2, x2, #1; b.ne 1b; svc
+        // The flags of subs reach b.ne through a copy of the block at 2.
+        let code = [0x1400_0003, 0x8b00_0021, 0xf100_0400, 0x9100_0442, 0x54ff_ffa1, SVC];
+        let c = both(&code, &[100]);
+        assert_eq!((c.x[1], c.x[2]), (5050, 101));
+    }
+
+    #[test]
+    fn fmin_fmax_of_equal_operands() {
+        // fmin / fmax / fminnm / fmaxnm d, and fmin / fmax s, of x0 and x1.
+        let code = [
+            0x9e67_0000, 0x9e67_0021, 0x1e61_5802, 0x1e61_4803, 0x1e61_7804, 0x1e61_6805, 0x1e27_0006, 0x1e27_0027,
+            0x1e27_58c8, 0x1e27_48c9, SVC,
+        ];
+        let neg0 = 1u64 << 63; // -0.0 as double
+        let neg0s = 1u64 << 31; // -0.0 as single (low word)
+        for (a, b) in [(0, neg0), (neg0, 0), (0, neg0s), (neg0s, 0), (0x3ff8_0000_3fc0_0000, 0x3ff8_0000_3fc0_0000)] {
+            let c = both(&code, &[a, b]);
+            if a | b == neg0 {
+                assert_eq!((c.v[2][0], c.v[3][0], c.v[4][0], c.v[5][0]), (neg0, 0, neg0, 0), "double +0 / -0");
+            }
+            if a | b == neg0s {
+                assert_eq!((c.v[8][0], c.v[9][0]), (neg0s, 0), "single +0 / -0");
+            }
+        }
+    }
+
+    #[test]
     fn division_edges_and_ccmp() {
         let code = [
             0x9ac2_0c23, // sdiv x3, x1, x2
@@ -4214,7 +4737,12 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 21 {
+                    let (fixed, free) = match rnd() % 26 {
+                        24 => (0x0e21_d800, 0x4000_03ff), // SCVTF (vector, single)
+                        25 => (0x0ea1_b800, 0x4000_03ff), // FCVTZS (vector, single)
+                        23 => (0x1e00_0000, 0x805b_ffff), // FCVTZS / SCVTF ... with fractional bits
+                        21 => (0x0e21_2800, 0x40c0_03ff), // XTN / XTN2
+                        22 => (0x0e20_a400, 0x60df_0bff), // SMAXP / SMINP / UMAXP / UMINP
                         15 => (0x0e31_b800, 0x40c0_03ff), // ADDV
                         16 => (0x0e20_b800, 0x60c0_03ff), // ABS / NEG (vector)
                         17 => (0x0e20_4400, 0x60df_03ff), // SSHL / USHL
@@ -4311,6 +4839,25 @@ mod tests {
                         | ((rnd() % 2) as u32) << 22
                         | rm << 16
                         | opcode << 12
+                        | ((rnd() % 4) as u32) << 10
+                        | 28 << 5
+                        | (rnd() % 32) as u32;
+                    if !matches!(decode(w), Insn::Undefined(_)) {
+                        code.push(w);
+                    }
+                }
+                // Sometimes LD1 / ST1 of one lane at x28, maybe post-indexed.
+                if rnd() % 6 == 0 {
+                    let post = (rnd() % 2) as u32;
+                    let rm = if post == 1 { 31 } else { 0 };
+                    let opcode = [0u32, 2, 4][(rnd() % 3) as usize];
+                    let w = ((rnd() % 2) as u32) << 30
+                        | 0x0d00_0000
+                        | post << 23
+                        | ((rnd() % 2) as u32) << 22
+                        | rm << 16
+                        | opcode << 13
+                        | ((rnd() % 2) as u32) << 12
                         | ((rnd() % 4) as u32) << 10
                         | 28 << 5
                         | (rnd() % 32) as u32;
