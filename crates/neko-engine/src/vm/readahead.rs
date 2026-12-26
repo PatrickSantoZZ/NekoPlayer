@@ -17,7 +17,7 @@
 //!   kernel at once (they are loaded first), then the listed parts of the disk
 //!   images on a background thread while Android boots.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -235,6 +235,7 @@ fn parse(text: &str) -> Option<List> {
 /// Image file names are looked up in `vm_dir`, then `image_dir`.
 pub(crate) fn start(
     mode: Mode,
+    held: Arc<HeldFiles>,
     vm_dir: &Path,
     image_dir: &Path,
     programs: &[PathBuf],
@@ -264,7 +265,7 @@ pub(crate) fn start(
     let work = {
         let report = report.clone();
         move || {
-            let bytes = programs_bytes + images.iter().map(|(path, ranges)| read_ranges(path, ranges)).sum::<u64>();
+            let bytes = programs_bytes + images.iter().map(|(path, ranges)| read_ranges(&held, path, ranges)).sum::<u64>();
             *report.lock().unwrap_or_else(|e| e.into_inner()) = Report { bytes, took: started.elapsed(), done: true };
             then();
         }
@@ -275,6 +276,50 @@ pub(crate) fn start(
         let _ = thread::Builder::new().name("neko-readahead".into()).spawn(work);
     }
     report
+}
+
+/// Read handles of sparse disk images (the data disk), kept open while the VM
+/// runs. Windows drops its whole file cache of a sparse file whenever a second
+/// handle to it is closed, even one that only read (measured 2026-12-26: a
+/// warm 256 MB re-read went from 0.1 s to 4 s after another handle closed;
+/// writes through one open handle keep the cache). A handle per read-ahead
+/// emptied the cache of Android's whole data disk each time, so apps read it
+/// back from the hard disk page by page (Chrome: 3,488 page faults, "not
+/// responding"). Other files get a handle per use as before.
+#[derive(Default)]
+pub(crate) struct HeldFiles(Mutex<HashMap<PathBuf, Arc<File>>>);
+
+impl HeldFiles {
+    /// A handle to read `path`: the held one for a sparse file.
+    fn open(&self, path: &Path) -> Option<Arc<File>> {
+        if !is_sparse(path) {
+            return File::open(path).ok().map(Arc::new);
+        }
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = held.get(path) {
+            return Some(file.clone());
+        }
+        let file = Arc::new(File::open(path).ok()?);
+        held.insert(path.to_path_buf(), file.clone());
+        Some(file)
+    }
+
+    /// Closes the held handles (once crosvm has ended: a close empties the
+    /// file's cache, and nothing reads the image any more).
+    pub(crate) fn release(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[cfg(windows)]
+fn is_sparse(path: &Path) -> bool {
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+    fs::metadata(path).is_ok_and(|m| std::os::windows::fs::MetadataExt::file_attributes(&m) & FILE_ATTRIBUTE_SPARSE_FILE != 0)
+}
+
+#[cfg(not(windows))]
+fn is_sparse(_path: &Path) -> bool {
+    false
 }
 
 /// Reads a file to the end (into Windows' file cache); returns the bytes read.
@@ -292,8 +337,8 @@ fn read_whole(path: &Path) -> u64 {
 }
 
 /// Reads the given pieces of a file, in order; returns the bytes read.
-fn read_ranges(path: &Path, ranges: &[(u64, u64)]) -> u64 {
-    let Ok(file) = File::open(path) else { return 0 };
+fn read_ranges(held: &HeldFiles, path: &Path, ranges: &[(u64, u64)]) -> u64 {
+    let Some(file) = held.open(path) else { return 0 };
     let mut buf = vec![0; CHUNK];
     let mut total = 0;
     for &(offset, len) in ranges {
@@ -326,6 +371,8 @@ pub(crate) struct AppReadahead {
     started: Mutex<Instant>,
     /// Apps read ahead or being recorded in this start (each once).
     handled: Mutex<HashSet<String>>,
+    /// Read handles of sparse images, shared with the boot read-ahead.
+    held: Arc<HeldFiles>,
 }
 
 impl AppReadahead {
@@ -335,7 +382,14 @@ impl AppReadahead {
             image_dir: image_dir.to_path_buf(),
             started: Mutex::new(started),
             handled: Mutex::default(),
+            held: Arc::default(),
         })
+    }
+
+    /// The read handles of sparse images (for the boot read-ahead, and to
+    /// close them when the VM has ended).
+    pub(crate) fn held(&self) -> Arc<HeldFiles> {
+        self.held.clone()
     }
 
     /// crosvm has started now (the time zero of its read records).
@@ -403,9 +457,10 @@ impl AppReadahead {
             }
         }
         if !host_reads.is_empty() {
+            let held = self.held.clone();
             let _ = thread::Builder::new().name("neko-app-readahead".into()).spawn(move || {
                 for (path, ranges) in &host_reads {
-                    read_ranges(path, ranges);
+                    read_ranges(&held, path, ranges);
                 }
             });
         }
@@ -436,6 +491,19 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sparse_images_keep_their_handle() {
+        let dir = std::env::temp_dir().join(format!("neko-held-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("system.img");
+        fs::write(&plain, vec![7u8; 8192]).unwrap();
+        let held = HeldFiles::default();
+        assert_eq!(read_ranges(&held, &plain, &[(0, 4096), (4096, 100)]), 4196);
+        assert!(held.0.lock().unwrap().is_empty(), "a normal file is not held");
+        held.release();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn close_pieces_become_one_read() {
@@ -506,7 +574,7 @@ mod tests {
         assert_eq!(list.files[0].0, "userdata.img", "first touched first");
         assert_eq!(list.files[1], ("system.img".to_owned(), vec![(0, 12288)]));
 
-        let report = start(Mode::Wait, &vm, &image, &[], || {});
+        let report = start(Mode::Wait, Arc::default(), &vm, &image, &[], || {});
         let report = report.lock().unwrap().clone();
         assert!(report.done);
         assert_eq!(report.bytes, 512 + 12288);

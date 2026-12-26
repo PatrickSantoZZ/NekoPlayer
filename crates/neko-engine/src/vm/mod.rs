@@ -317,7 +317,7 @@ impl Vm {
         // After the boot read-ahead, the game played last (likely started next).
         let apps = readahead::AppReadahead::new(&dir, &image, Instant::now());
         let next = apps.clone();
-        let readahead = readahead::start(readahead_mode, &dir, &image, &programs_to_read(&exe, &emulator, &image), move || {
+        let readahead = readahead::start(readahead_mode, apps.held(), &dir, &image, &programs_to_read(&exe, &emulator, &image), move || {
             next.prefetch_last()
         });
 
@@ -645,15 +645,17 @@ impl Drop for Vm {
     fn drop(&mut self) {
         if !self.stopping {
             self.stop_now();
-            return;
+        } else {
+            let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+            while !self.has_exited() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            if !self.has_exited() {
+                kill_tree(self.child.id());
+            }
         }
-        let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
-        while !self.has_exited() && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-        }
-        if !self.has_exited() {
-            kill_tree(self.child.id());
-        }
+        // The read-ahead's handles on the data disk (kept open while crosvm ran).
+        self.apps.held().release();
     }
 }
 
