@@ -271,14 +271,14 @@ fn festimate(a: u64, d: bool, rsqrt: bool) -> u64 {
 }
 
 /// RecipEstimate: 9-bit input in [256, 512), result in [256, 512).
-fn recip_estimate(a: u64) -> u64 {
+pub(crate) const fn recip_estimate(a: u64) -> u64 {
     let a = a * 2 + 1;
     let b = (1 << 19) / a;
     (b + 1) / 2
 }
 
 /// RecipSqrtEstimate: 9-bit input in [128, 512), result in [256, 512).
-fn rsqrt_estimate(a: u64) -> u64 {
+pub(crate) const fn rsqrt_estimate(a: u64) -> u64 {
     let a = if a < 256 { a * 2 + 1 } else { ((a >> 1 << 1) + 1) * 2 };
     let mut b = 512u64;
     while a * (b + 1) * (b + 1) < 1 << 28 {

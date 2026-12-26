@@ -1155,6 +1155,10 @@ enum NeonOp {
     FcvtzsV,
     /// FCVTZU (vector, single precision): float to unsigned, rounding to zero.
     FcvtzuV,
+    /// FRECPE / FRSQRTE (vector, single precision): A64's estimate tables,
+    /// looked up per lane; lanes whose result is not a normal number (zero,
+    /// negative for FRSQRTE, infinity, NaN, subnormal) take the interpreter.
+    FpEstimate { rsqrt: bool },
     /// Shift by an immediate, 16-, 32- or 64-bit lanes: SHL, USHR, SSHR, and
     /// USRA / SSRA (shift right, then add to rd).
     ShiftImm { kind: ShiftKind, es: u8, sh: u8 },
@@ -1349,6 +1353,7 @@ fn neon(w: u32) -> Option<Neon> {
                 (0b11101, false) if size == 0 => NeonOp::ScvtfV,
                 (0b11011, false) if size == 2 => NeonOp::FcvtzsV,
                 (0b11011, true) if size == 2 => NeonOp::FcvtzuV,
+                (0b11101, rsqrt) if size == 2 => NeonOp::FpEstimate { rsqrt },
                 (0b01100..=0b01110, _) if size >= 2 && (size == 2 || q) => {
                     let (pred, zero_first) = match ((w >> 12) & 31, u) {
                         (0b01100, false) => (1, true),  // gt: 0 < n
@@ -1466,6 +1471,34 @@ fn neon(w: u32) -> Option<Neon> {
     Some(Neon { op, q, rd, rn, rm })
 }
 
+/// FRSQRTE (single) for a normal positive x: the estimate's fraction bits
+/// (<< 15) by (x >> 15) & 0x1ff. Bit 8 is the exponent's lowest bit: even
+/// exponents use the estimate of 256 + fraction[22:15], odd ones of
+/// 128 + fraction[22:16] (A64 pseudocode). The result exponent is (380 - exp) / 2.
+static RSQRTE_TABLE: [u32; 512] = {
+    let mut t = [0u32; 512];
+    let mut i = 0;
+    while i < 512 {
+        let m = (i & 0xff) as u64;
+        let a = if i < 256 { 256 + m } else { 128 + (m >> 1) };
+        t[i] = ((crate::simd::rsqrt_estimate(a) & 0xff) as u32) << 15;
+        i += 1;
+    }
+    t
+};
+
+/// FRECPE (single) for a normal x with exponent up to 252: the estimate's
+/// fraction bits (<< 15) by fraction[22:15]; result exponent 253 - exp.
+static RECPE_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = ((crate::simd::recip_estimate(256 + i as u64) & 0xff) as u32) << 15;
+        i += 1;
+    }
+    t
+};
+
 /// The vector shifts by an immediate done natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShiftKind {
@@ -1506,7 +1539,8 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
         | NeonOp::ScalarScvtf { .. }
         | NeonOp::ScvtfV
         | NeonOp::FcvtzsV
-        | NeonOp::FcvtzuV => {
+        | NeonOp::FcvtzuV
+        | NeonOp::FpEstimate { .. } => {
             f(n.rn, false);
             f(n.rd, true);
         }
@@ -1909,7 +1943,8 @@ fn insn_class(insn: &Insn) -> Class {
                     | NeonOp::FpMinMax { .. }
                     | NeonOp::FpAddPair { .. }
                     | NeonOp::ScalarMulElem { .. }
-                    | NeonOp::FcvtzuV,
+                    | NeonOp::FcvtzuV
+                    | NeonOp::FpEstimate { .. },
                 ..
             }) => Class::Control,
             Some(_) => Class::Plain,
@@ -3710,6 +3745,70 @@ impl Translator {
                 }
                 self.vst_full(n.rd, 0);
             }
+            NeonOp::FpEstimate { rsqrt } => {
+                let lanes = if n.q { 4u8 } else { 2 };
+                self.vreg_into(n.rn, 0);
+                // Every lane must give a normal result: FRSQRTE 0 < x < inf
+                // (as signed ints: 0x007fffff < x < 0x7f800000); FRECPE
+                // 0x007fffff < |x| < 0x7e800000 (exponent 1..=252).
+                self.a.movaps(1, 0);
+                if !rsqrt {
+                    self.a.sse_imm(Some(0x66), &[0x72], 6, 1, 1); // pslld 1
+                    self.a.sse_imm(Some(0x66), &[0x72], 2, 1, 1); // psrld 1: |x|
+                }
+                self.a.movups_store(Mem::at(R15, OFF_VTMP), 1);
+                let hi = if rsqrt { 0x7f80_0000 } else { 0x7e80_0000 };
+                self.a.mov_ri(Rax, 0x0080_0000);
+                self.a.movd_to_xmm(false, 1, Rax);
+                self.a.sse_imm(Some(0x66), &[0x70], 1, 1, 0); // pshufd: in every lane
+                self.a.sse_mem(Some(0x66), &[0x66], 1, Mem::at(R15, OFF_VTMP)); // pcmpgtd: 0x800000 > v (too small)
+                self.a.sse(None, &[0x50], Rax as u8, 1); // movmskps
+                self.a.mov_ri(Rcx, hi);
+                self.a.movd_to_xmm(false, 1, Rcx);
+                self.a.sse_imm(Some(0x66), &[0x70], 1, 1, 0);
+                self.a.sse_mem(Some(0x66), &[0x66], 1, Mem::at(R15, OFF_VTMP)); // pcmpgtd: hi > v (in range)
+                self.a.sse(None, &[0x50], Rcx as u8, 1);
+                self.a.alu_ri(Alu::Xor, false, Rax, 0xf);
+                self.a.alu_rr(Alu::And, false, Rax, Rcx);
+                let all = if n.q { 0xf } else { 0x3 };
+                self.a.alu_ri(Alu::And, false, Rax, all);
+                self.a.alu_ri(Alu::Cmp, false, Rax, all);
+                let table = if rsqrt { RSQRTE_TABLE.as_ptr() as u64 } else { RECPE_TABLE.as_ptr() as u64 };
+                self.with_slow_path(Cc::Ne, pc, word, |t| {
+                    for i in 0..lanes {
+                        t.a.pextrd(Rax, 0, i);
+                        t.a.mov_rr(false, Rcx, Rax);
+                        t.a.shift_ri(Sh::Shr, false, Rcx, 15);
+                        t.a.alu_ri(Alu::And, false, Rcx, if rsqrt { 0x1ff } else { 0xff });
+                        t.a.shift_ri(Sh::Shl, false, Rcx, 2);
+                        t.a.mov_ri(Rdx, table);
+                        t.a.alu_rr(Alu::Add, true, Rdx, Rcx);
+                        t.a.load(2, Rdx, Rdx, 0); // the fraction bits
+                        if rsqrt {
+                            // ((380 - exp) >> 1) << 23
+                            t.a.shift_ri(Sh::Shr, false, Rax, 23);
+                            t.a.mov_ri(Rcx, 380);
+                            t.a.alu_rr(Alu::Sub, false, Rcx, Rax);
+                            t.a.shift_ri(Sh::Shr, false, Rcx, 1);
+                            t.a.shift_ri(Sh::Shl, false, Rcx, 23);
+                        } else {
+                            // sign | (253 - exp) << 23
+                            t.a.mov_rr(false, Rcx, Rax);
+                            t.a.alu_ri(Alu::And, false, Rcx, i32::MIN);
+                            t.a.shift_ri(Sh::Shr, false, Rax, 23);
+                            t.a.alu_ri(Alu::And, false, Rax, 0xff);
+                            t.a.alu_ri(Alu::Xor, false, Rax, -1);
+                            t.a.alu_ri(Alu::Add, false, Rax, 254);
+                            t.a.shift_ri(Sh::Shl, false, Rax, 23);
+                            t.a.alu_rr(Alu::Or, false, Rcx, Rax);
+                        }
+                        t.a.alu_rr(Alu::Or, false, Rcx, Rdx);
+                        t.a.pinsrd(1, Rcx, i);
+                    }
+                    t.a.movaps(0, 1);
+                    finish(t, n.q, n.rd);
+                });
+            }
             NeonOp::ShiftImm { kind, es, sh } => {
                 self.vreg_into(n.rn, 0);
                 // 66 0F 71/72/73 by lane size; /6 left, /2 logical right, /4 arithmetic right.
@@ -4894,7 +4993,8 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 29 {
+                    let (fixed, free) = match rnd() % 30 {
+                        29 => (0x0ea1_d800, 0x6000_03ff), // FRECPE / FRSQRTE (vector, single)
                         28 => (0x0e20_1c00, 0x60df_03ff), // AND / BIC / ORR / ORN / EOR / BSL / BIT / BIF
                         27 => (0x0f00_0400, 0x607f_53ff), // SHL / USHR / SSHR / USRA / SSRA (vector)
                         26 => (0x2ea1_b800, 0x4000_03ff), // FCVTZU (vector, single)

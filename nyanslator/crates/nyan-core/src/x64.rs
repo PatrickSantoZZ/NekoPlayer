@@ -754,6 +754,18 @@ impl Asm {
         self.b(1);
     }
 
+    /// pextrd r32, xmm, lane
+    pub fn pextrd(&mut self, dst: R, src: u8, lane: u8) {
+        self.sse_rr(Some(0x66), false, &[0x3a, 0x16], src, dst as u8);
+        self.b(lane);
+    }
+
+    /// pinsrd xmm, r32, lane
+    pub fn pinsrd(&mut self, dst: u8, src: R, lane: u8) {
+        self.sse_rr(Some(0x66), false, &[0x3a, 0x22], dst, src as u8);
+        self.b(lane);
+    }
+
     /// pinsrq xmm, r64, 1
     pub fn pinsrq_hi(&mut self, dst: u8, src: R) {
         self.sse_rr(Some(0x66), true, &[0x3a, 0x22], dst, src as u8);
@@ -925,6 +937,13 @@ mod tests {
         assert_eq!(enc(|a| a.vfma231(0xb9, false, 7, 8, 15)), [0xc4, 0xc2, 0x39, 0xb9, 0xff]);
         // vfmadd231ps xmm0, xmm1, [r15+0x120]
         assert_eq!(enc(|a| a.vfma231_mem(0xb8, false, 0, 1, R::R15, 0x120)), [0xc4, 0xc2, 0x71, 0xb8, 0x87, 0x20, 0x01, 0, 0]);
+    }
+
+    #[test]
+    fn lane_moves() {
+        // pextrd eax, xmm0, 1 / pinsrd xmm1, ecx, 2
+        assert_eq!(enc(|a| a.pextrd(R::Rax, 0, 1)), [0x66, 0x0f, 0x3a, 0x16, 0xc0, 0x01]);
+        assert_eq!(enc(|a| a.pinsrd(1, R::Rcx, 2)), [0x66, 0x0f, 0x3a, 0x22, 0xc9, 0x02]);
     }
 
     #[test]
