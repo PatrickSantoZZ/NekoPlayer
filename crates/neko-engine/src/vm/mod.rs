@@ -201,6 +201,8 @@ pub struct Vm {
     booted: bool,
     stopping: bool,
     after_boot_done: bool,
+    /// Android's home screen to set up after the boot.
+    home: (crate::HomeScreen, crate::launcher::Files),
     /// The instance's `vm` folder (disks, markers).
     dir: PathBuf,
     /// Android starts for the first time in this instance (fresh `/data`).
@@ -431,6 +433,15 @@ impl Vm {
             booted: false,
             stopping: false,
             after_boot_done: false,
+            home: (
+                spec.home,
+                crate::launcher::Files {
+                    library: layout.engine().join("launcher").join(crate::launcher::LIBRARY),
+                    key: layout.engine().join("home").join("launcher-key.pem"),
+                    apk: dir.join("NekoLauncher.apk"),
+                    stamp: dir.join("launcher.stamp"),
+                },
+            ),
             dir,
             first_start,
             adbd_pipe,
@@ -557,6 +568,7 @@ impl Vm {
             recording: self.boot.recording,
         };
         let apps = self.apps.clone();
+        let (home_choice, home_files) = (self.home.0, self.home.1.clone());
         // Its own connection: the volume slider and the like must not wait for this.
         let link = link.another();
         thread::spawn(move || {
@@ -605,6 +617,13 @@ impl Vm {
                     }
                     Err(e) => text.push_str(&format!("\nswitching apps off failed: {e}")),
                 }
+            }
+            // The home screen: NekoLauncher (installed or updated first) or Google's.
+            if home_choice == crate::HomeScreen::Google || home_files.library.is_file() {
+                text.push_str(&match crate::launcher::apply(&link, &home_files, home_choice) {
+                    Ok(done) => format!("\n{done}"),
+                    Err(e) => format!("\nhome screen failed: {e}"),
+                });
             }
             timing.finish(ready);
             let last = apps.clone();

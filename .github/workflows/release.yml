@@ -9,7 +9,8 @@
 # Emulator, platform tools, the Android image) are downloaded by each user from
 # Google by NekoPlayer's setup assistant, after accepting Google's license, and
 # so is Microsoft's dxil.dll for the DirectX renderer. Packed are NekoPlayer's
-# own programs, crosvm, Nyanslator's bridge (libnyanslator.so), ANGLE for the
+# own programs, crosvm, Nyanslator's bridge (libnyanslator.so), NekoLauncher's
+# code (libnekolauncher.so; the APK is made and signed on each PC), ANGLE for the
 # Vulkan renderer (built here from Google's source) and Mesa's OpenGL on
 # Direct3D 12 for the DirectX renderer (MIT, from mesa-dist-win), each with
 # its license texts.
@@ -93,6 +94,19 @@ jobs:
           & "C:\Program Files\LLVM\bin\llvm-objcopy.exe" --strip-debug nyanslator\target\x86_64-linux-android\release\libnyanslator.so "$dest\libnyanslator.so"
           if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed" }
 
+      - name: Build NekoLauncher
+        # libnekolauncher.so (Android x86-64, egui), linked against the same
+        # stubs; NekoPlayer makes and signs the APK on each PC.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location launcher
+          cargo +1.99.1 build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "launcher build failed" }
+          Pop-Location
+          $dest = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\NekoPlayer\data\engine\launcher"
+          Copy-Item launcher\target\x86_64-linux-android\release\libnekolauncher.so $dest
+
       - name: ANGLE
         uses: actions/download-artifact@v7
         with:
@@ -145,6 +159,8 @@ jobs:
           $features = (Select-String '^\$Features = "(.*)"' engine\crosvm\build.ps1).Matches[0].Groups[1].Value
           cargo about generate --config about.toml --manifest-path target\crosvm\src\Cargo.toml --features $features -o "$licenses\crosvm-crates.html" about.hbs
           if ($LASTEXITCODE -ne 0) { throw "cargo about failed for crosvm" }
+          cargo about generate --config about.toml --manifest-path launcher\Cargo.toml -o "$licenses\NekoLauncher-crates.html" about.hbs
+          if ($LASTEXITCODE -ne 0) { throw "cargo about failed for NekoLauncher" }
 
           $zip = "NekoPlayer-$version-windows-x64.zip"
           Compress-Archive -Path "$root\*" -DestinationPath $zip

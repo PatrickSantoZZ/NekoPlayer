@@ -51,14 +51,62 @@ pub fn signing_key(path: &Path) -> io::Result<RsaPrivateKey> {
     Ok(key)
 }
 
-/// Installs the APK and makes NekoLauncher Android's home app.
-pub fn install(link: &AdbdLink, apk: &Path) -> io::Result<()> {
-    link.install(apk)?;
-    let answer = link.with(|a| a.shell(&format!("cmd role add-role-holder --user 0 android.app.role.HOME {PACKAGE} 2>&1")))?;
-    if !answer.trim().is_empty() {
-        return Err(io::Error::other(answer.trim().to_owned()));
+/// Google's launcher in the Android image.
+const GOOGLE_HOME: &str = "com.google.android.apps.nexuslauncher";
+
+/// Where NekoPlayer keeps what it needs for the launcher.
+#[derive(Clone)]
+pub struct Files {
+    /// The launcher's code (`data\engine\launcher\libnekolauncher.so`).
+    pub library: std::path::PathBuf,
+    /// This NekoPlayer folder's signing key.
+    pub key: std::path::PathBuf,
+    /// The APK made last and what it was made from (in the instance's `vm` folder).
+    pub apk: std::path::PathBuf,
+    pub stamp: std::path::PathBuf,
+}
+
+/// Makes Android's home screen the chosen one, after a boot: for
+/// NekoLauncher installs it first if it is missing or NekoPlayer brought a
+/// newer one. Returns what was done, for the setup log.
+pub fn apply(link: &AdbdLink, files: &Files, choice: crate::HomeScreen) -> io::Result<String> {
+    let shell = |command: &str| link.with(|a| a.shell(command));
+    let holder = shell("cmd role get-role-holders --user 0 android.app.role.HOME")?;
+    let target = match choice {
+        crate::HomeScreen::Google => GOOGLE_HOME,
+        crate::HomeScreen::NekoLauncher => {
+            let library = std::fs::read(&files.library)?;
+            let stamp = format!("{VERSION_CODE} {}", hex(&Sha256::digest(&library)));
+            let installed = shell(&format!("pm path {PACKAGE}"))?.contains("package:");
+            if !installed || std::fs::read_to_string(&files.stamp).ok().as_deref() != Some(stamp.as_str()) {
+                let key = signing_key(&files.key)?;
+                std::fs::write(&files.apk, build_apk(&library, &key)?)?;
+                if let Err(e) = link.install(&files.apk) {
+                    // Signed with another key (e.g. a launcher from another
+                    // NekoPlayer folder): only replaceable after removing it.
+                    if !e.to_string().contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+                        return Err(e);
+                    }
+                    shell(&format!("pm uninstall {PACKAGE}"))?;
+                    link.install(&files.apk)?;
+                }
+                std::fs::write(&files.stamp, &stamp)?;
+            }
+            PACKAGE
+        }
+    };
+    if holder.trim() == target {
+        return Ok(format!("home screen {target}"));
     }
-    Ok(())
+    let answer = shell(&format!("cmd role add-role-holder --user 0 android.app.role.HOME {target} 2>&1; input keyevent KEYCODE_HOME"))?;
+    match answer.trim() {
+        "" => Ok(format!("home screen switched to {target}")),
+        message => Err(io::Error::other(message.to_owned())),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---------------------------------------------------------------------------

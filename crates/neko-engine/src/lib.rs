@@ -27,7 +27,7 @@ pub mod embed;
 #[cfg(windows)]
 pub mod follow;
 
-pub use config::{AndroidSpec, ArmTranslation, Priority, Renderer};
+pub use config::{AndroidSpec, ArmTranslation, HomeScreen, Priority, Renderer};
 pub use console::{Console, NavKey};
 pub use process::{Emulator, StartError};
 

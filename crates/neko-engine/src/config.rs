@@ -61,6 +61,18 @@ pub enum ArmTranslation {
     Google,
 }
 
+/// Android's home screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeScreen {
+    /// NekoPlayer's own launcher (see `crate::launcher`), installed and kept
+    /// up to date by NekoPlayer after each boot.
+    #[default]
+    NekoLauncher,
+    /// Google's Pixel Launcher from the Android image.
+    Google,
+}
+
 /// How much the PC favours Android over other programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,6 +104,7 @@ pub struct AndroidSpec {
     pub arm_translation: ArmTranslation,
     pub priority: Priority,
     pub data_partition_gb: u32,
+    pub home: HomeScreen,
 }
 
 impl Default for AndroidSpec {
@@ -107,6 +120,7 @@ impl Default for AndroidSpec {
             renderer: Renderer::default(),
             arm_translation: ArmTranslation::default(),
             priority: Priority::default(),
+            home: HomeScreen::default(),
             data_partition_gb: 512,
         }
     }

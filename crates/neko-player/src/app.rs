@@ -1226,6 +1226,18 @@ impl NekoApp {
                     self.save_settings();
                 }
                 ui.weak(self.tr("pref-discord-hint"));
+                ui.add_space(16.0);
+
+                ui.label(RichText::new(self.tr("pref-home")).strong());
+                let home = &mut self.instance.android.home;
+                let before = *home;
+                let neko = format!("NekoLauncher ({})", self.i18n.tr("settings-default"));
+                ui.radio_value(home, neko_engine::HomeScreen::NekoLauncher, neko);
+                ui.radio_value(home, neko_engine::HomeScreen::Google, self.i18n.tr("pref-home-google"));
+                if *home != before {
+                    self.save_instance();
+                }
+                ui.weak(self.tr("pref-home-hint"));
                 return (choice != self.settings.language).then_some(choice);
             }
             SettingsPage::Shortcuts => {
