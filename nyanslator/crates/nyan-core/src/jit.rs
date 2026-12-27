@@ -2401,6 +2401,9 @@ fn insn_class(insn: &Insn) -> Class {
         | Insn::Atomic { .. }
         | Insn::AddSubCarry { .. } => Class::Control,
         Insn::Simd(w) => match neon(*w) {
+            // Without A64-exact NaNs these have no interpreter path.
+            Some(Neon { op: NeonOp::FpBin { .. } | NeonOp::FpBinElem { .. }, .. }) if !crate::fp::exact_nan() => Class::Plain,
+            Some(Neon { op: NeonOp::FpUnary { round, .. }, .. }) if round.is_some() || !crate::fp::exact_nan() => Class::Plain,
             Some(Neon {
                 op:
                     NeonOp::FpBin { .. }
@@ -4223,12 +4226,21 @@ impl Translator {
             }
             t.with_slow_path(Cc::Ne, pc, word, |t| finish(t, q, rd));
         };
+        // Add, sub, mul, div and sqrt follow x86's NaN rules unless A64-exact
+        // NaNs are on (fp.rs; the interpreter does the same), when the x86
+        // instruction takes the first A64 operand as its first operand: then
+        // no check.
+        let x86_nans = !crate::fp::exact_nan();
         match n.op {
             NeonOp::FpBin { op, dbl } => {
                 self.vreg_into(n.rn, 0);
                 let m = self.vsrc(n.rm, 1);
                 self.a.sse(pfx(dbl), &[op], 0, m);
-                fp_finish(self, dbl, n.q, n.rd);
+                if x86_nans {
+                    finish(self, n.q, n.rd);
+                } else {
+                    fp_finish(self, dbl, n.q, n.rd);
+                }
             }
             NeonOp::FpFma { op, dbl } => {
                 self.vreg_into(n.rd, 0);
@@ -4241,7 +4253,11 @@ impl Translator {
                 self.broadcast(dbl, 1, index);
                 self.vreg_into(n.rn, 0);
                 self.a.sse(pfx(dbl), &[op], 0, 1);
-                fp_finish(self, dbl, n.q, n.rd);
+                if x86_nans {
+                    finish(self, n.q, n.rd);
+                } else {
+                    fp_finish(self, dbl, n.q, n.rd);
+                }
             }
             NeonOp::FpFmaElem { op, dbl, index } => {
                 self.vreg_into(n.rm, 1);
@@ -5247,7 +5263,11 @@ impl Translator {
                     self.a.sse_scalar(0x58, false, 0, 1);
                     self.a.movss_zero_upper(0, 0);
                 }
-                fp_finish(self, dbl, false, n.rd);
+                if x86_nans {
+                    finish(self, false, n.rd);
+                } else {
+                    fp_finish(self, dbl, false, n.rd);
+                }
             }
             NeonOp::ScalarAddp => {
                 self.vreg_into(n.rn, 0);
@@ -5387,7 +5407,12 @@ impl Translator {
                     None => self.a.sse(pfx(dbl), &[0x51], 0, x), // sqrtps / sqrtpd
                     Some(mode) => self.a.sse_imm(Some(0x66), &[0x3a, if dbl { 0x09 } else { 0x08 }], 0, x, mode | 8),
                 }
-                fp_finish(self, dbl, n.q, n.rd);
+                // FRINT returns a NaN quieted on both architectures.
+                if round.is_some() || x86_nans {
+                    finish(self, n.q, n.rd);
+                } else {
+                    fp_finish(self, dbl, n.q, n.rd);
+                }
             }
             NeonOp::Fcvtl { half } => {
                 let x = self.vsrc(n.rn, 0);
