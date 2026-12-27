@@ -107,10 +107,10 @@ extern "C" fn initialize(cbs: *const jni::RuntimeCallbacks, private_dir: *const 
     if prop_value("debug.nyanslator.native_calls").as_deref() == Some("0") {
         unsafe { std::env::set_var("NYAN_NO_NATIVE_CALLS", "1") };
     }
-    // debug.nyanslator.inline=1: small functions translated into their
+    // debug.nyanslator.inline=0: no small functions translated into their
     // callers' regions (comparison runs).
-    if prop_value("debug.nyanslator.inline").as_deref() == Some("1") {
-        unsafe { std::env::set_var("NYAN_INLINE", "1") };
+    if prop_value("debug.nyanslator.inline").as_deref() == Some("0") {
+        unsafe { std::env::set_var("NYAN_INLINE", "0") };
     }
     // debug.nyanslator.huge=1: 2 MiB pages for translated code (comparison
     // runs; no gain measured in the emulator).

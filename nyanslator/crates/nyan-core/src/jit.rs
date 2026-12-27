@@ -1057,11 +1057,12 @@ impl Inline {
     }
 }
 
-/// Inlining of small functions (developer switch NYAN_INLINE=1).
+/// Inlining of small functions (developer switch NYAN_INLINE=0 turns it
+/// off). Azur Lane's lobby: about 2 % less CPU on the main thread.
 fn inlining() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NYAN_INLINE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NYAN_INLINE").is_none_or(|v| v != "0"))
 }
 
 /// Largest function (instructions reachable by direct branches) inlined.
@@ -7434,8 +7435,8 @@ mod tests {
         assert_eq!(mb.0[..2], [0x1111_2222_3333_4448, 0x5555_6666_7777_888a]);
     }
 
-    // Inlined calls (NYAN_INLINE=1); without the switch these run as
-    // normal native calls, which must give the same results.
+    // Inlined calls (NYAN_INLINE=0 runs them as normal native calls, which
+    // must give the same results).
 
     #[test]
     fn inline_leaf_in_a_loop() {
