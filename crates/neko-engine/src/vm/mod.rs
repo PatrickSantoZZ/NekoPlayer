@@ -336,13 +336,12 @@ impl Vm {
         )
         .map_err(io::Error::other)?;
 
-        // Graphics: OpenGL is the graphics driver's own OpenGL; DirectX and Vulkan
-        // go through ANGLE (from Google's emulator package), which turns
-        // Android's OpenGL ES into Direct3D 11 or Vulkan.
-        // DirectX runs gfxstream's OpenGL path on Mesa's OpenGL on Direct3D 12
-        // (see `directx_crosvm`). ANGLE on Direct3D 11 does not work under
-        // gfxstream: its D3D11 backend is built for one GPU thread, gfxstream
-        // renders from many (crashes, see crates/neko-egl).
+        // Graphics: OpenGL is the graphics driver's own OpenGL. DirectX runs
+        // gfxstream's OpenGL path on Mesa's OpenGL on Direct3D 12 (see
+        // `directx_crosvm`); ANGLE on Direct3D 11 does not work under gfxstream
+        // (its D3D11 backend serves one GPU thread, gfxstream renders from many;
+        // see docs/BENCHMARKS.md). Vulkan goes through ANGLE, which turns
+        // Android's OpenGL ES into Vulkan.
         let angle = match spec.renderer {
             Renderer::OpenGl | Renderer::DirectX => None,
             Renderer::Vulkan => Some("vulkan"),

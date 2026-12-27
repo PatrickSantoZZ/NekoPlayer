@@ -126,9 +126,9 @@ settings and controls are built once, on the engine that stays.
 
 ## Phase 3 – Own Android setup
 
-- **NekoHome (next, after 0.1.5):** our own home launcher, written in Rust
-  (egui on Android), with the same look as the player; replaces the Pixel
-  Launcher.
+- **NekoLauncher (next, after the boot fixes in 0.1.6):** our own home
+  launcher, written in Rust (egui on Android), with the same look as the
+  player; replaces the Pixel Launcher.
 - One image: Google Play, no root (decided 2026-12-12).
 - Import from BlueStacks (☰ menu): APK with split APKs, OBB and Android/data,
   straight from BlueStacks into the instance, nothing stored in between ✅
@@ -168,8 +168,6 @@ Quick start through snapshots is not planned: too much work for what it saves.
 - Three background "failed to complete startup" reports on every boot (Play
   services, keyboard, restore; no dialog), caused by the boot's disk reads on a
   hard disk.
-- Remove the unused Direct3D 11 path (`crates/neko-egl` and its ANGLE
-  patches); DirectX runs on Mesa's OpenGL on Direct3D 12.
 - Nyanslator on Intel processors (only tested on AMD so far).
 
 ## Multi-instance (later)
