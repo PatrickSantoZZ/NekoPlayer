@@ -1,0 +1,191 @@
+Background disk prefetch lets the guest go first.
+
+CROSVM_DISK_CONTROL also takes <image name>.prefetch-idle: the same as
+.prefetch, but each run waits until the guest has not read from the disk
+itself for 500 ms, and a .prefetch request (an app starting now) ends it.
+NekoPlayer uses it for the game played last, after a boot: right then
+Android starts several apps that must each be up within 15 s, and a game's
+1.5 GB prefetch at full speed beside them made them miss that on a hard
+disk ("failed to complete startup"). The chunk cache notes guest reads
+that go to the disk.
+
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -274,6 +274,7 @@
+         let data = match cache.get(index) {
+             Some(data) => data,
+             None => {
++                cache.note_guest_read();
+                 let (hits, misses, chunks) = cache.stats();
+                 if misses % 4096 == 0 {
+                     info!("disk read cache: {hits} hits, {misses} misses, {chunks} chunks held");
+@@ -1107,6 +1108,9 @@
+                             desc_error,
+                         });
+                 }
++                if let Some(cache) = &disk_state.chunk_cache {
++                    cache.note_guest_read();
++                }
+                 let disk_image = &disk_state.disk_image;
+                 writer
+                     .write_all_from_at_fut(
+diff --git a/devices/device_virtio_block/src/chunk_cache.rs b/devices/device_virtio_block/src/chunk_cache.rs
+--- a/devices/device_virtio_block/src/chunk_cache.rs
++++ b/devices/device_virtio_block/src/chunk_cache.rs
+@@ -28,6 +28,8 @@
+ use std::collections::HashMap;
+ use std::future::Future;
+ use std::pin::Pin;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+ use std::sync::Mutex;
+ use std::task::Context;
+@@ -38,6 +40,10 @@
+     chunk_size: u64,
+     capacity: usize,
+     inner: Mutex<Inner>,
++    /// When the guest last read from the disk itself (milliseconds since
++    /// `created`, plus one; 0 = never): the host's prefetch lets it go first.
++    last_guest_read: AtomicU64,
++    created: std::time::Instant,
+ }
+ 
+ #[derive(Default)]
+@@ -115,9 +121,23 @@
+             chunk_size,
+             capacity: (capacity_bytes / chunk_size).max(1) as usize,
+             inner: Mutex::new(Inner::default()),
++            last_guest_read: AtomicU64::new(0),
++            created: std::time::Instant::now(),
+         }
+     }
+ 
++    /// The guest is reading from the disk (a read the cache cannot serve).
++    pub fn note_guest_read(&self) {
++        let now = self.created.elapsed().as_millis() as u64 + 1;
++        self.last_guest_read.store(now, Ordering::Relaxed);
++    }
++
++    /// Whether the guest read from the disk within the last `window`.
++    pub fn guest_read_within(&self, window: std::time::Duration) -> bool {
++        let last = self.last_guest_read.load(Ordering::Relaxed);
++        last != 0 && self.created.elapsed().as_millis() as u64 + 1 - last <= window.as_millis() as u64
++    }
++
+     pub fn chunk_size(&self) -> u64 {
+         self.chunk_size
+     }
+diff --git a/devices/device_virtio_block/src/prefetch.rs b/devices/device_virtio_block/src/prefetch.rs
+--- a/devices/device_virtio_block/src/prefetch.rs
++++ b/devices/device_virtio_block/src/prefetch.rs
+@@ -15,6 +15,14 @@
+ //! Chunks are fetched like guest reads (`begin_fetch`/`end_fetch`): a write
+ //! that touches a chunk while it is being read makes the cache drop it.
+ //!
++//! `<image name>.prefetch-idle` asks for the same in the background: each run
++//! waits until the guest has not read from the disk itself for `IDLE_QUIET`,
++//! and a `.prefetch` request (an app starting now) ends it. NekoPlayer uses it
++//! for the game played last, after a boot: right then Android starts several
++//! apps that each must be up within 15 s, and a game's 1.5 GB read at full
++//! speed beside them made them miss that on a hard disk ("failed to complete
++//! startup"; even when the prefetch paused for 50 ms after each guest read).
++//!
+ //! The image is opened once and stays open: Windows drops its whole file
+ //! cache of a sparse file whenever a second handle to it is closed (even one
+ //! that only read), so a handle per request emptied the cache every time.
+@@ -38,6 +46,10 @@
+ /// Prefetch at most this share of the cache (the rest stays for the guest).
+ const CACHE_SHARE: (u64, u64) = (3, 4);
+ const POLL: Duration = Duration::from_millis(500);
++/// A background prefetch reads a run only after the guest has not read from
++/// the disk itself for this long.
++const IDLE_QUIET: Duration = Duration::from_millis(500);
++const IDLE_STEP: Duration = Duration::from_millis(50);
+ 
+ /// Watches for prefetch requests for `image` if `CROSVM_DISK_CONTROL` is set.
+ pub fn spawn_from_env(image: &Path, cache: Arc<ChunkCache>, capacity_bytes: u64) {
+@@ -54,14 +66,20 @@
+             // Normal priority on purpose: in Windows' background mode the disk
+             // scheduler starved this thread next to the guest (3 MB/s measured).
+             let request = dir.join(format!("{name}.prefetch"));
++            let idle_request = dir.join(format!("{name}.prefetch-idle"));
+             let working = dir.join(format!("{name}.prefetching"));
+             let done = dir.join(format!("{name}.prefetched"));
+             let mut file: Option<File> = None;
+             loop {
+                 thread::sleep(POLL);
+-                if fs::rename(&request, &working).is_err() {
++                // An app starting now first; the background request otherwise.
++                let background = if fs::rename(&request, &working).is_ok() {
++                    false
++                } else if fs::rename(&idle_request, &working).is_ok() {
++                    true
++                } else {
+                     continue;
+-                }
++                };
+                 let ranges = fs::read_to_string(&working)
+                     .map(|t| parse(&t))
+                     .unwrap_or_default();
+@@ -73,12 +91,13 @@
+                         .ok();
+                 }
+                 let Some(file) = file.as_mut() else { continue };
+-                let bytes = prefetch(file, &cache, &ranges, budget).unwrap_or_else(|e| {
++                let urgent_waiting = || background && request.exists();
++                let bytes = prefetch(file, &cache, &ranges, budget, background, &urgent_waiting).unwrap_or_else(|e| {
+                     base::warn!("prefetch of {name}: {e}");
+                     0
+                 });
+                 let ms = started.elapsed().as_millis();
+-                base::info!("prefetched {} MiB of {name} in {ms} ms", bytes >> 20);
++                base::info!("prefetched {} MiB of {name} in {ms} ms (background: {background})", bytes >> 20);
+                 let _ = fs::remove_file(&working);
+                 let _ = fs::write(&done, format!("{bytes} {ms}\n"));
+             }
+@@ -107,7 +126,16 @@
+ }
+ 
+ /// Reads the chunks of `ranges` that are not cached yet; returns the bytes read.
+-fn prefetch(file: &mut File, cache: &ChunkCache, ranges: &[(u64, u64)], budget: u64) -> std::io::Result<u64> {
++/// In the `background` it lets the guest go first and stops once
++/// `urgent_waiting` says another request is waiting.
++fn prefetch(
++    file: &mut File,
++    cache: &ChunkCache,
++    ranges: &[(u64, u64)],
++    budget: u64,
++    background: bool,
++    urgent_waiting: &dyn Fn() -> bool,
++) -> std::io::Result<u64> {
+     let file_len = file.metadata()?.len();
+     let chunk = cache.chunk_size();
+     let max_run = (MAX_RUN / chunk).max(1);
+@@ -115,6 +143,16 @@
+     let mut read = 0u64;
+     let mut i = 0;
+     while i < indices.len() && read < budget {
++        // In the background the guest goes first (checked before any chunk
++        // of the run is claimed, so its reads never wait for this one).
++        if background {
++            while cache.guest_read_within(IDLE_QUIET) && !urgent_waiting() {
++                thread::sleep(IDLE_STEP);
++            }
++            if urgent_waiting() {
++                break;
++            }
++        }
+         // A run of consecutive chunks that are neither cached nor being fetched.
+         let first = indices[i];
+         let mut run: Vec<u64> = Vec::new();
+@@ -176,7 +214,7 @@
+         let data: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+         fs::write(&path, &data).unwrap();
+         let cache = ChunkCache::new(4096, 1 << 20);
+-        let read = prefetch(&mut File::open(&path).unwrap(), &cache, &[(5000, 10), (20000, 9000)], u64::MAX).unwrap();
++        let read = prefetch(&mut File::open(&path).unwrap(), &cache, &[(5000, 10), (20000, 9000)], u64::MAX, false, &|| false).unwrap();
+         assert_eq!(read, 5 * 4096); // chunks 1, 4, 5, 6, 7
+         for index in [1u64, 4, 5, 6, 7] {
+             let chunk = cache.get(index).unwrap();

@@ -244,11 +244,9 @@ pub(crate) fn start(
     vm_dir: &Path,
     image_dir: &Path,
     programs: &[PathBuf],
-    then: impl FnOnce() + Send + 'static,
 ) -> SharedReport {
     let report = SharedReport::default();
     if mode == Mode::Off {
-        then();
         return report;
     }
     let started = Instant::now();
@@ -272,7 +270,6 @@ pub(crate) fn start(
         move || {
             let bytes = programs_bytes + images.iter().map(|(path, ranges)| read_ranges(&held, path, ranges)).sum::<u64>();
             *report.lock().unwrap_or_else(|e| e.into_inner()) = Report { bytes, took: started.elapsed(), done: true };
-            then();
         }
     };
     if mode == Mode::Wait {
@@ -423,7 +420,7 @@ impl AppReadahead {
         // An old list is still better than none: read it ahead, and record a
         // new one meanwhile (crosvm records the guest's reads either way).
         if list.is_file() {
-            self.prefetch(&list);
+            self.prefetch(&list, false);
         }
         if !fresh {
             let this = self.clone();
@@ -439,26 +436,34 @@ impl AppReadahead {
         }
     }
 
-    /// Reads ahead for the app started last (after a boot).
+    /// Reads ahead in the background for the app started last (after a boot),
+    /// unless it has already been started in this run. Not marked as handled:
+    /// if the app starts meanwhile, its start reads ahead at full speed (crosvm
+    /// ends the background request then and skips what it already has).
     pub(crate) fn prefetch_last(self: &Arc<Self>) {
         let Ok(package) = fs::read_to_string(self.vm_dir.join(APPS_DIR).join(LAST_APP)) else { return };
         let package = package.trim();
         let Some(list) = self.list_path(package).filter(|l| l.is_file()) else { return };
-        self.handled.lock().unwrap_or_else(|e| e.into_inner()).insert(package.to_owned());
-        self.prefetch(&list);
+        if self.handled.lock().unwrap_or_else(|e| e.into_inner()).contains(package) {
+            return;
+        }
+        self.prefetch(&list, true);
     }
 
-    /// Data disk parts: a request to crosvm. Read-only images: read here.
-    fn prefetch(&self, list: &Path) {
+    /// Data disk parts: a request to crosvm (`background`: only while Android
+    /// does not read from the disk itself, crosvm patch 0019). Read-only
+    /// images: read here, in the background only after a pause.
+    fn prefetch(&self, list: &Path, background: bool) {
         let Some(list) = fs::read_to_string(list).ok().and_then(|t| parse(&t)) else { return };
         let control = self.vm_dir.join(CONTROL_DIR);
         let mut host_reads = Vec::new();
         for (name, ranges) in list.files {
             if self.vm_dir.join(&name).is_file() {
                 let text: String = ranges.iter().map(|(o, l)| format!("{o} {l}\n")).collect();
-                let tmp = control.join(format!("{name}.prefetch.tmp"));
+                let request = if background { format!("{name}.prefetch-idle") } else { format!("{name}.prefetch") };
+                let tmp = control.join(format!("{request}.tmp"));
                 if fs::write(&tmp, text).is_ok() {
-                    let _ = fs::rename(&tmp, control.join(format!("{name}.prefetch")));
+                    let _ = fs::rename(&tmp, control.join(request));
                 }
             } else if self.image_dir.join(&name).is_file() {
                 host_reads.push((self.image_dir.join(&name), ranges));
@@ -582,7 +587,7 @@ mod tests {
         assert_eq!(list.files[0].0, "userdata.img", "first touched first");
         assert_eq!(list.files[1], ("system.img".to_owned(), vec![(0, 12288)]));
 
-        let report = start(Mode::Wait, Arc::default(), &vm, &image, &[], || {});
+        let report = start(Mode::Wait, Arc::default(), &vm, &image, &[]);
         let report = report.lock().unwrap().clone();
         assert!(report.done);
         assert_eq!(report.bytes, 512 + 12288);

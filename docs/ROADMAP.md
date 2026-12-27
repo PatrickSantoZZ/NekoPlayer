@@ -161,13 +161,12 @@ Quick start through snapshots is not planned: too much work for what it saves.
 
 ## Open on Windows (after 0.1.5)
 
-- "System isn't responding" while booting, on PCs with many old crash reports:
-  Android's tombstone collection reads them on its main thread, which takes
-  long on a hard disk. NekoPlayer should notice large old reports and let
-  Android replace them with small ones, without root.
-- Three background "failed to complete startup" reports on every boot (Play
-  services, keyboard, restore; no dialog), caused by the boot's disk reads on a
-  hard disk.
+- "System isn't responding" while booting, on PCs with many old crash reports
+  ✅ (0.1.6): NekoPlayer lets Android replace large crash reports with small
+  ones after the boot, so the next boot is fast again.
+- "Failed to complete startup" reports after every boot ✅ (0.1.6): the game
+  played last is read ahead in the background now, only while Android does not
+  read from the disk itself.
 - Nyanslator on Intel processors (only tested on AMD so far).
 
 ## Multi-instance (later)

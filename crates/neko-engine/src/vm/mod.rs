@@ -368,12 +368,9 @@ impl Vm {
         let trace = readahead::prepare_trace(&dir)?;
         let control = readahead::prepare_control(&dir)?;
         let readahead_mode = readahead::Mode::from_env();
-        // After the boot read-ahead, the game played last (likely started next).
+        // The game played last is read ahead after the boot (see `LAST_APP_DELAY`).
         let apps = readahead::AppReadahead::new(&dir, &image, Instant::now());
-        let next = apps.clone();
-        let readahead = readahead::start(readahead_mode, apps.held(), &dir, &image, &programs_to_read(&exe, &emulator, &image), move || {
-            next.prefetch_last()
-        });
+        let readahead = readahead::start(readahead_mode, apps.held(), &dir, &image, &programs_to_read(&exe, &emulator, &image));
 
         let mut command = Command::new(&exe);
         // crosvm records every disk read of this start (boot and app read-ahead
@@ -609,11 +606,21 @@ impl Vm {
                     Err(e) => text.push_str(&format!("\nswitching apps off failed: {e}")),
                 }
             }
+            timing.finish(ready);
+            let last = apps.clone();
+            let _ = thread::Builder::new().name("neko-last-app".into()).spawn(move || {
+                thread::sleep(LAST_APP_DELAY);
+                last.prefetch_last();
+            });
+            watch_app_starts(link.another(), apps);
+            thread::sleep(TOMBSTONES_DELAY);
+            text.push_str(&match replace_big_tombstones(&link) {
+                Ok(done) => format!("\n{done}"),
+                Err(e) => format!("\nchecking crash reports failed: {e}"),
+            });
             if verbose {
                 let _ = fs::write(log, text);
             }
-            timing.finish(ready);
-            watch_app_starts(link.another(), apps);
             trim_regularly(&link);
         });
     }
@@ -853,6 +860,51 @@ impl BootReport {
 /// Android trims only in its daily idle maintenance; so NekoPlayer asks for a
 /// trim a little after the boot and then regularly. Ext4 remembers what it has
 /// trimmed, so repeated runs are cheap. Ends once Android is gone.
+/// How long after Android is ready the game played last is read ahead, in the
+/// background (crosvm reads only while Android does not read from the disk
+/// itself, patch 0019). Right after the boot Android starts Play services, the
+/// keyboard, the Play Store, Chrome and more, which Android gives 15 s each;
+/// reading a game's 1.5 GB of data at full speed beside them made them miss it
+/// on a hard disk ("failed to complete startup" on every boot; none without
+/// the read-ahead and none with it in the background, 2026-12-27). A game
+/// started meanwhile is read ahead at full speed at its start.
+const LAST_APP_DELAY: Duration = Duration::from_secs(20);
+
+/// Crash reports ("tombstones") in Android's /data/tombstones above this,
+/// together, are replaced by small ones (see [`replace_big_tombstones`]).
+const TOMBSTONES_TOO_BIG: u64 = 4 << 20;
+/// Waits after the boot before replacing them, so the boot and a game start
+/// come first.
+const TOMBSTONES_DELAY: Duration = Duration::from_secs(60);
+
+/// Sizes of the crash reports in `ls -l /data/tombstones` output.
+fn tombstone_sizes(listing: &str) -> Vec<u64> {
+    listing
+        .lines()
+        .filter(|l| l.starts_with('-') && l.contains("tombstone_"))
+        .filter_map(|l| l.split_whitespace().nth(4)?.parse().ok())
+        .collect()
+}
+
+/// Large crash reports make Android's boot report "System isn't responding":
+/// its tombstone manager reads all of them (up to 32) on system_server's main
+/// thread while booting, which takes too long on a hard disk. Android keeps
+/// only the newest 32 and NekoPlayer cannot delete them without root, so it
+/// lets a throwaway shell crash that many times: each crash leaves a small
+/// report (about 40 KB) and pushes out the oldest. The next boot is fast again.
+/// Returns what was done, for the setup log.
+fn replace_big_tombstones(link: &AdbdLink) -> io::Result<String> {
+    let listing = setup_shell(link, "ls -l /data/tombstones")?;
+    let total: u64 = tombstone_sizes(&listing).iter().sum();
+    if total <= TOMBSTONES_TOO_BIG {
+        return Ok(format!("crash reports {} KB", total >> 10));
+    }
+    let keep: u32 = setup_shell(link, "getprop tombstoned.max_tombstone_count")?.trim().parse().unwrap_or(32);
+    setup_shell(link, &format!("for i in $(seq 1 {}); do sh -c 'kill -SEGV $$' 2>/dev/null; done", keep + 2))?;
+    let after: u64 = tombstone_sizes(&setup_shell(link, "ls -l /data/tombstones")?).iter().sum();
+    Ok(format!("crash reports {} KB replaced by small ones ({} KB)", total >> 10, after >> 10))
+}
+
 fn trim_regularly(link: &AdbdLink) {
     thread::sleep(TRIM_FIRST);
     while link.with(|a| a.shell("sm fstrim")).is_ok() {
@@ -1190,6 +1242,16 @@ mod tests {
         let google = AndroidSpec { arm_translation: ArmTranslation::Google, ..AndroidSpec::default() };
         assert_eq!(nyanslator_dir(&layout, &google, &root), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adds_up_crash_report_sizes() {
+        let listing = "total 1788\n\
+            -rw-rw-r-- 1 tombstoned system  30923 2026-12-27 10:48 tombstone_00\n\
+            -rw-rw-r-- 1 tombstoned system  12891 2026-12-27 10:48 tombstone_00.pb\n\
+            drwxr-xr-x 2 root root 4096 2026-12-27 10:48 other\n";
+        assert_eq!(tombstone_sizes(listing), vec![30923, 12891]);
+        assert!(tombstone_sizes("ls: /data/tombstones: Permission denied").is_empty());
     }
 
     #[test]
