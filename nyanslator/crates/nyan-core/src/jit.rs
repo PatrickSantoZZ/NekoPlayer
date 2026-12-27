@@ -1751,6 +1751,7 @@ fn neon(w: u32) -> Option<Neon> {
                     NeonOp::CmpZero { kind, size }
                 }
                 (0b11111, true) if size >= 2 && (size == 2 || q) => NeonOp::FpUnary { round: None, dbl: size == 3 },
+                (0b11000, true) if size < 2 && (size == 0 || q) => NeonOp::FrintaV { dbl: size == 1 },
                 (0b11000 | 0b11001, _) if (size & 1 == 0 || q) => {
                     let hi = size >> 1 == 1;
                     let round = match ((w >> 12) & 31, u, hi) {
@@ -1766,7 +1767,6 @@ fn neon(w: u32) -> Option<Neon> {
                 (0b00101, false) if size == 0 => NeonOp::Cnt,
                 (0b00101, true) if size == 1 => NeonOp::RbitB,
                 (0b00010 | 0b00110, unsigned) if size < 3 => NeonOp::AddLp { signed: !unsigned, acc: (w >> 14) & 1 == 1, size },
-                (0b11000, true) if size < 2 && (size == 0 || q) => NeonOp::FrintaV { dbl: size == 1 },
                 (0b10100, false) if size < 2 => NeonOp::QXtn { kind: 0, size }, // sqxtn
                 (0b10100, true) if size < 2 => NeonOp::QXtn { kind: 1, size },  // uqxtn
                 (0b10010, true) if size < 2 => NeonOp::QXtn { kind: 2, size },  // sqxtun
