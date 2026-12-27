@@ -156,6 +156,63 @@ static K: Consts = {
     Consts(t)
 };
 
+/// pshufb masks for LD3 of 8- or 16-bit lanes: [variant][register j][block b]
+/// with variant = size * 2 + q; lanes of other blocks (and the upper half
+/// of 64-bit forms) select zero.
+#[repr(C, align(16))]
+struct Masks3([[[[u8; 16]; 3]; 3]; 4]);
+static LD3_MASKS: Masks3 = {
+    let mut t = [[[[0x80u8; 16]; 3]; 3]; 4];
+    let mut v = 0;
+    while v < 4 {
+        let (ls, q) = (1usize << (v / 2), v % 2 == 1);
+        let mut j = 0;
+        while j < 3 {
+            let mut b = 0;
+            while b < 3 {
+                let mut d = 0;
+                while d < if q { 16 } else { 8 } {
+                    let (i, k) = (d / ls, d % ls);
+                    let off = (3 * i + j) * ls + k;
+                    if off / 16 == b {
+                        t[v][j][b][d] = (off % 16) as u8;
+                    }
+                    d += 1;
+                }
+                b += 1;
+            }
+            j += 1;
+        }
+        v += 1;
+    }
+    Masks3(t)
+};
+/// The same for ST3: [variant][block b][register j].
+static ST3_MASKS: Masks3 = {
+    let mut t = [[[[0x80u8; 16]; 3]; 3]; 4];
+    let mut v = 0;
+    while v < 4 {
+        let (ls, q) = (1usize << (v / 2), v % 2 == 1);
+        let total = if q { 48 } else { 24 };
+        let mut b = 0;
+        while b < 3 {
+            let mut d = 0;
+            while d < 16 {
+                let off = 16 * b + d;
+                if off < total {
+                    let (pos, k) = (off / ls, off % ls);
+                    let (i, j) = (pos / 3, pos % 3);
+                    t[v][b][j][d] = (i * ls + k) as u8;
+                }
+                d += 1;
+            }
+            b += 1;
+        }
+        v += 1;
+    }
+    Masks3(t)
+};
+
 /// Whether the host has F16C (half-precision conversions).
 fn have_f16c() -> bool {
     use std::sync::OnceLock;
@@ -1182,6 +1239,7 @@ fn each_reg(insn: &Insn, f: &mut impl FnMut(Reg, bool)) {
                     NeonOp::Ld1 { post, .. }
                     | NeonOp::LdStN { post, .. }
                     | NeonOp::LdSt3 { post, .. }
+                    | NeonOp::LdSt3Small { post, .. }
                     | NeonOp::LdSt1Lane { post, .. }
                     | NeonOp::Ld1R { post, .. },
                 rn,
@@ -1374,6 +1432,14 @@ enum NeonOp {
     Shrn { es: u8, sh: u8, round: bool },
     /// LD3 / ST3 of 32-bit lanes.
     LdSt3 { load: bool, post: bool },
+    /// LD3 / ST3 of 8- or 16-bit lanes (pshufb per block).
+    LdSt3Small { load: bool, post: bool, size: u8 },
+    /// SQXTN / UQXTN / SQXTUN (2) from 16- or 32-bit lanes (`kind` 0, 1, 2).
+    QXtn { kind: u8, size: u8 },
+    /// MUL / MLA / MLS by element, 16- or 32-bit lanes (`acc` 0, 1 add, 2 sub).
+    MulElem { acc: u8, size: u8, index: u8 },
+    /// FMLA / FMLS (scalar, by element).
+    ScalarFmaElem { sub: bool, dbl: bool, index: u8 },
 }
 
 /// LDXR / STXR and BFI / BFXIL in native code (developer switch
@@ -1569,6 +1635,23 @@ fn neon(w: u32) -> Option<Neon> {
                 NeonOp::IntBin { ops }
             }
         }
+        Group::Indexed if (w >> 23) & 1 == 0 => {
+            // Integer by element: MUL (U0 1000), MLA (U1 0000), MLS (U1 0100).
+            let size = ((w >> 22) & 3) as u8;
+            let acc = match ((w >> 12) & 15, u) {
+                (0b1000, false) => 0,
+                (0b0000, true) => 1,
+                (0b0100, true) => 2,
+                _ => return None,
+            };
+            let (h, l, m) = (bit(11) as u8, bit(21) as u8, bit(20) as u8);
+            let (index, rm) = match size {
+                1 => (h << 2 | l << 1 | m, ((w >> 16) & 15) as u8),
+                2 => (h << 1 | l, rm),
+                _ => return None,
+            };
+            return Some(Neon { op: NeonOp::MulElem { acc, size, index }, q, rd, rn, rm });
+        }
         Group::Indexed => {
             // FP by element: size 1x, opcode 0001 fmla, 0101 fmls, 1001 fmul (U0).
             if u || !fp_ok || (w >> 23) & 1 == 0 {
@@ -1641,6 +1724,10 @@ fn neon(w: u32) -> Option<Neon> {
                     NeonOp::FpUnary { round: Some(round), dbl: size & 1 == 1 }
                 }
                 (0b00101, false) if size == 0 => NeonOp::Cnt,
+                (0b10100, false) if size < 2 => NeonOp::QXtn { kind: 0, size }, // sqxtn
+                (0b10100, true) if size < 2 => NeonOp::QXtn { kind: 1, size },  // uqxtn
+                (0b10010, true) if size < 2 => NeonOp::QXtn { kind: 2, size },  // sqxtun
+                (0b10011, true) if size < 3 => NeonOp::Shll { signed: false, es: 8 << size, sh: 8 << size }, // SHLL
                 (0b00000, false) if size == 0 => NeonOp::Shuffle { row: K_REV64B },
                 (0b00000, true) if size == 0 => NeonOp::Shuffle { row: K_REV32B },
                 (0b00000, true) if size == 1 => NeonOp::Rev32H,
@@ -1670,7 +1757,8 @@ fn neon(w: u32) -> Option<Neon> {
             NeonOp::ScalarDup { size: size as u8, index: (imm5 >> (size + 1)) as u8 }
         }
         Group::ScalarIndexed => {
-            if u || (w >> 23) & 1 == 0 || (w >> 12) & 15 != 0b1001 {
+            let op = (w >> 12) & 15;
+            if u || (w >> 23) & 1 == 0 || !matches!(op, 0b1001 | 0b0001 | 0b0101) {
                 return None;
             }
             let dbl = bit(22);
@@ -1678,7 +1766,12 @@ fn neon(w: u32) -> Option<Neon> {
             if dbl && l == 1 {
                 return None;
             }
-            NeonOp::ScalarMulElem { dbl, index: if dbl { h } else { h << 1 | l } }
+            let index = if dbl { h } else { h << 1 | l };
+            match op {
+                0b1001 => NeonOp::ScalarMulElem { dbl, index },
+                _ if have_fma() => NeonOp::ScalarFmaElem { sub: op == 0b0101, dbl, index },
+                _ => return None,
+            }
         }
         Group::AcrossLanes => {
             let size = ((w >> 22) & 3) as u8;
@@ -1857,6 +1950,9 @@ fn neon(w: u32) -> Option<Neon> {
                 0b0100 if size == 2 => {
                     return Some(Neon { op: NeonOp::LdSt3 { load: bit(22), post }, q, rd, rn, rm });
                 }
+                0b0100 if size < 2 => {
+                    return Some(Neon { op: NeonOp::LdSt3Small { load: bit(22), post, size }, q, rd, rn, rm });
+                }
                 _ => return None, // LD3 / ST3, other LD4 / ST4: interpreter
             };
             NeonOp::Ld1 { count, load: bit(22), post }
@@ -1923,10 +2019,31 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
                 f((n.rd + i) & 31, load);
             }
         }
-        NeonOp::LdSt3 { load, .. } => {
+        NeonOp::LdSt3 { load, .. } | NeonOp::LdSt3Small { load, .. } => {
             for i in 0..3 {
                 f((n.rd + i) & 31, load);
             }
+        }
+        NeonOp::QXtn { .. } => {
+            f(n.rn, false);
+            if n.q {
+                f(n.rd, false);
+            }
+            f(n.rd, true);
+        }
+        NeonOp::MulElem { acc, .. } => {
+            f(n.rn, false);
+            f(n.rm, false);
+            if acc != 0 {
+                f(n.rd, false);
+            }
+            f(n.rd, true);
+        }
+        NeonOp::ScalarFmaElem { .. } => {
+            f(n.rd, false);
+            f(n.rn, false);
+            f(n.rm, false);
+            f(n.rd, true);
         }
         NeonOp::Widen { op, .. } => {
             f(n.rn, false);
@@ -2426,7 +2543,8 @@ fn insn_class(insn: &Insn) -> Class {
                     | NeonOp::Fcvtn { .. }
                     | NeonOp::FpMinMaxPair { .. }
                     | NeonOp::Fcvtz64 { .. }
-                    | NeonOp::ScalarFcvtz { .. },
+                    | NeonOp::ScalarFcvtz { .. }
+                    | NeonOp::ScalarFmaElem { .. },
                 ..
             }) => Class::Control,
             Some(_) => Class::Plain,
@@ -3545,6 +3663,45 @@ impl Translator {
                     }
                     _ => unreachable!(),
                 });
+            }
+            Insn::Fp1 { dbl, op: Fp1Op::Rint(Round::Away), rd, rn } => {
+                // t = trunc(n); |n - t| >= 0.5: t + copysign(1, n); else
+                // t + copysign(0, n), which keeps t (-0 included). NaNs: interpreter.
+                let (t_slot, one_slot) = (Mem::at(R15, OFF_VTMP), Mem::at(R15, OFF_VTMP + 16));
+                let (abs, half, one, sign) = if dbl {
+                    (0x7fff_ffff_ffff_ffffu64, 0x3fe0_0000_0000_0000u64, 0x3ff0_0000_0000_0000u64, 1u64 << 63)
+                } else {
+                    (0x7fff_ffff, 0x3f00_0000, 0x3f80_0000, 1 << 31)
+                };
+                let n = self.vsrc(rn, 0);
+                self.a.ucomis(dbl, n, n);
+                let nan = self.a.jcc(Cc::P);
+                self.a.round_s(dbl, 1, n, 3); // trunc
+                self.a.movups_store(t_slot, 1);
+                self.vreg_into(rn, 0);
+                self.a.sse_scalar(0x5c, dbl, 0, 1); // d = n - t (exact)
+                self.a.mov_ri(Rax, abs);
+                self.a.movd_to_xmm(true, 1, Rax);
+                self.a.sse(None, &[0x54], 0, 1); // andps: |d|
+                self.a.mov_ri(Rax, half);
+                self.a.movd_to_xmm(true, 1, Rax);
+                self.a.sse_imm(Some(if dbl { 0xf2 } else { 0xf3 }), &[0xc2], 0, 1, 5); // cmpnlt: |d| >= 0.5
+                self.a.mov_ri(Rax, one);
+                self.a.movd_to_xmm(true, 1, Rax);
+                self.a.sse(None, &[0x54], 0, 1); // 1.0 or 0
+                self.a.movups_store(one_slot, 0);
+                self.vreg_into(rn, 0);
+                self.a.mov_ri(Rax, sign);
+                self.a.movd_to_xmm(true, 1, Rax);
+                self.a.sse(None, &[0x54], 0, 1); // the sign of n
+                self.a.sse_mem(None, &[0x56], 0, one_slot); // orps: +/-1 or +/-0
+                self.a.movups_load(1, t_slot);
+                self.a.sse_scalar(0x58, dbl, 0, 1);
+                self.vst_scalar(rd, 0, dbl);
+                let done = self.a.jmp();
+                self.a.bind(nan);
+                self.call_helper(pc, word);
+                self.a.bind(done);
             }
             Insn::Fp1 { dbl, op: op @ (Fp1Op::Sqrt | Fp1Op::Rint(_)), rd, rn } => {
                 let n = self.vsrc(rn, 0);
@@ -4985,6 +5142,94 @@ impl Translator {
                     finish(self, false, n.rd);
                 }
             }
+            NeonOp::QXtn { kind, size } => {
+                // Saturating narrow to lanes of 8 << size bits.
+                self.vreg_into(n.rn, 0);
+                match (kind, size) {
+                    (0, 0) => self.a.sse(Some(0x66), &[0x63], 0, 0), // packsswb
+                    (0, _) => self.a.sse(Some(0x66), &[0x6b], 0, 0), // packssdw
+                    (2, 0) => self.a.sse(Some(0x66), &[0x67], 0, 0), // packuswb
+                    (2, _) => self.a.sse(Some(0x66), &[0x38, 0x2b], 0, 0), // packusdw
+                    (_, s) => {
+                        // UQXTN: unsigned min first, then an exact pack.
+                        let (bound, min_op, pack): (u64, &[u8], &[u8]) = if s == 0 {
+                            (0x00ff_00ff_00ff_00ff, &[0x38, 0x3a], &[0x67]) // pminuw, packuswb
+                        } else {
+                            (0x0000_ffff_0000_ffff, &[0x38, 0x3b], &[0x38, 0x2b]) // pminud, packusdw
+                        };
+                        self.a.mov_ri(Rax, bound);
+                        self.a.movd_to_xmm(true, 1, Rax);
+                        self.a.punpcklqdq(1, 1);
+                        self.a.sse(Some(0x66), min_op, 0, 1);
+                        self.a.sse(Some(0x66), pack, 0, 0);
+                    }
+                }
+                if n.q {
+                    let tmp = Mem::at(R15, OFF_VTMP);
+                    self.a.movups_store(tmp, 0);
+                    self.vreg_into(n.rd, 0);
+                    self.a.sse_mem(Some(0x66), &[0x6c], 0, tmp); // punpcklqdq
+                    self.vst_full(n.rd, 0);
+                } else {
+                    finish(self, false, n.rd);
+                }
+            }
+            NeonOp::MulElem { acc, size, index } => {
+                // The element in every lane of xmm1.
+                self.vreg_into(n.rm, 1);
+                if size == 2 {
+                    self.a.sse_imm(Some(0x66), &[0x70], 1, 1, index * 0x55); // pshufd
+                } else {
+                    let b = 2 * index as u64;
+                    self.a.mov_ri(Rax, (b | (b + 1) << 8) * 0x0001_0001);
+                    self.a.movd_to_xmm(false, 0, Rax);
+                    self.a.sse_imm(Some(0x66), &[0x70], 0, 0, 0); // pshufd
+                    self.a.sse(Some(0x66), &[0x38, 0x00], 1, 0); // pshufb
+                }
+                self.vreg_into(n.rn, 0);
+                if size == 2 {
+                    self.a.sse(Some(0x66), &[0x38, 0x40], 0, 1); // pmulld
+                } else {
+                    self.a.sse(Some(0x66), &[0xd5], 0, 1); // pmullw
+                }
+                if acc != 0 {
+                    let tmp = Mem::at(R15, OFF_VTMP);
+                    self.a.movups_store(tmp, 0);
+                    self.vreg_into(n.rd, 0);
+                    let op = match (acc, size) {
+                        (1, 1) => 0xfd,
+                        (1, _) => 0xfe,
+                        (_, 1) => 0xf9,
+                        _ => 0xfa,
+                    };
+                    self.a.sse_mem(Some(0x66), &[op], 0, tmp);
+                }
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::ScalarFmaElem { sub, dbl, index } => {
+                // rd = rd +/- rn * rm[index] (scalar), fused; upper bits zero.
+                self.vreg_into(n.rm, 1);
+                self.broadcast(dbl, 1, index);
+                self.vreg_into(n.rd, 0);
+                match self.vcache[n.rn as usize] {
+                    Some(x) => self.a.vfma231(if sub { 0xbd } else { 0xb9 }, dbl, 0, x, 1),
+                    None => {
+                        let tmp = Mem::at(R15, OFF_VTMP);
+                        self.a.movups_store(tmp, 1);
+                        self.vreg_into(n.rn, 1);
+                        self.a.vfma231_mem(if sub { 0xbd } else { 0xb9 }, dbl, 0, 1, R15, OFF_VTMP);
+                        let _ = tmp;
+                    }
+                }
+                if dbl {
+                    self.a.movq_xx(0, 0);
+                } else {
+                    self.a.movss_zero_upper(0, 0);
+                }
+                // A NaN result: interpreter (A64's NaN rules for fused ops).
+                self.a.ucomis(dbl, 0, 0);
+                self.with_slow_path(Cc::P, pc, word, |t| t.vst_full(n.rd, 0));
+            }
             NeonOp::Widen { op, signed, size } => {
                 const ADD: [u8; 4] = [0xfc, 0xfd, 0xfe, 0xd4];
                 const SUB: [u8; 4] = [0xf8, 0xf9, 0xfa, 0xfb];
@@ -5470,6 +5715,58 @@ impl Translator {
                 self.emit_ldst_n(n, regs, load, size, m);
                 if post {
                     self.post_multi(base, m, n.rm, total);
+                }
+            }
+            NeonOp::LdSt3Small { load, post, size } => {
+                let base = if n.rn == 31 { Reg::Sp } else { Reg::X(n.rn) };
+                let (m, _) = self.address(base, Addr::Offset(0));
+                let variant = size as usize * 2 + n.q as usize;
+                let slot = |i: u8| Mem::at(R15, OFF_VTMP + 16 * i as i32);
+                let at = |i: u8| Mem { disp: m.disp + 16 * i as i32, ..m };
+                let blocks = if n.q { 3 } else { 2 };
+                if load {
+                    for b in 0..blocks {
+                        if n.q || b == 0 {
+                            self.a.movups_load(0, at(b));
+                        } else {
+                            self.a.load_xmm(true, 0, at(b)); // the last 8 bytes
+                        }
+                        self.a.movups_store(slot(b), 0);
+                    }
+                    self.a.mov_ri(Rax, LD3_MASKS.0.as_ptr() as u64);
+                    for j in 0..3u8 {
+                        self.a.sse(Some(0x66), &[0xef], 0, 0);
+                        for b in 0..blocks {
+                            self.a.movups_load(1, slot(b));
+                            let mask = 16 * (variant * 9 + j as usize * 3 + b as usize);
+                            self.a.sse_mem(Some(0x66), &[0x38, 0x00], 1, Mem::at(Rax, mask as i32));
+                            self.a.sse(Some(0x66), &[0xeb], 0, 1);
+                        }
+                        self.vst_full((n.rd + j) & 31, 0);
+                    }
+                } else {
+                    for j in 0..3u8 {
+                        self.vreg_into((n.rd + j) & 31, 0);
+                        self.a.movups_store(slot(j), 0);
+                    }
+                    self.a.mov_ri(Rax, ST3_MASKS.0.as_ptr() as u64);
+                    for b in 0..blocks {
+                        self.a.sse(Some(0x66), &[0xef], 0, 0);
+                        for j in 0..3u8 {
+                            self.a.movups_load(1, slot(j));
+                            let mask = 16 * (variant * 9 + b as usize * 3 + j as usize);
+                            self.a.sse_mem(Some(0x66), &[0x38, 0x00], 1, Mem::at(Rax, mask as i32));
+                            self.a.sse(Some(0x66), &[0xeb], 0, 1);
+                        }
+                        if n.q || b == 0 {
+                            self.a.movups_store(at(b), 0);
+                        } else {
+                            self.a.store_xmm(true, at(b), 0);
+                        }
+                    }
+                }
+                if post {
+                    self.post_multi(base, m, n.rm, if n.q { 48 } else { 24 });
                 }
             }
             NeonOp::LdSt3 { load, post } => {
@@ -6135,6 +6432,85 @@ impl Translator {
                 self.a.store(3, R15, OFF_EXCL_SIZE, Rax);
                 self.st(rs, Rcx, false);
             }
+            Insn::Cas { size, rs, rt, rn } if native_atomics() => {
+                // lock cmpxchg: rs gets the old value either way.
+                let (m, _) = self.address(rn, Addr::Offset(0));
+                self.a.lea_m(true, Rdx, m);
+                self.ld(Rax, rs);
+                self.ld(Rcx, rt);
+                self.a.lock_cmpxchg(size, Mem::at(Rdx, 0), Rcx);
+                match size {
+                    0 | 1 => self.a.movzx(size, Rax, Rax),
+                    2 => self.a.mov_rr(false, Rax, Rax),
+                    _ => {}
+                }
+                self.st(rs, Rax, true);
+            }
+            Insn::Atomic { size, op, rs, rt, rn } if native_atomics() => {
+                // SWP: xchg; LDADD: lock xadd; the others a cmpxchg loop.
+                // rt gets the old value, zero-extended.
+                let (m, _) = self.address(rn, Addr::Offset(0));
+                self.a.lea_m(true, Rdx, m);
+                let at = Mem::at(Rdx, 0);
+                let zext = |t: &mut Self, r: R| match size {
+                    0 | 1 => t.a.movzx(size, r, r),
+                    2 => t.a.mov_rr(false, r, r),
+                    _ => {}
+                };
+                match op {
+                    AtomicOp::Swp | AtomicOp::Add => {
+                        self.ld(Rcx, rs);
+                        if op == AtomicOp::Swp {
+                            self.a.xchg_m(size, at, Rcx);
+                        } else {
+                            self.a.lock_xadd(size, at, Rcx);
+                        }
+                        zext(self, Rcx);
+                        self.st(rt, Rcx, true);
+                    }
+                    _ => {
+                        let signed = matches!(op, AtomicOp::Smax | AtomicOp::Smin);
+                        let v = Mem::at(R15, OFF_VTMP);
+                        self.ld(Rcx, rs);
+                        match op {
+                            AtomicOp::Clr => self.a.f7(2, true, Rcx), // not
+                            AtomicOp::Smax | AtomicOp::Smin if size < 3 => self.a.movsx(size, true, Rcx, Rcx),
+                            AtomicOp::Umax | AtomicOp::Umin => zext(self, Rcx),
+                            _ => {}
+                        }
+                        self.a.store(3, R15, OFF_VTMP, Rcx);
+                        self.a.load_m(size, Rax, at); // zero-extended
+                        let top = self.a.pos();
+                        if signed && size < 3 {
+                            self.a.movsx(size, true, Rax, Rax);
+                        }
+                        self.a.mov_rr(true, Rcx, Rax);
+                        match op {
+                            AtomicOp::Clr => self.a.alu_rm(Alu::And, true, Rcx, R15, OFF_VTMP),
+                            AtomicOp::Eor => self.a.alu_rm(Alu::Xor, true, Rcx, R15, OFF_VTMP),
+                            AtomicOp::Set => self.a.alu_rm(Alu::Or, true, Rcx, R15, OFF_VTMP),
+                            _ => {
+                                // rcx = v; keep the old value where it wins.
+                                self.a.load(3, Rcx, R15, OFF_VTMP);
+                                self.a.alu_rr(Alu::Cmp, true, Rax, Rcx);
+                                let cc = match op {
+                                    AtomicOp::Smax => Cc::G,
+                                    AtomicOp::Smin => Cc::L,
+                                    AtomicOp::Umax => Cc::A,
+                                    _ => Cc::B,
+                                };
+                                self.a.cmov(cc, true, Rcx, Rax);
+                            }
+                        }
+                        let _ = v;
+                        self.a.lock_cmpxchg(size, at, Rcx);
+                        let again = self.a.jcc(Cc::Ne);
+                        self.a.bind_to(again, top);
+                        zext(self, Rax);
+                        self.st(rt, Rax, true);
+                    }
+                }
+            }
             Insn::AddSubCarry { sf, sub, flags, rd, rn, rm } => {
                 // Flags are current in cpu.nzcv (ADC reads them). SBC is
                 // rn + !rm + C: adc with rm inverted; x86 CF is then A64's C.
@@ -6655,6 +7031,35 @@ mod tests {
     }
 
     #[test]
+    fn lse_atomics() {
+        // str x0, [sp, #-16]!; ldadd x1, x2, [sp]; ldsmax w3, w4, [sp];
+        // ldclr x5, x6, [sp]; swpal x7, x8, [sp]; cas x9, x10, [sp];
+        // ldaddb w11, w12, [sp]; ldr x13, [sp]; add sp, sp, #16
+        let code = [
+            0xf81f_0fe0, 0xf821_03e2, 0xb823_43e4, 0xf825_13e6, 0xf8e7_83e8, 0xc8a9_7fea, 0x382b_03ec, 0xf940_03ed,
+            0x9100_43ff, SVC,
+        ];
+        let args = [
+            0x8000_0000_7fff_fff0,
+            0x10,
+            0,
+            0x8000_0001,
+            0,
+            0xff,
+            0,
+            0x1234_5678_9abc_def0,
+            0,
+            0x1234_5678_9abc_def0,
+            0x5555,
+            0x81,
+        ];
+        let b = both(&code, &args);
+        assert_eq!(b.x[2], 0x8000_0000_7fff_fff0);
+        assert_eq!(b.x[4], 0x8000_0000); // the old low word
+        assert_eq!(b.x[9], 0x1234_5678_9abc_def0); // CAS matched
+    }
+
+    #[test]
     fn loop_and_flags() {
         let code = [0xd280_0001, 0x8b00_0021, 0xf100_0400, 0x54ff_ffc1, 0xaa01_03e0, SVC];
         assert_eq!(both(&code, &[100]).x[0], 5050);
@@ -6841,7 +7246,10 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 53 {
+                    let (fixed, free) = match rnd() % 56 {
+                        55 => (0x0f00_0000, 0x60ff_f7ff), // by element (integer MUL / MLA / MLS ...)
+                        54 => (0x5f80_1000, 0x007f_4bff), // FMLA / FMLS (scalar, by element)
+                        53 => (0x0e21_2800, 0x60c0_f3ff), // two-misc narrow / SHLL (SQXTN, UQXTN, SQXTUN ...)
                         52 => (0x0f00_8400, 0x407f_0bff), // SHRN / RSHRN (2)
                         51 => (0x4ee1_b800, 0x2000_03ff), // FCVTZS / FCVTZU (vector, double)
                         50 => (0x5ea1_b800, 0x2040_03ff), // FCVTZS / FCVTZU (scalar, SIMD register)
@@ -6958,6 +7366,23 @@ mod tests {
                         code.push(ld);
                     }
                     code.push(st);
+                }
+                // Sometimes an LSE atomic (LDADD ... SWP) or CAS at x28.
+                if rnd() % 8 == 0 {
+                    let size = (rnd() % 4) as u32;
+                    let rs = (rnd() % 27) as u32;
+                    let rt = (rnd() % 32) as u32; // 31: the ST... forms
+                    let rt = if rt >= 27 && rt != 31 { rt - 5 } else { rt };
+                    let w = if rnd() % 4 == 0 {
+                        // CAS / CASA / CASL / CASAL
+                        size << 30 | 0x08a0_7c00 | ((rnd() % 2) as u32) << 22 | rs << 16 | ((rnd() % 2) as u32) << 15 | 28 << 5 | rt
+                    } else {
+                        let (o3, opc) = if rnd() % 9 == 0 { (1u32, 0u32) } else { (0, (rnd() % 8) as u32) };
+                        size << 30 | 0x3820_0000 | ((rnd() % 4) as u32) << 22 | rs << 16 | o3 << 15 | opc << 12 | 28 << 5 | rt
+                    };
+                    if matches!(decode(w), Insn::Atomic { .. } | Insn::Cas { .. }) {
+                        code.push(w);
+                    }
                 }
                 // Sometimes LDXP / STXP of 32-bit pairs at x28 (one 8-byte
                 // compare-and-swap; 64-bit pairs need 16-byte alignment, see

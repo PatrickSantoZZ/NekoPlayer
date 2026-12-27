@@ -276,6 +276,28 @@ impl Asm {
         self.modrm_m(src as u8, m);
     }
 
+    /// xchg [m], src (1 << size bytes; implicitly locked).
+    pub fn xchg_m(&mut self, size: u8, m: Mem, src: R) {
+        if size == 1 {
+            self.b(0x66);
+        }
+        self.rex_m(size == 3, Some(src), m, size == 0);
+        self.b(if size == 0 { 0x86 } else { 0x87 });
+        self.modrm_m(src as u8, m);
+    }
+
+    /// lock xadd [m], src (1 << size bytes): src gets the old value.
+    pub fn lock_xadd(&mut self, size: u8, m: Mem, src: R) {
+        self.b(0xf0);
+        if size == 1 {
+            self.b(0x66);
+        }
+        self.rex_m(size == 3, Some(src), m, size == 0);
+        self.b(0x0f);
+        self.b(if size == 0 { 0xc0 } else { 0xc1 });
+        self.modrm_m(src as u8, m);
+    }
+
     /// lock cmpxchg16b [m]: rdx:rax compared, rcx:rbx stored if equal (ZF).
     pub fn lock_cmpxchg16b(&mut self, m: Mem) {
         self.b(0xf0);
