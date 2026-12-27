@@ -177,6 +177,49 @@ impl Android {
         result.map_err(err)
     }
 
+    /// Opens Android's wallpaper choice (pictures, live wallpapers, styles).
+    pub fn choose_wallpaper(&self, title: &str) -> Result<()> {
+        let mut env = self.vm.attach_current_thread().map_err(err)?;
+        let result = (|| -> jni::errors::Result<()> {
+            let action = env.new_string("android.intent.action.SET_WALLPAPER")?;
+            let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
+            let title = env.new_string(title)?;
+            let chooser = env
+                .call_static_method(
+                    "android/content/Intent",
+                    "createChooser",
+                    "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
+                    &[JValue::Object(&intent), JValue::Object(&title)],
+                )?
+                .l()?;
+            env.call_method(&self.activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&chooser)])?;
+            Ok(())
+        })();
+        clear_exception(&mut env);
+        result.map_err(err)
+    }
+
+    /// Lets Android's wallpaper show through the window. NativeActivity makes
+    /// its window opaque (RGB_565) when it starts; its native side can change
+    /// that from any thread. Returns whether it worked.
+    pub fn show_wallpaper(&self) -> bool {
+        unsafe extern "C" {
+            fn ANativeActivity_setWindowFormat(activity: *mut std::ffi::c_void, format: i32);
+        }
+        const WINDOW_FORMAT_RGBA_8888: i32 = 1;
+        let Ok(mut env) = self.vm.attach_current_thread() else { return false };
+        // NativeActivity keeps its native side (an ANativeActivity) in mNativeHandle.
+        let handle = env.get_field(&self.activity, "mNativeHandle", "J").and_then(|v| v.j());
+        clear_exception(&mut env);
+        match handle {
+            Ok(ptr) if ptr != 0 => {
+                unsafe { ANativeActivity_setWindowFormat(ptr as *mut std::ffi::c_void, WINDOW_FORMAT_RGBA_8888) };
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Android's language ("de", "en", ...).
     pub fn language(&self) -> String {
         let Ok(mut env) = self.vm.attach_current_thread() else { return "en".into() };

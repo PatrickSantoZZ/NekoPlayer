@@ -27,8 +27,8 @@ pub const PACKAGE: &str = "com.nekoplayer.launcher";
 /// Its code, as `launcher/` builds it.
 pub const LIBRARY: &str = "libnekolauncher.so";
 /// Raised with every launcher change that should replace the installed one.
-pub const VERSION_CODE: u32 = 2;
-pub const VERSION_NAME: &str = "0.1.1";
+pub const VERSION_CODE: u32 = 3;
+pub const VERSION_NAME: &str = "0.2.0";
 
 /// Makes the signed APK from the launcher's code.
 pub fn build_apk(library: &[u8], key: &RsaPrivateKey) -> io::Result<Vec<u8>> {
@@ -170,8 +170,9 @@ fn manifest_tree() -> Element {
     const VERSION_NAME_ATTR: u32 = 0x0101_021c;
     const TARGET_SDK: u32 = 0x0101_0270;
     const EXTRACT_NATIVE_LIBS: u32 = 0x0101_04ea;
-    // android.R.style.Theme_NoTitleBar
-    const THEME_NO_TITLE_BAR: u32 = 0x0103_0006;
+    // android.R.style.Theme_Wallpaper_NoTitleBar: Android's wallpaper behind
+    // the window (id read from the image's framework-res.apk).
+    const THEME_WALLPAPER: u32 = 0x0103_005f;
     // orientation, keyboardHidden, keyboard, navigation, screenLayout, uiMode,
     // screenSize, smallestScreenSize, density: the activity handles them itself.
     const ALL_CONFIG_CHANGES: u32 = 0x1ff0;
@@ -214,7 +215,7 @@ fn manifest_tree() -> Element {
                 vec![el(
                     "activity",
                     vec![
-                        a("theme", THEME, Reference(THEME_NO_TITLE_BAR)),
+                        a("theme", THEME, Reference(THEME_WALLPAPER)),
                         a("name", NAME, Str("android.app.NativeActivity")),
                         a("exported", EXPORTED, Bool(true)),
                         a("clearTaskOnLaunch", CLEAR_TASK_ON_LAUNCH, Bool(true)),

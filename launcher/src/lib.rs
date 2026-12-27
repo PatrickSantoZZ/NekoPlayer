@@ -8,6 +8,12 @@
 #[cfg(target_os = "android")]
 mod android;
 
+/// The NekoPlayer kitty, shared with the player (vector shapes, no images).
+#[cfg(target_os = "android")]
+#[path = "../../crates/neko-player/src/kitty.rs"]
+#[allow(dead_code)]
+mod kitty;
+
 #[cfg(target_os = "android")]
 pub use launcher::android_main;
 
@@ -25,7 +31,8 @@ mod launcher {
 
     use crate::android::{Android, App, Icon};
 
-    const BACKGROUND: Color32 = Color32::from_rgb(14, 12, 20);
+    /// Laid over Android's wallpaper, so text stays readable on any picture.
+    const SHADE: Color32 = Color32::from_rgba_premultiplied(6, 5, 9, 105);
     const TILE: Color32 = Color32::from_rgb(26, 23, 36);
     const ACCENT: Color32 = Color32::from_rgb(255, 122, 190);
     const DIM: Color32 = Color32::from_rgb(170, 165, 185);
@@ -45,7 +52,14 @@ mod launcher {
             Ok(a) => Arc::new(a),
             Err(_) => return,
         };
-        let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
+        android.show_wallpaper();
+        // A transparent window: Android's wallpaper shows behind it (theme
+        // Theme.Wallpaper.NoTitleBar in the manifest).
+        let options = eframe::NativeOptions {
+            android_app: Some(app),
+            viewport: egui::ViewportBuilder::default().with_transparent(true),
+            ..Default::default()
+        };
         let _ = eframe::run_native(
             "NekoLauncher",
             options,
@@ -63,6 +77,7 @@ mod launcher {
     }
 
     struct Texts {
+        wallpaper: &'static str,
         search: &'static str,
         recent: &'static str,
         all: &'static str,
@@ -93,8 +108,8 @@ mod launcher {
             cc.egui_ctx.set_pixels_per_point(pixels_per_point);
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             let texts = match android.language().as_str() {
-                "de" => Texts { search: "Apps durchsuchen…", recent: "Zuletzt", all: "Alle Apps", empty: "Keine App gefunden." },
-                _ => Texts { search: "Search apps…", recent: "Recent", all: "All apps", empty: "No app found." },
+                "de" => Texts { wallpaper: "Hintergrund ändern", search: "Apps durchsuchen…", recent: "Zuletzt", all: "Alle Apps", empty: "Keine App gefunden." },
+                _ => Texts { wallpaper: "Change wallpaper", search: "Search apps…", recent: "Recent", all: "All apps", empty: "No app found." },
             };
             let recent_file = data_dir.map(|d| d.join("recent.txt"));
             let recent = recent_file
@@ -236,7 +251,7 @@ mod launcher {
 
     impl eframe::App for Launcher {
         fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-            BACKGROUND.to_normalized_gamma_f32()
+            [0.0, 0.0, 0.0, 0.0]
         }
 
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -248,14 +263,21 @@ mod launcher {
             let top = (self.top_inset_px / self.pixels_per_point).max(24.0);
             let mut started = None;
             let margin = egui::Margin { left: 16, right: 16, top: top as i8, bottom: 8 };
-            egui::Frame::new().fill(BACKGROUND).inner_margin(margin).show(ui, |ui| {
+            egui::Frame::new().fill(SHADE).inner_margin(margin).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    crate::kitty::paint(ui, 30.0);
+                    ui.add_space(4.0);
                     ui.label(RichText::new("NekoLauncher").size(20.0).color(ACCENT).strong());
                     ui.add_space(16.0);
-                    let width = ui.available_width().min(360.0);
+                    let width = (ui.available_width() - 190.0).clamp(120.0, 360.0);
                     ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(self.texts.search).desired_width(width));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(self.texts.wallpaper).clicked() {
+                            let _ = self.android.choose_wallpaper(self.texts.wallpaper);
+                        }
+                    });
                 });
                 ui.add_space(10.0);
                 let query = self.search.trim().to_lowercase();
