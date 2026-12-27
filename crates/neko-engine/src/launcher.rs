@@ -27,8 +27,14 @@ pub const PACKAGE: &str = "com.nekoplayer.launcher";
 /// Its code, as `launcher/` builds it.
 pub const LIBRARY: &str = "libnekolauncher.so";
 /// Raised with every launcher change that should replace the installed one.
-pub const VERSION_CODE: u32 = 3;
-pub const VERSION_NAME: &str = "0.2.0";
+pub const VERSION_CODE: u32 = 4;
+pub const VERSION_NAME: &str = "0.2.1";
+
+/// The app icon: the NekoPlayer kitty.
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/branding/nekoplayer-512.png");
+/// Its resource id: package 0x7f, type 1 (drawable), entry 0 (see [`resources`]).
+const ICON_ID: u32 = 0x7f01_0000;
+const ICON_PATH: &str = "res/drawable/icon.png";
 
 /// Makes the signed APK from the launcher's code.
 pub fn build_apk(library: &[u8], key: &RsaPrivateKey) -> io::Result<Vec<u8>> {
@@ -156,6 +162,7 @@ fn manifest_tree() -> Element {
     // android.R.attr ids.
     const THEME: u32 = 0x0101_0000;
     const LABEL: u32 = 0x0101_0001;
+    const ICON: u32 = 0x0101_0002;
     const NAME: u32 = 0x0101_0003;
     const HAS_CODE: u32 = 0x0101_000c;
     const EXPORTED: u32 = 0x0101_0010;
@@ -209,6 +216,7 @@ fn manifest_tree() -> Element {
                 "application",
                 vec![
                     a("label", LABEL, Str("NekoLauncher")),
+                    a("icon", ICON, Reference(ICON_ID)),
                     a("hasCode", HAS_CODE, Bool(false)),
                     a("extractNativeLibs", EXTRACT_NATIVE_LIBS, Bool(true)),
                 ],
@@ -426,11 +434,93 @@ fn zip_apk(manifest: &[u8], library: &[u8]) -> io::Result<Vec<u8>> {
     let deflate = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .last_modified_time(zip::DateTime::default());
+    // Apps targeting Android 11+ must keep resources.arsc stored and 4-byte aligned.
+    let stored = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .with_alignment(4);
     zip.start_file("AndroidManifest.xml", deflate).map_err(io::Error::other)?;
     zip.write_all(manifest)?;
+    zip.start_file("resources.arsc", stored).map_err(io::Error::other)?;
+    zip.write_all(&resources())?;
+    zip.start_file(ICON_PATH, stored).map_err(io::Error::other)?;
+    zip.write_all(ICON_PNG)?;
     zip.start_file(format!("lib/x86_64/{LIBRARY}"), deflate).map_err(io::Error::other)?;
     zip.write_all(library)?;
     Ok(zip.finish().map_err(io::Error::other)?.into_inner())
+}
+
+/// The resource table: one resource, the icon (`@drawable/icon`, a PNG in the
+/// default configuration).
+fn resources() -> Vec<u8> {
+    let mut values = Vec::new();
+    string_pool(&mut values, &[ICON_PATH.to_owned()]);
+
+    // Package header: id, name (UTF-16, 128 units), offsets of the type and
+    // key string pools, last public type and key, type id offset.
+    const PACKAGE_HEADER: usize = 288;
+    let mut type_strings = Vec::new();
+    string_pool(&mut type_strings, &["drawable".to_owned()]);
+    let mut key_strings = Vec::new();
+    string_pool(&mut key_strings, &["icon".to_owned()]);
+    let mut spec = Vec::new();
+    chunk(&mut spec, 0x0202, 16, |b| {
+        b.extend([1, 0]); // type id 1, reserved
+        b.extend(u16le(0)); // types count
+        b.extend(u32le(1)); // entries
+        b.extend(u32le(0)); // configuration changes of entry 0
+    });
+    let mut config = vec![0u8; 64];
+    config[..4].copy_from_slice(&u32le(64));
+    let mut ty = Vec::new();
+    chunk(&mut ty, 0x0201, 20 + 64, |b| {
+        b.extend([1, 0]); // type id 1, flags
+        b.extend(u16le(0));
+        b.extend(u32le(1)); // entries
+        b.extend(u32le(20 + 64 + 4)); // entries start
+        b.extend(&config);
+        b.extend(u32le(0)); // offset of entry 0
+        // entry: size, flags, key 0; value: size, 0, TYPE_STRING, string 0
+        b.extend(u16le(8));
+        b.extend(u16le(0));
+        b.extend(u32le(0));
+        b.extend(u16le(8));
+        b.push(0);
+        b.push(0x03);
+        b.extend(u32le(0));
+    });
+    let mut name = [0u8; 256];
+    for (i, unit) in PACKAGE.encode_utf16().enumerate() {
+        name[2 * i..2 * i + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let type_offset = PACKAGE_HEADER;
+    let key_offset = type_offset + type_strings.len();
+    let mut package = Vec::new();
+    let body_len = type_strings.len() + key_strings.len() + spec.len() + ty.len();
+    package.extend(u16le(0x0200));
+    package.extend(u16le(PACKAGE_HEADER as u16));
+    package.extend(u32le((PACKAGE_HEADER + body_len) as u32));
+    package.extend(u32le(0x7f));
+    package.extend(name);
+    package.extend(u32le(type_offset as u32));
+    package.extend(u32le(1));
+    package.extend(u32le(key_offset as u32));
+    package.extend(u32le(1));
+    package.extend(u32le(0));
+    debug_assert_eq!(package.len(), PACKAGE_HEADER);
+    package.extend(type_strings);
+    package.extend(key_strings);
+    package.extend(spec);
+    package.extend(ty);
+
+    let mut out = Vec::new();
+    out.extend(u16le(0x0002));
+    out.extend(u16le(12));
+    out.extend(u32le((12 + values.len() + package.len()) as u32));
+    out.extend(u32le(1));
+    out.extend(values);
+    out.extend(package);
+    out
 }
 
 /// Where the central directory starts and where the end record is.
