@@ -276,6 +276,15 @@ impl Asm {
         self.modrm_m(src as u8, m);
     }
 
+    /// lock cmpxchg16b [m]: rdx:rax compared, rcx:rbx stored if equal (ZF).
+    pub fn lock_cmpxchg16b(&mut self, m: Mem) {
+        self.b(0xf0);
+        self.rex_m(true, None, m, false);
+        self.b(0x0f);
+        self.b(0xc7);
+        self.modrm_m(1, m);
+    }
+
     /// lea dst, [m] (32-bit result unless `w`). Leaves the flags alone.
     pub fn lea_m(&mut self, w: bool, dst: R, m: Mem) {
         self.rex_m(w, Some(dst), m, false);
@@ -801,6 +810,12 @@ impl Asm {
         self.b(0xc0 | ((d & 7) << 3) | (b & 7));
     }
 
+    /// `vex_rr` followed by an 8-bit immediate.
+    pub fn vex_rr_imm(&mut self, map: u8, pp: u8, w: bool, op: u8, d: u8, a: u8, b: u8, imm: u8) {
+        self.vex_rr(map, pp, w, op, d, a, b);
+        self.b(imm);
+    }
+
     /// The same with `b` in memory at `base + disp` (base not rsp/r12).
     pub fn vex_rm(&mut self, map: u8, pp: u8, w: bool, op: u8, d: u8, a: u8, base: R, disp: i32) {
         let b = base as u8;
@@ -816,6 +831,12 @@ impl Asm {
     /// Any SSE register-memory instruction.
     pub fn sse_mem(&mut self, prefix: Option<u8>, ops: &[u8], reg: u8, m: Mem) {
         self.sse_rm(prefix, false, ops, reg, m);
+    }
+
+    /// The same with an 8-bit immediate (shufps xmm, m128, imm ...).
+    pub fn sse_mem_imm(&mut self, prefix: Option<u8>, ops: &[u8], reg: u8, m: Mem, imm: u8) {
+        self.sse_rm(prefix, false, ops, reg, m);
+        self.b(imm);
     }
 
     /// VEX.128.66.0F38 fused multiply-add family, register form:

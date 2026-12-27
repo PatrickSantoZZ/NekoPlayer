@@ -36,9 +36,10 @@ pub struct Cpu {
     /// Scratch for translated code: x86 flags kept across an instruction that
     /// would destroy them (not architectural state).
     pub flag_save: u64,
-    /// Scratch for translated code: one vector value kept across a few
-    /// instructions (not architectural state).
-    pub vtmp: [u64; 2],
+    /// Scratch for translated code: up to four vector values kept across a
+    /// few instructions (not architectural state). 16-byte aligned (see
+    /// jit.rs): legacy SSE memory operands may use it.
+    pub vtmp: [u64; 8],
     /// For translated code: the host stack pointer at the frame of the
     /// running region entry, and the lowest it may go for native calls
     /// (BL as x86 call, see jit.rs). Not architectural state.

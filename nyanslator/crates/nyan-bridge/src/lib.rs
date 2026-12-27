@@ -107,6 +107,11 @@ extern "C" fn initialize(cbs: *const jni::RuntimeCallbacks, private_dir: *const 
     if prop_value("debug.nyanslator.native_calls").as_deref() == Some("0") {
         unsafe { std::env::set_var("NYAN_NO_NATIVE_CALLS", "1") };
     }
+    // debug.nyanslator.huge=1: 2 MiB pages for translated code (comparison
+    // runs; no gain measured in the emulator).
+    if prop_value("debug.nyanslator.huge").as_deref() == Some("1") {
+        unsafe { std::env::set_var("NYAN_HUGE", "1") };
+    }
     // Host calls straight from translated code; debug.nyanslator.inline_calls=0
     // sends each through the guest loop instead (comparison runs).
     if prop_value("debug.nyanslator.inline_calls").as_deref() != Some("0") {

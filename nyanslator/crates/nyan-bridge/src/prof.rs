@@ -236,4 +236,13 @@ fn report() {
     if !ops.is_empty() {
         log::info(&format!("    futex by operation: {}", ops.join(", ")));
     }
+    if let Ok(m) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+        let keep = ["Rss:", "AnonHugePages:"];
+        let lines: Vec<String> = m
+            .lines()
+            .filter(|l| keep.iter().any(|k| l.starts_with(k)))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        log::info(&format!("  memory: {}", lines.join(", ")));
+    }
 }
