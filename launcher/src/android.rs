@@ -208,16 +208,22 @@ impl Android {
         }
         const WINDOW_FORMAT_RGBA_8888: i32 = 1;
         let Ok(mut env) = self.vm.attach_current_thread() else { return false };
-        // NativeActivity keeps its native side (an ANativeActivity) in mNativeHandle.
-        let handle = env.get_field(&self.activity, "mNativeHandle", "J").and_then(|v| v.j());
-        clear_exception(&mut env);
-        match handle {
-            Ok(ptr) if ptr != 0 => {
-                unsafe { ANativeActivity_setWindowFormat(ptr as *mut std::ffi::c_void, WINDOW_FORMAT_RGBA_8888) };
-                true
+        // NativeActivity keeps its native side (an ANativeActivity) in
+        // mNativeHandle, but only once loading the native code has returned:
+        // this code already runs then, so it waits for the field (up to 3 s).
+        for _ in 0..60 {
+            let handle = env.get_field(&self.activity, "mNativeHandle", "J").and_then(|v| v.j());
+            clear_exception(&mut env);
+            match handle {
+                Ok(ptr) if ptr != 0 => {
+                    unsafe { ANativeActivity_setWindowFormat(ptr as *mut std::ffi::c_void, WINDOW_FORMAT_RGBA_8888) };
+                    return true;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => return false,
             }
-            _ => false,
         }
+        false
     }
 
     /// Android's language ("de", "en", ...).

@@ -52,7 +52,10 @@ mod launcher {
             Ok(a) => Arc::new(a),
             Err(_) => return,
         };
-        android.show_wallpaper();
+        {
+            let android = android.clone();
+            std::thread::spawn(move || android.show_wallpaper());
+        }
         // A transparent window: Android's wallpaper shows behind it (theme
         // Theme.Wallpaper.NoTitleBar in the manifest).
         let options = eframe::NativeOptions {
