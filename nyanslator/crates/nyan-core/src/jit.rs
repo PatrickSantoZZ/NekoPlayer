@@ -896,13 +896,15 @@ impl Jit {
     fn translate(&mut self, start: u64) -> (usize, usize) {
         loop {
             let changes = self.cache.changes.load(Ordering::Acquire);
-            let region = layout(discover(start));
+            let (blocks, inline) = discover(start);
+            let region = layout(blocks, &inline);
             let all: Vec<(u64, u32, Insn)> = region.iter().flat_map(|b| b.iter().copied()).collect();
             let labels: Vec<u64> = region.iter().map(|b| b[0].0).collect();
             let mut t = Translator::new(start, &all, labels);
             t.slot_mask = self.cache.slots - 1;
-            t.clean_in = region.iter().zip(clean_at_starts(&region)).map(|(b, (s, d))| (b[0].0, s, d)).collect();
-            t.dirty_in = region.iter().zip(dirty_at_starts(&region)).map(|(b, (g, v))| (b[0].0, g, v)).collect();
+            t.clean_in = region.iter().zip(clean_at_starts(&region, &inline)).map(|(b, (s, d))| (b[0].0, s, d)).collect();
+            t.dirty_in = region.iter().zip(dirty_at_starts(&region, &inline)).map(|(b, (g, v))| (b[0].0, g, v)).collect();
+            t.inline = inline;
             for b in &region {
                 let (last, rest) = b.split_last().unwrap();
                 if b.len() <= 4
@@ -1034,13 +1036,98 @@ const MAX_REGION: usize = 512;
 /// inside the translated code and keep the guest registers in x86 registers.
 /// The first block starts at `start`; a block ends at a branch, before
 /// another block's start, or at MAX_BLOCK.
-fn discover(start: u64) -> Vec<Vec<(u64, u32, Insn)>> {
-    let mut starts: Vec<u64> = vec![start];
-    let mut blocks: Vec<Vec<(u64, u32, Insn)>> = Vec::new();
-    let mut total = 0;
+/// Small functions translated into their caller's region: a BL to one sets
+/// x30 and jumps on inside the region, and the callee's RETs go to the
+/// instruction after the BL when x30 still holds its address (else a normal
+/// return). The callee's registers then stay in host registers.
+#[derive(Default, Clone, Debug)]
+struct Inline {
+    /// BL at pc -> the callee's start.
+    calls: Vec<(u64, u64)>,
+    /// RET at pc -> the expected return address (also a block of the region).
+    rets: Vec<(u64, u64)>,
+}
+
+impl Inline {
+    fn call(&self, pc: u64) -> Option<u64> {
+        self.calls.iter().find(|c| c.0 == pc).map(|c| c.1)
+    }
+    fn ret(&self, pc: u64) -> Option<u64> {
+        self.rets.iter().find(|r| r.0 == pc).map(|r| r.1)
+    }
+}
+
+/// Inlining of small functions (developer switch NYAN_INLINE=1).
+fn inlining() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NYAN_INLINE").is_some_and(|v| v == "1"))
+}
+
+/// Largest function (instructions reachable by direct branches) inlined.
+const INLINE_MAX: usize = 24;
+
+/// Instructions of the function at `t` reachable by its direct branches,
+/// if at most INLINE_MAX and it returns with RET. Not for functions with an
+/// indirect branch (a PLT stub's BR x17, tail calls): their callee would
+/// return past the inlined call, missing the CPU's return prediction.
+fn callee_size(t: u64) -> Option<usize> {
+    let mut starts = vec![t];
+    let mut seen: Vec<u64> = Vec::new();
+    let mut rets = 0;
     let mut i = 0;
     while i < starts.len() {
         let mut pc = starts[i];
+        loop {
+            if seen.contains(&pc) {
+                break;
+            }
+            seen.push(pc);
+            if seen.len() > INLINE_MAX {
+                return None;
+            }
+            let insn = decode(unsafe { (pc as *const u32).read() });
+            match insn {
+                Insn::BranchReg { rn: Reg::X(30), link: false } => rets += 1,
+                Insn::BranchReg { .. } | Insn::IcInvalidate { .. } | Insn::Undefined(_) => return None,
+                _ => {}
+            }
+            let targets: Vec<u64> = match insn {
+                Insn::B { offset, link: false } => vec![pc.wrapping_add(offset as u64)],
+                Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
+                    vec![pc + 4, pc.wrapping_add(offset as u64)]
+                }
+                _ => vec![],
+            };
+            for x in targets {
+                if x.abs_diff(t) >= 0x1000 {
+                    return None; // a tail call or a far jump
+                }
+                if !starts.contains(&x) {
+                    starts.push(x);
+                }
+            }
+            if ends_block(&insn) {
+                break;
+            }
+            pc += 4;
+        }
+        i += 1;
+    }
+    (rets > 0).then_some(seen.len())
+}
+
+fn discover(start: u64) -> (Vec<Vec<(u64, u32, Insn)>>, Inline) {
+    // (pc, the address branches stay near, return address if inside an
+    // inlined callee).
+    let mut starts: Vec<(u64, u64, Option<u64>)> = vec![(start, start, None)];
+    let has = |starts: &Vec<(u64, u64, Option<u64>)>, pc: u64| starts.iter().any(|s| s.0 == pc);
+    let mut blocks: Vec<Vec<(u64, u32, Insn)>> = Vec::new();
+    let mut inline = Inline::default();
+    let mut total = 0;
+    let mut i = 0;
+    while i < starts.len() {
+        let (mut pc, anchor, ctx) = starts[i];
         let mut block = Vec::new();
         loop {
             let word = unsafe { (pc as *const u32).read() };
@@ -1055,11 +1142,32 @@ fn discover(start: u64) -> Vec<Vec<(u64, u32, Insn)>> {
             };
             for t in targets {
                 // Stay near: far targets are other functions.
-                if total + block.len() < MAX_REGION && t.abs_diff(start) < 0x4000 && !starts.contains(&t) {
-                    starts.push(t);
+                if total + block.len() < MAX_REGION && t.abs_diff(anchor) < 0x4000 && !has(&starts, t) {
+                    starts.push((t, anchor, ctx));
                 }
             }
-            if ends_block(&insn) || block.len() == MAX_BLOCK || starts.contains(&(pc + 4)) {
+            match (insn, ctx) {
+                (Insn::BranchReg { rn: Reg::X(30), link: false }, Some(ret)) => inline.rets.push((pc, ret)),
+                (Insn::B { offset, link: true }, None) if inlining() => {
+                    let t = pc.wrapping_add(offset as u64);
+                    if t != start
+                        && !has(&starts, t)
+                        && inline.calls.iter().all(|c| c.1 != t)
+                        && callee_size(t).is_some_and(|n| total + block.len() + n + 1 < MAX_REGION)
+                    {
+                        if std::env::var_os("NYAN_TRACE_INLINE").is_some() {
+                            eprintln!("nyan: inline call at {pc:#x} to {t:#x}");
+                        }
+                        inline.calls.push((pc, t));
+                        starts.push((t, t, Some(pc + 4)));
+                        if !has(&starts, pc + 4) {
+                            starts.push((pc + 4, anchor, ctx));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if ends_block(&insn) || block.len() == MAX_BLOCK || has(&starts, pc + 4) {
                 break;
             }
             pc += 4;
@@ -1068,16 +1176,33 @@ fn discover(start: u64) -> Vec<Vec<(u64, u32, Insn)>> {
         blocks.push(block);
         i += 1;
     }
-    blocks
+    (blocks, inline)
+}
+
+/// The region-internal ways on from the end of a block (`last` its last
+/// instruction): direct branches, fall-through, inlined calls and returns.
+fn block_targets(pc: u64, insn: Insn, inline: &Inline) -> Vec<u64> {
+    match insn {
+        Insn::B { offset, link: false } => vec![pc.wrapping_add(offset as u64)],
+        Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
+            vec![pc + 4, pc.wrapping_add(offset as u64)]
+        }
+        Insn::B { link: true, .. } => inline.call(pc).into_iter().collect(),
+        Insn::BranchReg { .. } => inline.ret(pc).into_iter().collect(),
+        Insn::Svc { .. } | Insn::IcInvalidate { .. } | Insn::Undefined(_) => vec![],
+        _ => vec![pc + 4],
+    }
 }
 
 /// Orders the blocks so that each block's fall-through successor follows it
 /// directly where possible (that jump then costs nothing). The first block
 /// stays first: it is the region's entry.
-fn layout(blocks: Vec<Vec<(u64, u32, Insn)>>) -> Vec<Vec<(u64, u32, Insn)>> {
+fn layout(blocks: Vec<Vec<(u64, u32, Insn)>>, inline: &Inline) -> Vec<Vec<(u64, u32, Insn)>> {
     let falls_through = |b: &Vec<(u64, u32, Insn)>| {
         let (pc, _, insn) = *b.last().unwrap();
         match insn {
+            Insn::B { link: true, .. } if inline.call(pc).is_some() => inline.call(pc),
+            Insn::BranchReg { .. } if inline.ret(pc).is_some() => inline.ret(pc),
             Insn::B { link: false, .. }
             | Insn::BranchReg { .. }
             | Insn::Svc { .. }
@@ -2390,20 +2515,16 @@ fn clean_after(insn: &Insn, s: &mut u32, d: &mut u32) {
 
 /// The region blocks each block can go on to (by index), as the translator
 /// links them: branch targets and fall-through.
-fn region_succ(region: &[Vec<(u64, u32, Insn)>]) -> Vec<Vec<usize>> {
+fn region_succ(region: &[Vec<(u64, u32, Insn)>], inline: &Inline) -> Vec<Vec<usize>> {
     let index = |pc: u64| region.iter().position(|b| b[0].0 == pc);
     region
         .iter()
         .map(|b| {
             let (pc, _, insn) = *b.last().unwrap();
             let targets: Vec<u64> = match insn {
-                Insn::B { offset, link: false } => vec![pc.wrapping_add(offset as u64)],
-                Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
-                    vec![pc + 4, pc.wrapping_add(offset as u64)]
-                }
-                Insn::BranchReg { .. } | Insn::IcInvalidate { .. } | Insn::Undefined(_) | Insn::B { .. } => vec![],
                 // An inline SVC goes on at the next instruction.
-                _ => vec![pc + 4],
+                Insn::Svc { .. } => vec![pc + 4],
+                _ => block_targets(pc, insn, inline),
             };
             targets.into_iter().filter_map(index).collect()
         })
@@ -2413,8 +2534,8 @@ fn region_succ(region: &[Vec<(u64, u32, Insn)>]) -> Vec<Vec<usize>> {
 /// For each region block: the guest registers (general, vector) that may
 /// hold values not yet in the Cpu when it starts. None at the region entry
 /// (everything was just loaded), then the union over the ways in.
-fn dirty_at_starts(region: &[Vec<(u64, u32, Insn)>]) -> Vec<(u32, u32)> {
-    let succ = region_succ(region);
+fn dirty_at_starts(region: &[Vec<(u64, u32, Insn)>], inline: &Inline) -> Vec<(u32, u32)> {
+    let succ = region_succ(region, inline);
     let writes: Vec<(u32, u32)> = region
         .iter()
         .map(|b| {
@@ -2464,21 +2585,12 @@ fn dirty_at_starts(region: &[Vec<(u64, u32, Insn)>]) -> Vec<(u32, u32)> {
 /// For each region block: which vector registers are known clean (above a
 /// single / above a double) when the block starts, by a fixed point over
 /// the region's internal jumps. The region entry knows nothing.
-fn clean_at_starts(region: &[Vec<(u64, u32, Insn)>]) -> Vec<(u32, u32)> {
+fn clean_at_starts(region: &[Vec<(u64, u32, Insn)>], inline: &Inline) -> Vec<(u32, u32)> {
     let index = |pc: u64| region.iter().position(|b| b[0].0 == pc);
     let mut succ: Vec<Vec<usize>> = Vec::new();
     for b in region {
         let (pc, _, insn) = *b.last().unwrap();
-        let targets: Vec<u64> = match insn {
-            Insn::B { offset, link: false } => vec![pc.wrapping_add(offset as u64)],
-            Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
-                vec![pc + 4, pc.wrapping_add(offset as u64)]
-            }
-            Insn::BranchReg { .. } | Insn::Svc { .. } | Insn::IcInvalidate { .. } | Insn::Undefined(_) | Insn::B { .. } => {
-                vec![]
-            }
-            _ => vec![pc + 4],
-        };
+        let targets = block_targets(pc, insn, inline);
         succ.push(targets.into_iter().filter_map(index).collect());
     }
     let n = region.len();
@@ -2814,6 +2926,8 @@ struct Translator {
     vdirty_now: u32,
     /// The same at each block start: (pc, general, vector).
     dirty_in: Vec<(u64, u32, u32)>,
+    /// Calls inlined into this region (see `discover`).
+    inline: Inline,
 }
 
 /// Out-of-line code of a native call: the way to its target.
@@ -2929,6 +3043,7 @@ impl Translator {
             dirty_now: u32::MAX,
             vdirty_now: u32::MAX,
             dirty_in: Vec::new(),
+            inline: Inline::default(),
         }
     }
 
@@ -7089,6 +7204,17 @@ impl Translator {
                 }
             }
             Insn::Nop | Insn::Prefetch => {}
+            Insn::B { offset, link: true } if self.inline.call(pc).is_some() => {
+                // Inlined: x30 set, on to the callee's code in this region.
+                // Flags do not survive calls (ABI), as for a real call.
+                self.pending = None;
+                self.saved = None;
+                self.replay = None;
+                self.a.mov_ri(Rax, pc + 4);
+                self.st(Reg::X(30), Rax, true);
+                self.exit_last(pc.wrapping_add(offset as u64));
+                return true;
+            }
             Insn::B { offset, link: true } if native_calls() => {
                 // Flags do not survive calls (ABI).
                 self.pending = None;
@@ -7145,6 +7271,19 @@ impl Translator {
             Insn::BranchReg { rn, link } => {
                 // Flags do not survive calls and returns (ABI); BR may need them.
                 let is_ret = !link && rn == Reg::X(30);
+                if let (true, Some(cont)) = (is_ret, self.inline.ret(pc)) {
+                    // The return of an inlined callee: on in this region when
+                    // x30 still holds the call's return address.
+                    self.pending = None;
+                    self.saved = None;
+                    self.replay = None;
+                    let x = self.src(Reg::X(30), Rcx);
+                    self.a.mov_ri(Rax, cont);
+                    self.a.alu_rr(Alu::Cmp, true, x, Rax);
+                    let other = self.a.jcc(Cc::Ne);
+                    self.exit_to(cont);
+                    self.a.bind(other);
+                }
                 if link || is_ret {
                     self.pending = None;
                     self.saved = None;
@@ -7293,6 +7432,50 @@ mod tests {
         }
         assert_eq!((b.x[3], b.x[6], b.x[7]), (0, 0, 1));
         assert_eq!(mb.0[..2], [0x1111_2222_3333_4448, 0x5555_6666_7777_888a]);
+    }
+
+    // Inlined calls (NYAN_INLINE=1); without the switch these run as
+    // normal native calls, which must give the same results.
+
+    #[test]
+    fn inline_leaf_in_a_loop() {
+        // 100 times x0 = add3(x2); x2 = x0.
+        let code = [
+            0xd280_0002, 0xd280_0c83, 0xaa02_03e0, 0x9400_0005, 0xaa00_03e2, 0xf100_0463, 0x54ff_ff81, SVC,
+            0x9100_0c00, 0xd65f_03c0,
+        ];
+        assert_eq!(both_stack(&code, &[0], 512, true).x[0], 300);
+    }
+
+    #[test]
+    fn inline_callee_with_a_call_and_two_sites() {
+        // f saves x29 / x30, calls g (+2), adds 1; called once: 5 -> 8.
+        let code = [
+            0xd280_00a0, 0x9400_0004, 0xd503_201f, 0xd503_201f, SVC, 0xa9bf_7bfd, 0x9400_0004, 0xa8c1_7bfd,
+            0x9100_0400, 0xd65f_03c0, 0x9100_0800, 0xd65f_03c0,
+        ];
+        assert_eq!(both_stack(&code, &[0], 512, true).x[0], 8);
+        // The same callee from two places: 1 -> 2 -> 4, + 100.
+        let code = [0xd280_0020, 0x9400_0004, 0x9400_0003, 0x9101_9000, SVC, 0xd37f_f800, 0xd65f_03c0];
+        assert_eq!(both_stack(&code, &[0], 512, true).x[0], 104);
+    }
+
+    #[test]
+    fn inline_callee_with_branches_and_two_returns() {
+        // f(x) = x == 0 ? 42 : x + 1; x1 = f(0), x0 = f(7).
+        let code = [
+            0xd280_0000, 0x9400_0005, 0xaa00_03e1, 0xd280_00e0, 0x9400_0002, SVC, 0xb400_0060, 0x9100_0400,
+            0xd65f_03c0, 0xd280_0540, 0xd65f_03c0,
+        ];
+        let b = both_stack(&code, &[0], 512, true);
+        assert_eq!((b.x[0], b.x[1]), (8, 42));
+    }
+
+    #[test]
+    fn inline_callee_before_its_caller() {
+        // b main; f: x0 += 5; ret; main: x0 = 1; bl f; bl f
+        let code = [0x1400_0003, 0x9100_1400, 0xd65f_03c0, 0xd280_0020, 0x97ff_fffd, 0x97ff_fffc, SVC];
+        assert_eq!(both_stack(&code, &[0], 512, true).x[0], 11);
     }
 
     #[test]
