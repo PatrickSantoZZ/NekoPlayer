@@ -51,6 +51,10 @@ mod launcher {
             options,
             Box::new(move |cc| Ok(Box::new(Launcher::new(cc, android, density, top_inset, data_dir)))),
         );
+        // The activity is gone. Its window system can only start once per
+        // process, so a second activity in this process would end at once:
+        // the process ends with it, and Android starts a fresh one next time.
+        std::process::exit(0);
     }
 
     enum Update {

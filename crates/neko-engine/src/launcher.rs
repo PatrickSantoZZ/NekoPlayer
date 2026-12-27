@@ -27,8 +27,8 @@ pub const PACKAGE: &str = "com.nekoplayer.launcher";
 /// Its code, as `launcher/` builds it.
 pub const LIBRARY: &str = "libnekolauncher.so";
 /// Raised with every launcher change that should replace the installed one.
-pub const VERSION_CODE: u32 = 1;
-pub const VERSION_NAME: &str = "0.1.0";
+pub const VERSION_CODE: u32 = 2;
+pub const VERSION_NAME: &str = "0.1.1";
 
 /// Makes the signed APK from the launcher's code.
 pub fn build_apk(library: &[u8], key: &RsaPrivateKey) -> io::Result<Vec<u8>> {
@@ -95,6 +95,12 @@ pub fn apply(link: &AdbdLink, files: &Files, choice: crate::HomeScreen) -> io::R
             PACKAGE
         }
     };
+    // Android may drop its preferred home activity while keeping the role
+    // (e.g. after the home app crashed), and then asks which one to use on
+    // every Home press: NekoLauncher's is set again on every boot.
+    if target == PACKAGE {
+        shell(&format!("cmd package set-home-activity --user 0 {PACKAGE}/android.app.NativeActivity"))?;
+    }
     if holder.trim() == target {
         return Ok(format!("home screen {target}"));
     }
@@ -180,7 +186,10 @@ fn manifest_tree() -> Element {
             a("package", 0, Str(PACKAGE)),
         ],
         vec![
-            el("uses-sdk", vec![a("minSdkVersion", MIN_SDK, Int(34)), a("targetSdkVersion", TARGET_SDK, Int(37))], vec![]),
+            // Target 35, not newer: from 36 on Android no longer sends the Back
+            // key to the app but finishes the activity itself (predictive back),
+            // and a home screen must stay where it is.
+            el("uses-sdk", vec![a("minSdkVersion", MIN_SDK, Int(34)), a("targetSdkVersion", TARGET_SDK, Int(35))], vec![]),
             // Since Android 11 an app only sees the apps it declares: every app
             // with a launcher entry.
             el(
