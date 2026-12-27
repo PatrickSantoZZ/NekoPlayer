@@ -58,7 +58,7 @@ settings and controls are built once, on the engine that stays.
 - Audio buffer: low · normal · high (the own engine keeps 80 ms of audio in
   the Windows buffer today, which rides out short hiccups of Android's audio)
 - Key mapping, gamepad, shortcuts (none set by default)
-- Several instances
+- Several instances: see "Multi-instance" below
 - **Storage** ✅ (2026-12-13): `/data` is a sparse disk that reserves nothing:
   new instances get a 512 GB limit but take only what Android stores (a fresh
   instance about 2.5 GB). Space freed in Android goes back to Windows: NekoPlayer
@@ -167,6 +167,27 @@ Quick start through snapshots is not planned: too much work for what it saves.
 - Remove the unused Direct3D 11 path (`crates/neko-egl` and its ANGLE
   patches); DirectX runs on Mesa's OpenGL on Direct3D 12.
 - Nyanslator on Intel processors (only tested on AMD so far).
+
+## Multi-instance (later)
+
+Several Androids at the same time, each in its own window, for players who
+keep many games open (BlueStacks has this too). The engine is already built
+per instance: each one has its own folder (`data\instances\<id>\`) with its
+own disks, the Android image is attached read-only and can be shared, pipe
+names, serial number and logs carry the instance id, and every instance is its
+own crosvm process.
+
+Steps: 1. `NekoPlayer.exe --instance <id>`: one NekoPlayer process and window
+per instance (a crash ends only that one) · 2. instance manager: new, clone
+(copies the data disk with the installed games), rename, delete, start · 3. no
+collisions: an ADB port per instance (5555, 5557, ...), Nyanslator's shared
+boot files not rebuilt while another instance uses them, read-ahead per
+instance · 4. resources: show how much RAM and how many cores are left, smaller
+profiles (e.g. 2 GB / 2 cores for idle games) · 5. later: mirror input to all
+instances ("sync", e.g. for rerolls).
+
+All instances share the processor and the disk; on a hard disk, two instances
+booting at the same time slow each other down.
 
 ## Phase 5 – Linux (CachyOS and other distributions)
 
