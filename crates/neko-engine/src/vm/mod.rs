@@ -14,7 +14,7 @@ pub mod bundle;
 mod agent;
 mod bootconfig;
 mod boost;
-mod disks;
+pub mod disks;
 mod foreground;
 mod modem;
 pub mod nyandisk;
@@ -35,7 +35,7 @@ use neko_paths::Layout;
 use crate::config::{AndroidSpec, ArmTranslation, Priority, Renderer};
 use crate::process::{StartError, kill_tree, wait_for_process};
 
-pub use adb_access::ADB_ACCESS_PORT;
+pub use adb_access::{ADB_ACCESS_PORT, adb_port};
 pub use adbd::{AdbKey, Adbd, AdbdLink, StreamReader};
 pub(crate) use adbd::safe_path as safe_shell_path;
 pub use agent::Agent;
@@ -469,11 +469,11 @@ impl Vm {
 
     /// Switches the user's ADB access on 127.0.0.1:5555 on or off. Fails if
     /// the port is taken (another emulator, an Android phone tool).
-    pub fn set_adb_access(&mut self, on: bool) -> io::Result<()> {
+    pub fn set_adb_access(&mut self, on: bool, port: u16) -> io::Result<()> {
         if !on {
             self.adb_access = None;
         } else if self.adb_access.is_none() {
-            self.adb_access = Some(adb_access::AdbAccess::start(self.adbd_pipe.clone(), ADB_ACCESS_PORT)?);
+            self.adb_access = Some(adb_access::AdbAccess::start(self.adbd_pipe.clone(), port)?);
         }
         Ok(())
     }
@@ -783,8 +783,9 @@ fn disk_cache_mb() -> u64 {
     (total_mb / 16).clamp(256, 4096)
 }
 
+/// The PC's memory in MB.
 #[cfg(windows)]
-fn host_memory_mb() -> Option<u64> {
+pub fn host_memory_mb() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: the struct has its length set as the API requires.
     unsafe {
@@ -795,7 +796,7 @@ fn host_memory_mb() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn host_memory_mb() -> Option<u64> {
+pub fn host_memory_mb() -> Option<u64> {
     None
 }
 

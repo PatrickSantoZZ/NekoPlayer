@@ -11,7 +11,6 @@ use eframe::egui::{
     Margin, PointerButton, Rect, ResizeDirection, RichText, Sense, Stroke, Vec2, ViewportCommand,
 };
 use neko_engine::{ArmTranslation, NavKey, Priority, Renderer};
-use neko_engine::vm::ADB_ACCESS_PORT;
 use neko_i18n::{I18n, Language};
 use neko_paths::Layout;
 
@@ -23,8 +22,8 @@ use crate::icons::{self, Icon};
 use crate::engine_host::{Action, EngineHost, EngineState};
 use crate::store;
 
-fn instance_file(layout: &Layout) -> std::path::PathBuf {
-    layout.instance(DEFAULT_INSTANCE).join(INSTANCE_FILE)
+fn instance_file(layout: &Layout, id: &str) -> std::path::PathBuf {
+    layout.instance(id).join(INSTANCE_FILE)
 }
 
 pub const TOP_BAR_HEIGHT: f32 = 36.0;
@@ -187,6 +186,10 @@ pub struct NekoApp {
     location_open: bool,
     /// The "Import from BlueStacks" window; the import keeps running when it is closed.
     import_open: bool,
+    /// Which instance this window shows (`data\instances\<id>`).
+    instance_id: String,
+    /// The instance manager (☰ menu).
+    instances: InstancesUi,
     import: Option<crate::import::Import>,
     /// "Quit NekoPlayer?" is shown (X, Alt+F4, taskbar); nobody closes it by accident.
     close_confirm_open: bool,
@@ -238,7 +241,7 @@ pub struct NekoApp {
 }
 
 impl NekoApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, layout: Layout, storage_error: Option<io::Error>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, layout: Layout, instance_id: String, storage_error: Option<io::Error>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         // An app, not a document: labels are not selectable, and so they never
         // take the press that should move the window by its title bar.
@@ -246,12 +249,12 @@ impl NekoApp {
         let (settings, mut instance): (Settings, InstanceConfig) = match storage_error {
             None => (
                 store::load(&layout.settings_file()),
-                store::load(&instance_file(&layout)),
+                store::load(&instance_file(&layout, &instance_id)),
             ),
             Some(_) => Default::default(),
         };
         if instance.migrate() && storage_error.is_none() {
-            let _ = store::save(&instance, &instance_file(&layout));
+            let _ = store::save(&instance, &instance_file(&layout, &instance_id));
         }
         let owner = native_window(cc);
         #[cfg(windows)]
@@ -263,7 +266,8 @@ impl NekoApp {
             neko_engine::embed::prepare_parent(window);
             neko_engine::follow::install(window)
         });
-        let mut engine = EngineHost::start(&layout, DEFAULT_INSTANCE, &instance.android, owner);
+        let mut engine = EngineHost::start(&layout, &instance_id, &instance.android, owner);
+        engine.set_adb_port(neko_engine::vm::adb_port(instance.number));
         engine.set_waker(cc.egui_ctx.clone());
         engine.set_adb_access(settings.adb_access);
         let icon = crate::kitty::icon(256);
@@ -284,7 +288,9 @@ impl NekoApp {
             screen_rect: None,
             screen_area: None,
             pending_location: None,
-            geometry: settings.window,
+            geometry: instance.window.or(if instance_id == DEFAULT_INSTANCE { settings.window } else { None }),
+            instance_id,
+            instances: InstancesUi::default(),
             snap_to_aspect: true,
             i18n: I18n::new(settings.language.resolve()),
             storage_error: storage_error.map(|e| e.to_string()),
@@ -340,7 +346,7 @@ impl NekoApp {
         }
         self.instance_dirty = false;
         self.instance.name = self.instance.name.trim().to_owned();
-        let result = store::save(&self.instance, &instance_file(&self.layout));
+        let result = store::save(&self.instance, &instance_file(&self.layout, &self.instance_id));
         self.record_storage_result(result);
     }
 
@@ -526,6 +532,7 @@ impl NekoApp {
         self.settings_open
             || self.location_open
             || self.import_open
+            || self.instances.open
             || self.close_confirm_open
             || self.volume_open
             || egui::Popup::is_any_open(ctx)
@@ -682,6 +689,7 @@ impl NekoApp {
     fn main_menu(&mut self, ctx: &egui::Context, button: &egui::Response) {
         let mut open_settings = false;
         let mut open_import = false;
+        let mut open_instances = false;
         let mut window_options_changed = false;
         egui::Popup::menu(button)
             .width(260.0)
@@ -697,6 +705,10 @@ impl NekoApp {
                     open_import = true;
                     ui.close();
                 }
+                if menu_row(ui, Icon::Folder, &self.tr("menu-instances"), None).clicked() {
+                    open_instances = true;
+                    ui.close();
+                }
                 let pin = self.tr("menu-pin");
                 window_options_changed |= menu_row(ui, Icon::Pin, &pin, Some(&mut self.settings.always_on_top)).clicked();
                 let lock = self.tr("menu-lock-size");
@@ -708,6 +720,10 @@ impl NekoApp {
         }
         if open_import {
             self.open_import(ctx);
+        }
+        if open_instances {
+            self.instances.open = true;
+            self.instances.refresh(&self.layout);
         }
         if window_options_changed {
             self.apply_window_options(ctx);
@@ -1372,7 +1388,8 @@ impl NekoApp {
                     self.engine.set_adb_access(self.settings.adb_access);
                     self.save_settings();
                 }
-                ui.weak(self.i18n.tr_args("advanced-adb-hint", &[("port", ADB_ACCESS_PORT.to_string().into())]));
+                let port = neko_engine::vm::adb_port(self.instance.number);
+                ui.weak(self.i18n.tr_args("advanced-adb-hint", &[("port", port.to_string().into())]));
             }
             SettingsPage::About => {
                 ui.label(RichText::new("NekoPlayer").color(ACCENT).heading());
@@ -1655,6 +1672,7 @@ impl eframe::App for NekoApp {
         self.location_dialog(&ctx);
         self.audio_dialog(&ctx);
         self.import_dialog(&ctx);
+        self.instances_dialog(&ctx);
         self.close_dialog(&ctx);
         self.toast(&ctx);
         self.place_android(&ctx);
@@ -1668,8 +1686,13 @@ impl eframe::App for NekoApp {
         if let Some(hint) = self.hint.as_mut() {
             hint.hide();
         }
-        self.settings.window = self.geometry;
+        if self.instance_id == DEFAULT_INSTANCE {
+            self.settings.window = self.geometry;
+        }
         self.save_settings();
+        self.instance.window = self.geometry;
+        self.instance_dirty = true;
+        self.save_instance();
         self.engine.stop();
     }
 }
@@ -1877,6 +1900,196 @@ fn native_hint_id() -> Id {
     Id::unique("neko-native-hint")
 }
 
+/// State of the instance manager window.
+#[derive(Default)]
+struct InstancesUi {
+    open: bool,
+    entries: Vec<crate::instances::Entry>,
+    refreshed: Option<std::time::Instant>,
+    /// Name for a new instance or a clone.
+    new_name: String,
+    /// A new instance with 2 GB and 2 cores instead of the defaults.
+    light: bool,
+    /// A clone in progress: from which instance, and how far.
+    clone: Option<(String, std::sync::Arc<crate::instances::CloneProgress>)>,
+    /// Instance whose delete button was pressed once (asks again).
+    confirm_delete: Option<String>,
+    message: Option<String>,
+}
+
+impl InstancesUi {
+    fn refresh(&mut self, layout: &Layout) {
+        self.entries = crate::instances::list(layout);
+        self.refreshed = Some(std::time::Instant::now());
+    }
+}
+
+impl NekoApp {
+    /// The instance manager: every instance with its state and size; open,
+    /// clone, delete, or make a new one.
+    fn instances_dialog(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        if !self.instances.open {
+            return;
+        }
+        // Running states change from other windows: looked at again now and then.
+        if self.instances.refreshed.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2)) {
+            self.instances.refresh(&self.layout);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64);
+        let host_mb = neko_engine::vm::host_memory_mb().unwrap_or(0);
+        let running_mb: u64 = self.instances.entries.iter().filter(|e| e.running).map(|e| u64::from(e.config.android.ram_mb)).sum();
+        let default_name = |e: &crate::instances::Entry, i18n: &I18n| match e.config.display_name() {
+            Some(n) => n.to_owned(),
+            None => i18n.tr_args("instance-numbered", &[("n", (e.config.number + 1).to_string().into())]),
+        };
+
+        let (mut open_id, mut clone_from, mut delete_id, mut create, mut close) = (None, None, None, false, false);
+        let mut ask_delete = None;
+        let (name_hint, light_label, create_label) =
+            (self.tr("instances-name-hint"), self.tr("instances-light"), self.tr("instances-create"));
+        let response = egui::Modal::new(Id::unique("instances")).frame(dialog_frame()).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading(self.tr("instances-title"));
+            ui.weak(self.i18n.tr_args(
+                "instances-memory",
+                &[("used", gb(running_mb << 20).into()), ("total", gb(host_mb << 20).into())],
+            ));
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for entry in &self.instances.entries {
+                    let current = entry.id == self.instance_id;
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            let mut name = RichText::new(default_name(entry, &self.i18n)).strong();
+                            if current {
+                                name = name.color(ACCENT);
+                            }
+                            ui.label(name);
+                            let state = self.tr(if entry.running { "instances-running" } else { "instances-stopped" });
+                            ui.weak(self.i18n.tr_args(
+                                "instances-details",
+                                &[
+                                    ("cores", entry.config.android.cores.to_string().into()),
+                                    ("ram", gb(u64::from(entry.config.android.ram_mb) << 20).into()),
+                                    ("size", gb(entry.bytes).into()),
+                                    ("state", state.into()),
+                                ],
+                            ));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let busy = self.instances.clone.is_some();
+                            let asked = self.instances.confirm_delete.as_deref() == Some(entry.id.as_str());
+                            let delete_label = self.tr(if asked { "instances-delete-confirm" } else { "instances-delete" });
+                            if ui.add_enabled(!entry.running && !current && !busy, egui::Button::new(delete_label)).clicked() {
+                                if asked {
+                                    delete_id = Some(entry.id.clone());
+                                } else {
+                                    ask_delete = Some(entry.id.clone());
+                                }
+                            }
+                            let clone = ui.add_enabled(!entry.running && !busy, egui::Button::new(self.tr("instances-clone")));
+                            if clone.clicked() {
+                                clone_from = Some(entry.id.clone());
+                            }
+                            if entry.running && !current && clone.hovered() {
+                                clone.on_hover_text(self.tr("instances-clone-stop-first"));
+                            }
+                            let open_label = self.tr(if entry.running { "instances-show" } else { "instances-open" });
+                            if !current && ui.button(open_label).clicked() {
+                                open_id = Some(entry.id.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            if let Some((from, progress)) = &self.instances.clone {
+                ui.separator();
+                let (done, total) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed).max(1));
+                ui.label(self.i18n.tr_args("instances-cloning", &[("from", from.clone().into())]));
+                ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(format!("{} / {}", gb(done), gb(total))));
+                if ui.button(self.tr("setup-cancel")).clicked() {
+                    progress.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new(self.tr("instances-new")).strong());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.instances.new_name)
+                        .hint_text(name_hint)
+                        .char_limit(MAX_INSTANCE_NAME_CHARS)
+                        .desired_width(220.0),
+                );
+                ui.checkbox(&mut self.instances.light, light_label);
+                if ui.add_enabled(self.instances.clone.is_none(), egui::Button::new(create_label)).clicked() {
+                    create = true;
+                }
+            });
+            ui.weak(self.tr("instances-hint"));
+            if let Some(message) = &self.instances.message {
+                ui.colored_label(Color32::from_rgb(230, 120, 120), message);
+            }
+            ui.add_space(6.0);
+            if ui.button(self.tr("settings-close")).clicked() {
+                close = true;
+            }
+        });
+
+        if ask_delete.is_some() {
+            self.instances.confirm_delete = ask_delete;
+        }
+        let layout = self.layout.clone();
+        let next_name = |ui: &InstancesUi, i18n: &I18n| {
+            let typed = ui.new_name.trim();
+            if typed.is_empty() {
+                i18n.tr_args("instance-numbered", &[("n", (ui.entries.len() + 1).to_string().into())])
+            } else {
+                typed.to_owned()
+            }
+        };
+        if let Some(id) = open_id
+            && let Err(e) = crate::instances::open(&id)
+        {
+            self.instances.message = Some(e.to_string());
+        }
+        if let Some(from) = clone_from {
+            let name = next_name(&self.instances, &self.i18n);
+            self.instances.clone = Some((from.clone(), crate::instances::clone(&layout, &from, &name)));
+            self.instances.new_name.clear();
+        }
+        if let Some(id) = delete_id {
+            self.instances.message = crate::instances::delete(&layout, &id).err().map(|e| e.to_string());
+            self.instances.confirm_delete = None;
+            self.instances.refresh(&layout);
+        }
+        if create {
+            let name = next_name(&self.instances, &self.i18n);
+            let (ram, cores) = if self.instances.light { (2048, 2) } else { (4096, 4) };
+            match crate::instances::create(&layout, &name, ram, cores) {
+                Ok(_) => self.instances.message = None,
+                Err(e) => self.instances.message = Some(e.to_string()),
+            }
+            self.instances.new_name.clear();
+            self.instances.refresh(&layout);
+        }
+        if let Some((_, progress)) = &self.instances.clone
+            && progress.finished.load(Ordering::Relaxed)
+        {
+            let error = progress.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.instances.message = error;
+            self.instances.clone = None;
+            self.instances.refresh(&layout);
+        }
+        if close || response.should_close() {
+            self.instances.open = false;
+            self.instances.confirm_delete = None;
+        }
+    }
+}
+
 /// One row in the ☰ menu: icon, label and, for switches, a toggle on the right.
 /// Clicking anywhere on a switch row flips it.
 fn menu_row(ui: &mut egui::Ui, icon: Icon, label: &str, toggle: Option<&mut bool>) -> egui::Response {
@@ -1983,7 +2196,7 @@ mod ui_tests {
         let app_layout = layout.clone();
         let harness = Harness::builder()
             .with_size([1072.0, 612.0])
-            .build_eframe(move |cc| NekoApp::new(cc, app_layout, None));
+            .build_eframe(move |cc| NekoApp::new(cc, app_layout, DEFAULT_INSTANCE.to_owned(), None));
         (harness, layout)
     }
 

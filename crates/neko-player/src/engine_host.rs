@@ -213,6 +213,7 @@ pub struct EngineHost {
     rx: Receiver<ActionOutcome>,
     /// The user's ADB access on 127.0.0.1 is switched on (applied once Android runs).
     adb_access: bool,
+    adb_port: u16,
     /// Why ADB access could not be switched on, until the player has shown it.
     adb_access_error: Option<String>,
     /// Performance sampling, only while the performance overlay is open.
@@ -274,6 +275,7 @@ impl EngineHost {
             tx,
             rx,
             adb_access: false,
+            adb_port: neko_engine::vm::ADB_ACCESS_PORT,
             adb_access_error: None,
             stats: None,
             foreground: None,
@@ -342,9 +344,15 @@ impl EngineHost {
         self.apply_adb_access();
     }
 
+    /// The port of the ADB access (each instance has its own, see
+    /// `neko_engine::vm::adb_port`). Set before switching it on.
+    pub fn set_adb_port(&mut self, port: u16) {
+        self.adb_port = port;
+    }
+
     fn apply_adb_access(&mut self) {
         let result = match self.engine.as_mut() {
-            Some(Backend::Vm(vm)) => vm.set_adb_access(self.adb_access).map_err(|e| e.to_string()),
+            Some(Backend::Vm(vm)) => vm.set_adb_access(self.adb_access, self.adb_port).map_err(|e| e.to_string()),
             Some(Backend::Emulator(_)) if self.adb_access => {
                 Err("only with NekoPlayer's own engine".to_owned())
             }

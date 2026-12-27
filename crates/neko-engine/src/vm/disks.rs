@@ -56,6 +56,96 @@ impl Disks {
     }
 }
 
+/// What a disk image takes on the disk (a sparse file only its written parts).
+pub fn allocated_bytes(path: &Path) -> u64 {
+    match File::open(path) {
+        Ok(file) => allocated_ranges(&file).map_or_else(|_| fs::metadata(path).map_or(0, |m| m.len()), |r| r.iter().map(|(_, l)| l).sum()),
+        Err(_) => 0,
+    }
+}
+
+/// Copies a disk image, sparse: only its written parts are read and written,
+/// the rest stays a hole in the copy too. `done` counts the bytes copied (for
+/// a progress bar; the total is [`allocated_bytes`]); `cancel` stops it.
+pub fn copy_sparse(
+    from: &Path,
+    to: &Path,
+    done: &std::sync::atomic::AtomicU64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::atomic::Ordering;
+    let mut source = File::open(from)?;
+    let len = source.metadata()?.len();
+    let ranges = allocated_ranges(&source).unwrap_or_else(|_| vec![(0, len)]);
+    let mut target = File::create(to)?;
+    set_sparse(&target)?;
+    target.set_len(len)?;
+    let mut buffer = vec![0u8; 4 << 20];
+    for (offset, length) in ranges {
+        source.seek(SeekFrom::Start(offset))?;
+        target.seek(SeekFrom::Start(offset))?;
+        let mut left = length;
+        while left > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let n = left.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..n])?;
+            target.write_all(&buffer[..n])?;
+            left -= n as u64;
+            done.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+    target.sync_all()
+}
+
+/// The written parts of a file: offset and length, in order.
+#[cfg(windows)]
+fn allocated_ranges(file: &File) -> io::Result<Vec<(u64, u64)>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_QUERY_ALLOCATED_RANGES;
+    let len = file.metadata()?.len();
+    let mut ranges = Vec::new();
+    let mut from = 0u64;
+    loop {
+        // FILE_ALLOCATED_RANGE_BUFFER: offset and length, both i64.
+        let query = [from as i64, (len - from) as i64];
+        let mut out = vec![[0i64; 2]; 1024];
+        let mut returned = 0u32;
+        // SAFETY: valid handle; buffers sized as passed.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                query.as_ptr().cast(),
+                16,
+                out.as_mut_ptr().cast(),
+                (out.len() * 16) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let more = ok == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA as i32);
+        if ok == 0 && !more {
+            return Err(io::Error::last_os_error());
+        }
+        let got = &out[..returned as usize / 16];
+        ranges.extend(got.iter().map(|r| (r[0] as u64, r[1] as u64)));
+        match (more, got.last()) {
+            (true, Some(last)) => from = (last[0] + last[1]) as u64,
+            _ => return Ok(ranges),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn allocated_ranges(file: &File) -> io::Result<Vec<(u64, u64)>> {
+    Ok(vec![(0, file.metadata()?.len())])
+}
+
 /// An empty file of `bytes` that only takes space where it is written.
 fn sparse_file(path: &Path, bytes: u64) -> io::Result<()> {
     let file = File::create(path)?;

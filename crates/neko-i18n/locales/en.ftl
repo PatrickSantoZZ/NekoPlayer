@@ -140,6 +140,25 @@ settings-wip = Work in progress
 
 # BlueStacks import
 menu-import-bluestacks = Import from BlueStacks
+menu-instances = Instances
+instance-numbered = Instance { $n }
+instances-title = Instances
+instances-memory = Memory: { $used } of { $total } for running instances
+instances-running = running
+instances-stopped = off
+instances-details = { $cores } cores · { $ram } RAM · { $size } used · { $state }
+instances-open = Start
+instances-show = Show
+instances-clone = Clone
+instances-clone-stop-first = Close the instance first to clone it.
+instances-delete = Delete
+instances-delete-confirm = Really delete?
+instances-cloning = Cloning { $from }…
+instances-new = New instance
+instances-name-hint = Name
+instances-light = Light (2 cores, 2 GB)
+instances-create = Create
+instances-hint = Each instance is its own Android in its own window. A new one sets itself up on its first start; a clone takes over all apps and data.
 import-title = Import from BlueStacks
 import-no-android = Android is still starting. Try again in a moment.
 import-searching = Looking for BlueStacks …

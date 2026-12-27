@@ -140,6 +140,25 @@ settings-wip = In Arbeit
 
 # BlueStacks import
 menu-import-bluestacks = Von BlueStacks übernehmen
+menu-instances = Instanzen
+instance-numbered = Instanz { $n }
+instances-title = Instanzen
+instances-memory = Arbeitsspeicher: { $used } von { $total } für laufende Instanzen
+instances-running = läuft
+instances-stopped = aus
+instances-details = { $cores } Kerne · { $ram } RAM · { $size } belegt · { $state }
+instances-open = Starten
+instances-show = Zeigen
+instances-clone = Klonen
+instances-clone-stop-first = Zum Klonen erst die Instanz schließen.
+instances-delete = Löschen
+instances-delete-confirm = Wirklich löschen?
+instances-cloning = Klone { $from }…
+instances-new = Neue Instanz
+instances-name-hint = Name
+instances-light = Leicht (2 Kerne, 2 GB)
+instances-create = Anlegen
+instances-hint = Jede Instanz ist ein eigenes Android in einem eigenen Fenster. Eine neue richtet sich beim ersten Start selbst ein; ein Klon übernimmt alle Apps und Daten.
 import-title = Von BlueStacks übernehmen
 import-no-android = Android startet noch. Versuch es gleich nochmal.
 import-searching = Suche BlueStacks …

@@ -9,6 +9,7 @@ mod hint;
 mod perf_overlay;
 mod icons;
 mod import;
+mod instances;
 mod kitty;
 mod settings;
 mod setup;
@@ -17,11 +18,16 @@ mod store;
 
 use eframe::egui;
 
-use crate::settings::{Settings, WindowGeometry};
+use crate::settings::{DEFAULT_INSTANCE, INSTANCE_FILE, InstanceConfig, Settings, WindowGeometry};
 
 fn main() -> eframe::Result {
     let layout = neko_paths::Layout::discover().expect("cannot determine the NekoPlayer folder");
-    if !single::acquire(layout.root()) {
+    // `--instance <id>` opens another instance in its own window (see `instances`).
+    let instance_id = instances::from_args(std::env::args())
+        .filter(|id| instances::exists(&layout, id))
+        .unwrap_or_else(|| DEFAULT_INSTANCE.to_owned());
+    let instance: InstanceConfig = store::load(&layout.instance(&instance_id).join(INSTANCE_FILE));
+    if !single::acquire(layout.root(), &instance_id, instance.display_name()) {
         return Ok(()); // already running: its window was brought to the front
     }
     // A read-only folder (e.g. inside Program Files) is reported in the UI instead of crashing.
@@ -39,7 +45,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([640.0, 400.0])
         .with_decorations(false)
         .with_resizable(true);
-    if let Some(window) = settings.window.filter(on_screen) {
+    // Each instance opens where its window was last (the first one also where
+    // NekoPlayer's single window was before there were instances).
+    let window = instance.window.or(if instance_id == DEFAULT_INSTANCE { settings.window } else { None });
+    if let Some(window) = window.filter(on_screen) {
         viewport = viewport
             .with_position([window.x, window.y])
             .with_inner_size([window.width, window.height])
@@ -50,7 +59,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "NekoPlayer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::NekoApp::new(cc, layout, storage_error)))),
+        Box::new(move |cc| Ok(Box::new(app::NekoApp::new(cc, layout, instance_id, storage_error)))),
     )
 }
 

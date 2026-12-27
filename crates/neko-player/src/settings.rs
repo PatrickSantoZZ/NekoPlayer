@@ -5,7 +5,7 @@ use neko_engine::AndroidSpec;
 use neko_i18n::Language;
 use serde::{Deserialize, Serialize};
 
-/// Until the instance manager exists there is exactly one instance.
+/// The first instance, opened when NekoPlayer starts without `--instance`.
 pub const DEFAULT_INSTANCE: &str = "main";
 pub const INSTANCE_FILE: &str = "instance.toml";
 pub const MAX_INSTANCE_NAME_CHARS: usize = 40;
@@ -67,6 +67,13 @@ pub struct InstanceConfig {
     /// Missing in files from before 0.1.5, which reads as 0.
     #[serde(default)]
     pub format: u32,
+    /// The instance's number: 0 for the first, then 1, 2, ... (ADB port, see
+    /// `neko_engine::vm::adb_port`).
+    #[serde(default)]
+    pub number: u32,
+    /// Where its window was last (each instance has its own window).
+    #[serde(default)]
+    pub window: Option<WindowGeometry>,
 }
 
 /// The newest [`InstanceConfig::format`].

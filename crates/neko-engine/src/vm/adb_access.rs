@@ -18,6 +18,12 @@ use super::agent::sys::Pipe;
 /// The port `adb` looks at for the first emulator.
 pub const ADB_ACCESS_PORT: u16 = 5555;
 
+/// The ADB port of instance number `number` (0 for the first): 5555, 5557,
+/// ... (adb itself names them emulator-5554, emulator-5556, ...).
+pub fn adb_port(number: u32) -> u16 {
+    ADB_ACCESS_PORT + 2 * number.min(14) as u16
+}
+
 pub struct AdbAccess {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
