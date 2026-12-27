@@ -294,17 +294,19 @@ impl Vm {
         // Graphics: OpenGL is the graphics driver's own OpenGL; DirectX and Vulkan
         // go through ANGLE (from Google's emulator package), which turns
         // Android's OpenGL ES into Direct3D 11 or Vulkan.
-        // DirectX (ANGLE on D3D11) does not start yet: gfxstream accepts none of
-        // ANGLE's D3D11 configs and crosvm crashes once Android draws. Until that
+        // DirectX (ANGLE on D3D11) does not work yet: ANGLE's D3D11 display has
+        // no EGL_KHR_fence_sync, which gfxstream needs for every guest fence
+        // (Google's ANGLE 2.1.22762 then crashes in libGLESv2 once Android
+        // draws; ANGLE 2.1.27977 boots but the screen stays white). Until that
         // is solved it runs as OpenGL.
         let angle = match spec.renderer {
             Renderer::OpenGl | Renderer::DirectX => None,
             Renderer::Vulkan => Some("vulkan"),
         };
+        // NEKO_ANGLE_DIR: another ANGLE build (libEGL.dll, libGLESv2.dll) for tests.
+        let angle_dir = std::env::var_os("NEKO_ANGLE_DIR").map(PathBuf::from).unwrap_or_else(|| emulator.join("lib64").join("gles_angle"));
         let path = match angle {
-            Some(_) => std::env::join_paths(
-                std::iter::once(emulator.join("lib64").join("gles_angle")).chain(std::env::split_paths(&path)),
-            )
+            Some(_) => std::env::join_paths(std::iter::once(angle_dir).chain(std::env::split_paths(&path)))
             .map_err(io::Error::other)?,
             None => path,
         };
