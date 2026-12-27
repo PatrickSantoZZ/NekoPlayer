@@ -52,9 +52,12 @@ settings and controls are built once, on the engine that stays.
 - Graphics renderer: OpenGL · DirectX · Vulkan
 - ASTC textures: off · software · hardware
 - CPU cores, RAM, FPS limit, VSync, resolution, DPI
-- Android version per instance: 14 · 16 · 17, upgrade only. On the own engine
-  only Android 17 is tested; 14 and 16 are offered as "experimental (not
-  tested on this engine)" until they are.
+- Android version: **Android 17 only** (decided 2026-12-27). Nyanslator's
+  bridge links against Android 17's libraries and its boot disk follows
+  Android 17's layout, every further version would multiply the testing, and
+  older versions were not faster. The instance keeps its API level as a
+  setting, so an older version can still be added if a popular game provably
+  runs only there.
 - Audio buffer: low · normal · high (the own engine keeps 80 ms of audio in
   the Windows buffer today, which rides out short hiccups of Android's audio)
 - Key mapping, gamepad, shortcuts (none set by default)
@@ -141,7 +144,8 @@ settings and controls are built once, on the engine that stays.
   sensors, GPS and buttons ✅, private line to Android's adbd for volume,
   APKs, files and clean shutdown ✅, network (own Wi-Fi access point, no
   root) ✅, sound ✅, optional ADB switch (127.0.0.1:5555, off by default) ✅,
-  Google Play image ✅ · 7. Android 14 / 16 offered as experimental · 8. the
+  Google Play image ✅ · 7. ~~Android 14 / 16 offered as experimental~~ (dropped:
+  Android 17 only, see Phase 2) · 8. the
   user's instance moved over ✅ (2026-12-13: own engine is the default; the
   Phase 1 emulator instance and the Google APIs image are deleted).
 - Controls go through virtual devices and the own agent, like BlueStacks; ADB
