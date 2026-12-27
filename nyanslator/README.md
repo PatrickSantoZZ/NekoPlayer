@@ -133,26 +133,31 @@ Correctness:
   interpreter. FP vector results with a NaN in any lane are redone by the
   interpreter, so native FP NEON is exact in both NaN modes.
 
-Native in the translator (besides the integer set and scalar FP): FADD /
-FSUB / FMUL / FDIV / FMLA / FMLS vector and by element (FMA3, fused like
-A64), integer vector add / sub / mul / compares, EXT, ZIP / UZP / TRN,
-REV64, DUP / INS (element), INS (general register), ADDV, NEG / ABS,
-USHL (AVX2), FCMxx against zero, SCVTF (scalar, SIMD register), XTN / XTN2,
-SMAXP / SMINP / UMAXP / UMINP (32-bit lanes), LD1 / ST1 (1-4 registers, and
-one lane), LDXR / STXR (monitor in `Cpu`, `lock cmpxchg`), BFI / BFXIL, MRS
-TPIDR_EL0, IC IVAU (drops the translations of the line), FCVTZS / FCVTZU /
-SCVTF / UCVTF with fractional bits (general register), SCVTF / FCVTZS
-(vector, 32-bit lanes, FCVTZS saturating natively: x >= 2^31 to 0x7fffffff,
-NaN to 0), FCVTZU (vector, 32-bit lanes; lanes from 2^31 to the interpreter),
-SHL / USHR / SSHR / USRA / SSRA by an immediate (16-, 32-, 64-bit lanes; no
-64-bit SSHR), BSL / BIT / BIF / ORN, FRECPE / FRSQRTE (vector, single:
-A64's estimate tables per lane, bit-exact; zero, negative, subnormal,
-infinite or NaN lanes to the interpreter), DUP (general register) and
-LD1R (all lane sizes), USHLL / SSHLL / UXTL / SXTL (pmovzx / pmovsx), FABD
-(scalar); scalar FMIN / FMAX natively also for
-equal operands (+0 / -0). Everything else runs in the
-interpreter, one instruction at a time. Translated code needs SSE4.1 and uses
-FMA3 and AVX2 when the CPU has them.
+Native in the translator (2026-12-27): the integer set, scalar FP, loads,
+stores and atomics (LDXR / STXR and LDXP / STXP with the monitor in `Cpu`,
+`lock cmpxchg` / `cmpxchg16b`; LSE CAS / SWP / LDADD / LDCLR / LDEOR / LDSET /
+LDSMAX ... as `lock cmpxchg`, `xchg`, `lock xadd` or a compare-and-swap
+loop), and almost all of Advanced SIMD: FP arithmetic, FMA (FMA3, fused like
+A64), by-element forms, pairwise ops, min / max (+0 above -0), compares,
+estimates (A64's tables, bit-exact), conversions (saturating like A64), FRINT
+(FRINTA too), FCVTL / FCVTN; integer arithmetic, widening and narrowing ops
+(ADDL ... MLAL, ADDHN, SHRN, SQXTN / UQXTN / SQXTUN), saturating add / sub,
+absolute differences, shifts by immediate (all lane sizes) and by register
+(SSHL / USHL, AVX2), TBL, permutes, REV, CNT, RBIT, ADDV / ADDLV / MAXV /
+MINV, PMULL (64-bit, pclmulqdq), LD1-LD4 / ST1-ST4 (with register
+post-index), LD1R and single lanes. `examples/helperscan.rs` translates a
+whole library offline and lists what is left to the interpreter: in Azur
+Lane's ten largest libraries 27,519 instruction sites before this, 60 after
+(mostly MRS of CPU ID registers at start-up, LD4 single lane, FCVTZS vector
+with fraction bits, a few saturating shifts). In the lobby and menus the
+interpreter gets about 0.03 % of all samples, all of it special lanes
+(zero, infinity, NaN) of FRECPE / FRECPS and FMIN. Translated code needs
+SSE4.1 and uses FMA3, AVX2, F16C and PCLMULQDQ when the CPU has them.
+
+NaN results of vector add / sub / mul / div / sqrt follow x86's rules by
+default, like the scalar ones and the interpreter (see `fp.rs`), so these
+instructions have no check afterwards; with A64-exact NaNs on, a NaN in any
+lane sends the instruction to the interpreter.
 
 Flags around x86 flag-destroying instructions (A64's non-S instructions
 leave NZCV alone, x86's do not): when they came from CMP / CMN with an
