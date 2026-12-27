@@ -1323,14 +1323,7 @@ impl NekoApp {
                     } else {
                         renderer.label().to_owned()
                     };
-                    // DirectX through ANGLE does not start yet (gfxstream accepts none of
-                    // ANGLE's D3D11 configs), so it is shown but cannot be picked.
-                    if renderer == Renderer::DirectX {
-                        let label = format!("{label} ({})", self.i18n.tr("settings-not-available"));
-                        ui.add_enabled(false, egui::RadioButton::new(spec.renderer == renderer, label));
-                    } else {
-                        changed |= ui.radio_value(&mut spec.renderer, renderer, label).changed();
-                    }
+                    changed |= ui.radio_value(&mut spec.renderer, renderer, label).changed();
                     ui.weak(self.i18n.tr(hint));
                     ui.add_space(4.0);
                 }

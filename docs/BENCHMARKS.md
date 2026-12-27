@@ -44,6 +44,9 @@ nobody has to try the same thing again.
 | 2026-12-26 | same + native NEON the job workers used (FRECPE / FRSQRTE, vector shifts, BSL, FCVTZU, saturating FCVTZS) | **55.6** | **59.8** | (26.8) | (17.8) |
 | 2026-12-26 | same, 7 global registers (experiment) | 55.4 | 59.6 | (27.7) | (19.1) |
 | 2026-12-27 | Nyanslator "100 % native" (helperscan 27,519 -> 60 interpreter sites; interpreter 0.03 % at run time), inlining of small functions, cheaper barriers; UnityMain 66.4 %, job workers 4.7-5.5 % | **55.7** | **59.9** | (26.2) | (17.2) |
+| 2026-12-27 | renderer comparison, back to back: **OpenGL** (default) | 55.7 | 59.8 | (28.7) | (20.0) |
+| 2026-12-27 | same, **DirectX** (Mesa OpenGL on Direct3D 12, GLOn12) | 55.8 | 59.7 | (28.9) | (20.2) |
+| 2026-12-27 | same, **Vulkan** (ANGLE 2.1.29975 on Vulkan) | 55.4 | 59.7 | (26.7) | (17.8) |
 
 The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
 menu into the map, so their worst values are not comparable with the rows
@@ -71,6 +74,14 @@ With the job workers' NEON native (their interpreter share 7-20 % -> 3-7 %)
 `UnityMain` used 67.6 %, the job workers 6.6-7.6 %. Seven global registers
 (guest registers kept in host registers across regions) made the dips a bit
 shallower but not the averages; the default stays 0.
+
+The three renderers were recorded one after another on 2026-12-27, each after
+a fresh start. They differ only within the run-to-run spread: seconds below
+30 FPS were 19 (OpenGL), 17 (DirectX) and 22 (Vulkan), `UnityMain` used
+66.7 / 65.1 / 67.5 %, the render thread 19.6 / 19.1 / 18.0 %. Graphics is not
+the limit; ANGLE costs a little more CPU in the map changes, which shows in
+Vulkan's dips. OpenGL stays the default: no extra files, only the graphics
+driver.
 
 One recording per row; runs of the same setup differ by about 2 FPS, because
 no two battles play out the same. In battle Azur Lane's main thread is bound
@@ -118,6 +129,7 @@ runs ARM code through the translation, is what sets the frame rate.
 | 2026-12-13 | Real-time priority for the vCPUs (MMCSS) | 45.0 FPS vs 44.0 / 46.3: no gain on an idle PC |
 | 2026-12-13 | gfxstream `GlDirectMem` | crashes crosvm once Azur Lane renders |
 | 2026-12-13 | DirectX renderer (ANGLE on D3D11) | crosvm crashes ~20 s after the start |
+| 2026-12-27 | DirectX renderer through own ANGLE build on D3D11 (fences, DirectComposition, one backend per thread) | still unusable: the D3D11 backend serves one GPU thread, Present deadlocks with crosvm's window thread; replaced by Mesa GLOn12 |
 | 2026-12-22 | Prefetch thread in Windows' background mode | starved next to the guest: 3 MB/s, game start 92.7 s |
 | 2026-12-22 | Own physical core per vCPU (`--cpu-affinity`) | no FPS gain within run-to-run spread, no effect on boot |
 | 2026-12-22 | No power throttling for crosvm, 0.5 ms timer granted | boot 26 s → 55–61 s |
