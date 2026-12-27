@@ -7970,10 +7970,49 @@ mod tests {
                     code.push(w);
                 }
             }
+            // Sometimes calls (BL, maybe inlined) of a small function at the
+            // end: a compare, a few of the program's own non-branch
+            // instructions that leave x30 alone, RET. Flags do not survive
+            // calls in the translator (ABI): a compare follows each call.
+            let mut callee: Vec<u32> = Vec::new();
+            if rnd() % 4 == 0 {
+                let cmp = |r: &mut dyn FnMut() -> u64| 0xeb00_001f | ((r() % 27) as u32) << 16 | ((r() % 27) as u32) << 5;
+                callee.push(cmp(&mut rnd));
+                let pool: Vec<u32> = code
+                    .iter()
+                    .copied()
+                    .filter(|&w| {
+                        let insn = decode(w);
+                        let mut writes_lr = false;
+                        each_reg(&insn, &mut |r, wr| writes_lr |= wr && r == Reg::X(30));
+                        !writes_lr && !ends_block(&insn)
+                    })
+                    .collect();
+                for _ in 0..(rnd() % 7) {
+                    if !pool.is_empty() {
+                        callee.push(pool[(rnd() % pool.len() as u64) as usize]);
+                    }
+                }
+                callee.push(0xd65f_03c0); // ret
+                for _ in 0..1 + rnd() % 2 {
+                    let at = (rnd() % (code.len() as u64 + 1)) as usize;
+                    code.insert(at, cmp(&mut rnd));
+                    code.insert(at, 0x9400_0000); // bl, fixed up below
+                }
+            }
             // Pad so forward branches land inside, then read the flags out.
             code.extend([0xd503_201f; 4]); // nop
             code.push(0xd53b_4200 | 29); // mrs x29, nzcv
             code.push(SVC);
+            if !callee.is_empty() {
+                let start = code.len();
+                code.extend(&callee);
+                for i in 0..start {
+                    if code[i] == 0x9400_0000 {
+                        code[i] = 0x9400_0000 | ((start - i) as u32 & 0x03ff_ffff);
+                    }
+                }
+            }
             let mut args = [0u64; 8];
             for a in args.iter_mut() {
                 *a = match rnd() % 4 {
