@@ -139,6 +139,41 @@ pub fn crosvm_exe(layout: &Layout) -> PathBuf {
     layout.engine().join("crosvm").join("crosvm.exe")
 }
 
+/// Mesa's OpenGL on Direct3D 12 (GLOn12) for the DirectX renderer: the
+/// files NekoPlayer ships in `engine\directx\` (MIT, see the license there).
+const DIRECTX_FILES: [&str; 3] = ["opengl32.dll", "libgallium_wgl.dll", "dxil.dll"];
+
+/// The crosvm executable for the DirectX renderer: gfxstream loads
+/// `opengl32.dll` by name, and Windows looks next to the executable before
+/// System32, so crosvm runs from `engine\crosvm-directx\` with Mesa's
+/// OpenGL next to it (hard links to crosvm's own files, refreshed when they
+/// change). None if the DirectX files are missing.
+fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
+    let mesa = layout.engine().join("directx");
+    if !DIRECTX_FILES.iter().all(|f| mesa.join(f).exists()) {
+        return Ok(None);
+    }
+    let src = layout.engine().join("crosvm");
+    let dir = layout.engine().join("crosvm-directx");
+    fs::create_dir_all(&dir)?;
+    let same = |a: &Path, b: &Path| match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.len() == y.len() && x.modified().ok() == y.modified().ok(),
+        _ => false,
+    };
+    let crosvm_files = ["crosvm.exe", "r8Brain.dll", "libslirp-0.dll"].map(|f| (src.join(f), dir.join(f)));
+    let mesa_files = DIRECTX_FILES.map(|f| (mesa.join(f), dir.join(f)));
+    for (from, to) in crosvm_files.iter().chain(mesa_files.iter()) {
+        if same(from, to) {
+            continue;
+        }
+        let _ = fs::remove_file(to);
+        if fs::hard_link(from, to).is_err() {
+            fs::copy(from, to)?;
+        }
+    }
+    Ok(Some(dir.join("crosvm.exe")))
+}
+
 /// NekoPlayer ships these with its release; if one is missing, the release
 /// is incomplete (nothing to download from Google).
 pub fn crosvm_ready(layout: &Layout) -> bool {
@@ -200,7 +235,13 @@ struct BootTimes {
 impl Vm {
     /// Prepares the disks of `data\instances\<instance_id>\` and starts Android.
     pub fn start(layout: &Layout, instance_id: &str, spec: &AndroidSpec) -> Result<Self, StartError> {
-        let exe = crosvm_exe(layout);
+        // DirectX: crosvm next to Mesa's OpenGL on Direct3D 12 (OpenGL if the
+        // files are missing).
+        let directx = match spec.renderer {
+            Renderer::DirectX => directx_crosvm(layout)?,
+            _ => None,
+        };
+        let exe = directx.clone().unwrap_or_else(|| crosvm_exe(layout));
         let sdk = layout.engine().join("sdk");
         let emulator = sdk.join("emulator");
         // A missing DLL would not end crosvm but stop it at an invisible error box.
@@ -294,17 +335,25 @@ impl Vm {
         // Graphics: OpenGL is the graphics driver's own OpenGL; DirectX and Vulkan
         // go through ANGLE (from Google's emulator package), which turns
         // Android's OpenGL ES into Direct3D 11 or Vulkan.
-        // DirectX (ANGLE on D3D11) does not work yet: ANGLE's D3D11 display has
-        // no EGL_KHR_fence_sync, which gfxstream needs for every guest fence
-        // (Google's ANGLE 2.1.22762 then crashes in libGLESv2 once Android
-        // draws; ANGLE 2.1.27977 boots but the screen stays white). Until that
-        // is solved it runs as OpenGL.
+        // DirectX runs gfxstream's OpenGL path on Mesa's OpenGL on Direct3D 12
+        // (see `directx_crosvm`). ANGLE on Direct3D 11 does not work under
+        // gfxstream: its D3D11 backend is built for one GPU thread, gfxstream
+        // renders from many (crashes, see crates/neko-egl).
         let angle = match spec.renderer {
             Renderer::OpenGl | Renderer::DirectX => None,
             Renderer::Vulkan => Some("vulkan"),
         };
-        // NEKO_ANGLE_DIR: another ANGLE build (libEGL.dll, libGLESv2.dll) for tests.
-        let angle_dir = std::env::var_os("NEKO_ANGLE_DIR").map(PathBuf::from).unwrap_or_else(|| emulator.join("lib64").join("gles_angle"));
+        // ANGLE for the Vulkan renderer: NekoPlayer's own build in engine\angle\
+        // (newer than the one in Google's emulator package), else Google's.
+        // NEKO_ANGLE_DIR picks another build for tests.
+        let own_angle = layout.engine().join("angle");
+        let angle_dir = std::env::var_os("NEKO_ANGLE_DIR").map(PathBuf::from).unwrap_or_else(|| {
+            if own_angle.join("libGLESv2.dll").exists() && own_angle.join("libEGL.dll").exists() {
+                own_angle
+            } else {
+                emulator.join("lib64").join("gles_angle")
+            }
+        });
         let path = match angle {
             Some(_) => std::env::join_paths(std::iter::once(angle_dir).chain(std::env::split_paths(&path)))
             .map_err(io::Error::other)?,
@@ -329,6 +378,10 @@ impl Vm {
         command.envs(readahead::recording_env(&trace)).env("CROSVM_DISK_CONTROL", &control);
         // Emulator-wide mute: while this file exists crosvm plays silence (patch 0018).
         command.env("CROSVM_AUDIO_MUTE_FILE", dir.join(AUDIO_MUTE_FILE));
+        if directx.is_some() {
+            // Mesa's Gallium driver: OpenGL on Direct3D 12.
+            command.env("GALLIUM_DRIVER", "d3d12");
+        }
         if let Some(platform) = angle {
             command.env("ANDROID_EGL_ON_EGL", "1").env("ANGLE_DEFAULT_PLATFORM", platform);
         }
