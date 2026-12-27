@@ -133,6 +133,20 @@ fn manifest_tree() -> Element {
         ],
         vec![
             el("uses-sdk", vec![a("minSdkVersion", MIN_SDK, Int(34)), a("targetSdkVersion", TARGET_SDK, Int(37))], vec![]),
+            // Since Android 11 an app only sees the apps it declares: every app
+            // with a launcher entry.
+            el(
+                "queries",
+                vec![],
+                vec![el(
+                    "intent",
+                    vec![],
+                    vec![
+                        el("action", vec![a("name", NAME, Str("android.intent.action.MAIN"))], vec![]),
+                        el("category", vec![a("name", NAME, Str("android.intent.category.LAUNCHER"))], vec![]),
+                    ],
+                )],
+            ),
             el(
                 "application",
                 vec![
@@ -165,7 +179,6 @@ fn manifest_tree() -> Element {
                                 el("action", vec![a("name", NAME, Str("android.intent.action.MAIN"))], vec![]),
                                 el("category", vec![a("name", NAME, Str("android.intent.category.HOME"))], vec![]),
                                 el("category", vec![a("name", NAME, Str("android.intent.category.DEFAULT"))], vec![]),
-                                el("category", vec![a("name", NAME, Str("android.intent.category.LAUNCHER"))], vec![]),
                             ],
                         ),
                     ],
