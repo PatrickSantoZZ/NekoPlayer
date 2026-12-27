@@ -243,13 +243,16 @@ impl NekoApp {
         // An app, not a document: labels are not selectable, and so they never
         // take the press that should move the window by its title bar.
         cc.egui_ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
-        let (settings, instance): (Settings, InstanceConfig) = match storage_error {
+        let (settings, mut instance): (Settings, InstanceConfig) = match storage_error {
             None => (
                 store::load(&layout.settings_file()),
                 store::load(&instance_file(&layout)),
             ),
             Some(_) => Default::default(),
         };
+        if instance.migrate() && storage_error.is_none() {
+            let _ = store::save(&instance, &instance_file(&layout));
+        }
         let owner = native_window(cc);
         #[cfg(windows)]
         if let Some(window) = owner {

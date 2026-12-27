@@ -63,9 +63,34 @@ pub struct InstanceConfig {
     pub name: String,
     /// Android version and virtual hardware (`[android]` table in instance.toml).
     pub android: AndroidSpec,
+    /// Which one-time changes this file has had (see [`Self::migrate`]).
+    /// Missing in files from before 0.1.5, which reads as 0.
+    #[serde(default)]
+    pub format: u32,
 }
 
+/// The newest [`InstanceConfig::format`].
+const INSTANCE_FORMAT: u32 = 1;
+
 impl InstanceConfig {
+    /// One-time changes for instances from older versions; true if the file
+    /// should be saved again.
+    ///
+    /// - 1 (0.1.5): Nyanslator, NekoPlayer's own ARM translation, became the
+    ///   default. Up to 0.1.3 Google's translation was the only usable choice,
+    ///   so every instance names it; those switch to Nyanslator once. Choosing
+    ///   Google again in the settings sticks.
+    pub fn migrate(&mut self) -> bool {
+        if self.format >= INSTANCE_FORMAT {
+            return false;
+        }
+        if self.format < 1 && self.android.arm_translation == neko_engine::ArmTranslation::Google {
+            self.android.arm_translation = neko_engine::ArmTranslation::Nyanslator;
+        }
+        self.format = INSTANCE_FORMAT;
+        true
+    }
+
     /// The name to show, or `None` if the user has not set one.
     pub fn display_name(&self) -> Option<&str> {
         let name = self.name.trim();
@@ -120,6 +145,22 @@ mod tests {
         assert!(settings_path.with_extension("toml.broken").exists());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn instances_from_before_0_1_5_move_to_nyanslator_once() {
+        use neko_engine::ArmTranslation;
+        let old: InstanceConfig = toml::from_str("[android]\narm_translation = \"google\"\n").unwrap();
+        let mut instance = old.clone();
+        assert_eq!(instance.format, 0);
+        assert!(instance.migrate());
+        assert_eq!((instance.android.arm_translation, instance.format), (ArmTranslation::Nyanslator, INSTANCE_FORMAT));
+        // Google chosen afterwards stays.
+        instance.android.arm_translation = ArmTranslation::Google;
+        let again: InstanceConfig = toml::from_str(&toml::to_string(&instance).unwrap()).unwrap();
+        let mut again = again;
+        assert!(!again.migrate());
+        assert_eq!(again.android.arm_translation, ArmTranslation::Google);
     }
 
     #[test]
