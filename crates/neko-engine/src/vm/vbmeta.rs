@@ -86,7 +86,7 @@ fn le_u32(b: &[u8], at: usize) -> u32 {
 }
 
 /// GPT partitions: name and first sector.
-fn gpt_partitions(file: &mut File) -> io::Result<Vec<(String, u64)>> {
+pub(super) fn gpt_partitions(file: &mut File) -> io::Result<Vec<(String, u64)>> {
     let header = read_at(file, SECTOR, 92)?;
     if &header[..8] != b"EFI PART" {
         return Err(invalid("system image has no GPT".into()));
@@ -138,7 +138,7 @@ fn chained_partitions(vbmeta: &[u8]) -> io::Result<Vec<String>> {
 }
 
 /// Byte offset in the file and size of logical partition `name` inside `super`.
-fn logical_partition(file: &mut File, super_start: u64, name: &str) -> io::Result<(u64, u64)> {
+pub(super) fn logical_partition(file: &mut File, super_start: u64, name: &str) -> io::Result<(u64, u64)> {
     let metadata = super_start + LP_METADATA_OFFSET;
     let header = read_at(file, metadata, 128)?;
     if le_u32(&header, 0) != LP_METADATA_MAGIC {

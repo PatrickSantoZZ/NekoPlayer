@@ -329,6 +329,12 @@ pub fn install(layout: &Layout, plan: &Plan, progress: &Progress) -> io::Result<
         check(part, &zip, progress)?;
         unpack(part, &zip, &sdk.join(&part.dest), progress)?;
         fs::remove_file(&zip)?;
+        // Nyanslator's boot files come from the Android image: built right away,
+        // so the first start does not wait for them (it retries if this fails).
+        let nyanslator = layout.engine().join("nyanslator");
+        if part.kind == PartKind::Android && nyanslator.join(crate::vm::nyandisk::LIBRARY).is_file() {
+            crate::vm::prepare_nyanslator(layout, &nyanslator, &sdk.join(&part.dest));
+        }
     }
     Ok(())
 }

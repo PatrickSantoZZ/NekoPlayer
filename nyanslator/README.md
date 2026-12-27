@@ -66,11 +66,18 @@ Not in the repository (see `.gitignore`), made again like this:
    `llvm-ar rcs`). No NDK needed.
 2. `cargo +1.99.1 build --release -p nyan-bridge --target x86_64-linux-android`,
    then `llvm-objcopy --strip-debug target/x86_64-linux-android/release/libnyanslator.so boot/libnyanslator.so`.
-3. `boot/orig_system_ext_lib64/`: the guest's `/system_ext/lib64` libraries
-   (adb pull), which the disk image mounts again beside the bridge.
-4. `python tools/mkcpio.py boot/initrd.cpio tools/fstab.ranchu.full` (first-stage fstab) and
-   `python tools/mkdisk.py boot/nyanslator.img boot/libnyanslator.so boot/orig_system_ext_lib64`.
-5. Start NekoPlayer with `NEKO_NYANSLATOR_DIR=<this folder>\boot`.
+3. Copy `boot/libnyanslator.so` into NekoPlayer's `data\engine\nyanslator\`.
+   NekoPlayer builds `initrd.cpio` (the image's first-stage fstab plus
+   Nyanslator's mounts) and `nyanslator.img` (the image's own
+   `/system_ext/lib64` beside the bridge) there itself, from the installed
+   Android image, whenever the image or the library changes
+   (`crates/neko-engine/src/vm/nyandisk.rs`; errors in `logs\nyanslator.log`).
+   That is how users get them too: nothing of Google's is shipped.
+
+The Python tools `tools/mkcpio.py` and `tools/mkdisk.py` made the first
+versions of these files (with `boot/orig_system_ext_lib64/` pulled by adb);
+with `NEKO_NYANSLATOR_DIR=<this folder>\boot` NekoPlayer uses a folder of
+ready files, and rebuilds them there too if it holds `libnyanslator.so`.
 
 Developer properties (set with adb before the app starts unless noted):
 `debug.nyanslator.prof=1` (profile every 15 s in logcat),

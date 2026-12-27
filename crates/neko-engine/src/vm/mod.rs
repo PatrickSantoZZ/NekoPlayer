@@ -17,6 +17,7 @@ mod boost;
 mod disks;
 mod foreground;
 mod modem;
+pub mod nyandisk;
 mod readahead;
 mod stats;
 mod vbmeta;
@@ -262,7 +263,7 @@ impl Vm {
         let first_start = disks.prepare(&image, &mke2fs, spec.data_partition_gb)?;
 
         let serial = stable_serial(&dir, instance_id)?;
-        let nyanslator = nyanslator_dir(layout, spec);
+        let nyanslator = nyanslator_dir(layout, spec, &image);
         let mut initrd = fs::read(image.join("ramdisk.img"))?;
         let vbmeta = vbmeta::digest(&image.join("system.img"))?;
         // NekoPlayer's key (made once if missing); Android lets it in on the first boot.
@@ -1121,14 +1122,39 @@ fn arguments(
 /// Nyanslator's boot files (`initrd.cpio`, `nyanslator.img`) when the instance
 /// uses NekoPlayer's own translator: `data\engine\nyanslator`, or the folder in
 /// NEKO_NYANSLATOR_DIR (developer builds; it turns Nyanslator on regardless of
-/// the setting). `None` means Google's translation: chosen, or the files are
-/// missing (Android still starts then).
-fn nyanslator_dir(layout: &Layout, spec: &AndroidSpec) -> Option<PathBuf> {
-    let complete = |dir: PathBuf| (dir.join("initrd.cpio").is_file() && dir.join("nyanslator.img").is_file()).then_some(dir);
-    if let Some(dev) = std::env::var_os("NEKO_NYANSLATOR_DIR") {
-        return complete(PathBuf::from(dev));
+/// the setting). Where `libnyanslator.so` is, the two files are first built
+/// from the Android image in `image` (see [`nyandisk`]). `None` means Google's
+/// translation: chosen, or the files are missing or could not be built
+/// (Android still starts then; why is in `logs\nyanslator.log`).
+fn nyanslator_dir(layout: &Layout, spec: &AndroidSpec, image: &Path) -> Option<PathBuf> {
+    let dir = match std::env::var_os("NEKO_NYANSLATOR_DIR") {
+        Some(dev) => PathBuf::from(dev),
+        None if spec.arm_translation == ArmTranslation::Nyanslator => layout.engine().join("nyanslator"),
+        None => return None,
+    };
+    if dir.join(nyandisk::LIBRARY).is_file() && !prepare_nyanslator(layout, &dir, image) {
+        return None;
     }
-    (spec.arm_translation == ArmTranslation::Nyanslator).then(|| complete(layout.engine().join("nyanslator")))?
+    (dir.join("initrd.cpio").is_file() && dir.join("nyanslator.img").is_file()).then_some(dir)
+}
+
+/// Builds Nyanslator's boot files in `dir` from the Android image in `image`
+/// (see [`nyandisk::prepare`]). A failure goes to `logs\nyanslator.log`.
+pub fn prepare_nyanslator(layout: &Layout, dir: &Path, image: &Path) -> bool {
+    match nyandisk::prepare(dir, image) {
+        Ok(()) => {
+            let _ = fs::remove_file(layout.logs().join("nyanslator.log"));
+            true
+        }
+        Err(err) => {
+            let _ = fs::create_dir_all(layout.logs());
+            let _ = fs::write(
+                layout.logs().join("nyanslator.log"),
+                format!("Nyanslator's boot files could not be built from {}: {err}\n", image.display()),
+            );
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1153,14 +1179,14 @@ mod tests {
         let layout = Layout::at(&root);
         let spec = AndroidSpec::default();
         assert_eq!(spec.arm_translation, ArmTranslation::Nyanslator);
-        assert_eq!(nyanslator_dir(&layout, &spec), None, "files missing: Google's translation");
+        assert_eq!(nyanslator_dir(&layout, &spec, &root), None, "files missing: Google's translation");
         let dir = layout.engine().join("nyanslator");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("initrd.cpio"), b"x").unwrap();
         fs::write(dir.join("nyanslator.img"), b"x").unwrap();
-        assert_eq!(nyanslator_dir(&layout, &spec), Some(dir));
+        assert_eq!(nyanslator_dir(&layout, &spec, &root), Some(dir));
         let google = AndroidSpec { arm_translation: ArmTranslation::Google, ..AndroidSpec::default() };
-        assert_eq!(nyanslator_dir(&layout, &google), None);
+        assert_eq!(nyanslator_dir(&layout, &google, &root), None);
         let _ = fs::remove_dir_all(&root);
     }
 
