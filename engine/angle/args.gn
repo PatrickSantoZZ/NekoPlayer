@@ -1,0 +1,11 @@
+# ANGLE for NekoPlayer's Vulkan renderer (OpenGL ES on the host's Vulkan driver).
+is_debug = false
+is_component_build = false
+target_cpu = "x64"
+symbol_level = 1
+angle_enable_vulkan = true
+angle_enable_d3d11 = false
+angle_enable_gl = false
+angle_enable_null = false
+angle_enable_swiftshader = false
+angle_build_tests = false

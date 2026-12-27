@@ -155,13 +155,45 @@ Android's kernel log and logcat, the host agent's log and the setup log.
 
 ### Release builds on GitHub
 
-`.github/workflows/release.yml` builds NekoPlayer and crosvm on GitHub's
-Windows machines and packs them into `NekoPlayer-<version>-windows-x64.zip`
-(with the license texts). Pushing a version tag
-(`v0.1.0`, ...) creates a draft release with the zip; "Run workflow" on the
-Actions page builds the zip without a release. Google's parts are not in the
-zip: NekoPlayer's setup assistant downloads them on the first start, after the
-user has accepted Google's license.
+`.github/workflows/release.yml` builds NekoPlayer, crosvm, Nyanslator's
+bridge (`libnyanslator.so`) and ANGLE on GitHub's Windows machines, adds Mesa's
+OpenGL on Direct3D 12 (mesa-dist-win) and packs everything into
+`NekoPlayer-<version>-windows-x64.zip` (with the license texts). Pushing a
+version tag (`v0.1.0`, ...) creates a draft release with the zip and the notes
+in `docs/releases/<tag>.md`; "Run workflow" on the Actions page builds the zip
+without a release. ANGLE is rebuilt only when `engine/angle` changes (cached).
+Google's parts and Microsoft's `dxil.dll` are not in the zip: NekoPlayer's
+setup assistant downloads them, after the user has accepted the license.
+
+### Nyanslator's bridge
+
+```powershell
+python nyanslator\tools\mkstubs.py build nyanslator\sysroot\x86_64
+cd nyanslator
+cargo +1.99.1 build --release -p nyan-bridge --target x86_64-linux-android
+```
+
+It links against stubs of Android's libraries made from
+`nyanslator/sysroot/symbols.txt` (names and versions only, like the NDK's).
+Copy the stripped `libnyanslator.so` into `data\engine\nyanslator\`; NekoPlayer
+builds the rest of Nyanslator's boot files from the installed Android image.
+
+### ANGLE (Vulkan renderer)
+
+```powershell
+.\engine\angle\build.ps1 -Dist D:\NekoPlayer
+```
+
+Google's ANGLE at the commit in `engine/angle/UPSTREAM`, unchanged, with
+`engine/angle/args.gn` (Vulkan only). Needs Python and Visual Studio 2022 with
+a Windows 11 SDK; downloads several GB the first time.
+
+### Mesa (DirectX renderer)
+
+`opengl32.dll` and `libgallium_wgl.dll` from mesa-dist-win's MSVC build
+(version and checksums in `release.yml`) go into `data\engine\directx\`.
+Direct3D 12 only accepts Mesa's shaders signed by Microsoft's `dxil.dll`,
+which the setup assistant downloads from Microsoft when DirectX is chosen.
 
 ### Run
 
@@ -178,5 +210,8 @@ user has accepted Google's license.
 | Google Play services / GApps | Google, proprietary | Planned: optional; microG as the open alternative |
 | crosvm | Google (BSD-style) | `engine\crosvm\build.ps1` fetches the source; only NekoPlayer's patches are in this repository |
 | gfxstream renderer (`libgfxstream_backend.dll`) | Google (Apache 2.0), part of the Android Emulator | The setup assistant unpacks it from the emulator package |
+| ANGLE (Vulkan renderer) | Google (BSD-style) and others | `engine\angle\build.ps1` fetches the source; the release zip has the built DLLs and their licenses |
+| Mesa, OpenGL on Direct3D 12 (DirectX renderer) | Mesa (MIT) and others | From mesa-dist-win's release; the release zip has the DLLs and their licenses |
+| DXIL validator (`dxil.dll`) | Microsoft, proprietary (redistributable on terms that would bind every user) | The setup assistant downloads it from Microsoft's DirectX Shader Compiler release, after you agree |
 
 Do not open pull requests that add any of these files.

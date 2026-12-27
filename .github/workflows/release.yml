@@ -7,7 +7,12 @@
 #
 # Nothing licensed is packed: Google's parts (graphics from the Android
 # Emulator, platform tools, the Android image) are downloaded by each user from
-# Google by NekoPlayer's setup assistant, after accepting Google's license.
+# Google by NekoPlayer's setup assistant, after accepting Google's license, and
+# so is Microsoft's dxil.dll for the DirectX renderer. Packed are NekoPlayer's
+# own programs, crosvm, Nyanslator's bridge (libnyanslator.so), ANGLE for the
+# Vulkan renderer (built here from Google's source) and Mesa's OpenGL on
+# Direct3D 12 for the DirectX renderer (MIT, from mesa-dist-win), each with
+# its license texts.
 name: Release
 
 on:
@@ -19,7 +24,35 @@ permissions:
   contents: write
 
 jobs:
+  # ANGLE takes long to build: only when engine/angle changes (cached otherwise).
+  angle:
+    runs-on: windows-2025
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cached build
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: angle-dist
+          key: angle-${{ hashFiles('engine/angle/**') }}
+
+      - name: Build ANGLE
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          .\engine\angle\build.ps1 -Dist "$env:GITHUB_WORKSPACE\angle-dist" -WorkDir "C:\angle"
+
+      - name: Keep ANGLE
+        uses: actions/upload-artifact@v7
+        with:
+          name: angle
+          path: angle-dist
+
   windows:
+    needs: angle
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -42,6 +75,46 @@ jobs:
         shell: pwsh
         run: .\engine\crosvm\build.ps1 -Dist "$env:RUNNER_TEMP\NekoPlayer"
 
+      - name: Build Nyanslator's bridge
+        # libnyanslator.so (Android x86-64), linked against stubs of Android's
+        # libraries (nyanslator/sysroot/symbols.txt); the rest of Nyanslator's
+        # boot files are made on each PC from the Android image.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.99.1 --profile minimal --target x86_64-linux-android
+          python nyanslator\tools\mkstubs.py build nyanslator\sysroot\x86_64
+          if ($LASTEXITCODE -ne 0) { throw "stubs failed" }
+          Push-Location nyanslator
+          cargo +1.99.1 build --release --locked -p nyan-bridge --target x86_64-linux-android
+          if ($LASTEXITCODE -ne 0) { throw "bridge build failed" }
+          Pop-Location
+          $dest = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\NekoPlayer\data\engine\nyanslator"
+          & "C:\Program Files\LLVM\bin\llvm-objcopy.exe" --strip-debug nyanslator\target\x86_64-linux-android\release\libnyanslator.so "$dest\libnyanslator.so"
+          if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed" }
+
+      - name: ANGLE
+        uses: actions/download-artifact@v7
+        with:
+          name: angle
+          path: ${{ runner.temp }}/NekoPlayer
+
+      - name: Mesa (OpenGL on Direct3D 12)
+        # mesa-dist-win's MSVC build; checked against the files NekoPlayer was tested with.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = "$env:RUNNER_TEMP\mesa.7z"
+          Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "13E1EAC06EAE95235D9FC539479E76249AAE620073DB2A9F3724C25A4D92F48C") { throw "Mesa archive differs" }
+          $dest = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\NekoPlayer\data\engine\directx"
+          7z e -y "-o$dest" $archive "x64\opengl32.dll" "x64\libgallium_wgl.dll" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          $expected = @{ "opengl32.dll" = "096D79FD497F064D8B8876A2D836365F42F31755E08B0E80E2A86D71748FCD5F"; "libgallium_wgl.dll" = "05E99522986D33FA8189978E508ADB65C6CF4B37178373F6BC74950E81EBB560" }
+          foreach ($f in $expected.Keys) {
+            if ((Get-FileHash "$dest\$f" -Algorithm SHA256).Hash -ne $expected[$f]) { throw "$f differs" }
+          }
+
       - name: Install cargo-about
         # Collects the licenses of the Rust crates inside NekoPlayer.exe and crosvm.exe.
         run: cargo install cargo-about --locked --features cli
@@ -60,6 +133,13 @@ jobs:
           Copy-Item target\crosvm\src\LICENSE "$licenses\crosvm.txt"
           Invoke-WebRequest "https://gitlab.freedesktop.org/slirp/libslirp/-/raw/master/COPYRIGHT" -OutFile "$licenses\libslirp.txt"
           Copy-Item target\crosvm\r8brain-LICENSE.txt "$licenses\r8brain.txt"
+          # Mesa's OpenGL on Direct3D 12: Mesa, the LLVM it has built in (llvmpipe),
+          # Microsoft's DirectX headers and mesa-dist-win's build scripts.
+          $mesa = New-Item -ItemType Directory -Force "$licenses\mesa"
+          Invoke-WebRequest "https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.3.3/docs/license.rst" -OutFile "$mesa\Mesa.txt"
+          Invoke-WebRequest "https://raw.githubusercontent.com/llvm/llvm-project/main/llvm/LICENSE.TXT" -OutFile "$mesa\LLVM.txt"
+          Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/DirectX-Headers/main/LICENSE" -OutFile "$mesa\DirectX-Headers.txt"
+          Invoke-WebRequest "https://raw.githubusercontent.com/pal1000/mesa-dist-win/master/LICENSE" -OutFile "$mesa\mesa-dist-win.txt"
 
           # Rust crates compiled into the two programs (accepted licenses: about.toml).
           cargo about generate --workspace --config about.toml --manifest-path Cargo.toml -o "$licenses\NekoPlayer-crates.html" about.hbs
@@ -82,4 +162,11 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" --draft --title "NekoPlayer ${{ github.ref_name }}" --generate-notes
+        shell: pwsh
+        run: |
+          $notes = "docs\releases\${{ github.ref_name }}.md"
+          if (Test-Path $notes) {
+            gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" --draft --title "NekoPlayer ${{ github.ref_name }}" --notes-file $notes
+          } else {
+            gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" --draft --title "NekoPlayer ${{ github.ref_name }}" --generate-notes
+          }
