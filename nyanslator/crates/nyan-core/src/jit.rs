@@ -256,6 +256,14 @@ fn native_calls() -> bool {
     *ON.get_or_init(|| std::env::var_os("NYAN_NO_NATIVE_CALLS").is_none())
 }
 
+/// mfence for barriers and release stores as before (developer switch
+/// NYAN_MFENCE=1, for comparisons).
+fn old_fences() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NYAN_MFENCE").is_some())
+}
+
 /// Leaves translated code: back to the region entry's frame (native calls
 /// may have left return addresses below it), callee-saved registers, ret.
 /// rax holds the status.
@@ -7185,6 +7193,7 @@ impl Translator {
             }
             // DMB / DSB ISH (and SY): only a later load passing an earlier
             // store needs stopping on x86 (no non-temporal stores here).
+            Insn::Barrier if old_fences() => self.a.mfence(),
             Insn::Barrier => self.a.full_fence(),
             Insn::AcqRel { size, store, rt, rn } => {
                 let b = self.src(rn, Rcx);
@@ -7193,10 +7202,15 @@ impl Translator {
                     // consistent release / acquire): an xchg store, as
                     // compilers emit for seq_cst stores (a full barrier).
                     let v = self.src(rt, Rax);
-                    if v != Rax {
-                        self.a.mov_rr(true, Rax, v);
+                    if old_fences() {
+                        self.a.store(size, b, 0, v);
+                        self.a.mfence();
+                    } else {
+                        if v != Rax {
+                            self.a.mov_rr(true, Rax, v);
+                        }
+                        self.a.xchg_m(size, Mem::at(b, 0), Rax);
                     }
-                    self.a.xchg_m(size, Mem::at(b, 0), Rax);
                 } else {
                     // An x86 load already has acquire order.
                     match self.host(rt) {
