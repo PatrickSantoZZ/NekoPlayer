@@ -159,6 +159,24 @@ default, like the scalar ones and the interpreter (see `fp.rs`), so these
 instructions have no check afterwards; with A64-exact NaNs on, a NaN in any
 lane sends the instruction to the interpreter.
 
+Inlining (2026-12-27, `debug.nyanslator.inline=0` turns it off): a BL to a
+function of at most 24 instructions that returns with RET and has no
+indirect branch is translated into the caller's region: x30 is set and the
+code jumps on to the callee's blocks; the callee's RETs go to the
+instruction after the BL when x30 still holds its address, else they return
+normally. Registers stay in host registers across such calls (no write-back,
+no reload). One call site per callee per region, no nested inlining. In
+libil2cpp about 36,000 call sites qualify, most of them a clean-up helper in
+nearly every method (5 instructions on its common path). Azur Lane's lobby,
+3 + 3 runs: main thread 25.3 % against 25.8 % CPU, lower in every pair; the
+top region-entry spot (a 12-instruction il2cpp function) went from 0.82 % to
+0.08 % of all samples.
+
+Barriers: DMB / DSB ISH (and SY) are `lock or dword [rsp], 0` instead of
+`mfence` (as Linux does for smp_mb on x86-64); DMB ISHLD / ISHST need nothing
+on x86; STLR is an `xchg` store (one instruction, the compilers' seq_cst
+store). `debug.nyanslator.mfence=1` brings back the old code for comparisons.
+
 Flags around x86 flag-destroying instructions (A64's non-S instructions
 leave NZCV alone, x86's do not): when they came from CMP / CMN with an
 immediate whose source is unchanged, the compare runs again before its user
