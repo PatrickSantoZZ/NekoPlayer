@@ -43,6 +43,7 @@ nobody has to try the same thing again.
 | 2026-12-26 | same + disk path fixes (Windows cache kept, no double reads), audio silence release | 54.5 | 59.0 | (26.0) | (16.7) |
 | 2026-12-26 | same + native NEON the job workers used (FRECPE / FRSQRTE, vector shifts, BSL, FCVTZU, saturating FCVTZS) | **55.6** | **59.8** | (26.8) | (17.8) |
 | 2026-12-26 | same, 7 global registers (experiment) | 55.4 | 59.6 | (27.7) | (19.1) |
+| 2026-12-27 | Nyanslator "100 % native" (helperscan 27,519 -> 60 interpreter sites; interpreter 0.03 % at run time), inlining of small functions, cheaper barriers; UnityMain 66.4 %, job workers 4.7-5.5 % | **55.7** | **59.9** | (26.2) | (17.2) |
 
 The 2026-12-25 and 2026-12-26 runs took 7 minutes and include the way from the
 menu into the map, so their worst values are not comparable with the rows
