@@ -131,15 +131,13 @@ jobs:
           # License texts of everything else in the zip.
           $licenses = New-Item -ItemType Directory -Force "$root\licenses"
           Copy-Item target\crosvm\src\LICENSE "$licenses\crosvm.txt"
-          Invoke-WebRequest "https://gitlab.freedesktop.org/slirp/libslirp/-/raw/master/COPYRIGHT" -OutFile "$licenses\libslirp.txt"
+          Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 10 "https://gitlab.freedesktop.org/slirp/libslirp/-/raw/master/COPYRIGHT" -OutFile "$licenses\libslirp.txt"
           Copy-Item target\crosvm\r8brain-LICENSE.txt "$licenses\r8brain.txt"
           # Mesa's OpenGL on Direct3D 12: Mesa, the LLVM it has built in (llvmpipe),
           # Microsoft's DirectX headers and mesa-dist-win's build scripts.
+          # (kept in engine\directx\licenses, so the build needs no downloads for them)
           $mesa = New-Item -ItemType Directory -Force "$licenses\mesa"
-          Invoke-WebRequest "https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.3.3/docs/license.rst" -OutFile "$mesa\Mesa.txt"
-          Invoke-WebRequest "https://raw.githubusercontent.com/llvm/llvm-project/main/llvm/LICENSE.TXT" -OutFile "$mesa\LLVM.txt"
-          Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/DirectX-Headers/main/LICENSE" -OutFile "$mesa\DirectX-Headers.txt"
-          Invoke-WebRequest "https://raw.githubusercontent.com/pal1000/mesa-dist-win/master/LICENSE" -OutFile "$mesa\mesa-dist-win.txt"
+          Copy-Item engine\directx\licenses\* $mesa
 
           # Rust crates compiled into the two programs (accepted licenses: about.toml).
           cargo about generate --workspace --config about.toml --manifest-path Cargo.toml -o "$licenses\NekoPlayer-crates.html" about.hbs

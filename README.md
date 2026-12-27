@@ -29,6 +29,14 @@
   ([crosvm](https://chromium.googlesource.com/crosvm/crosvm) on the Windows
   Hypervisor Platform) with GPU graphics through Google's gfxstream. No
   QEMU, no Qt window, no background services.
+- **Its own ARM translator, Nyanslator.** Most games ship code for ARM phones
+  only. Nyanslator translates it to your PC's processor as native code: Azur
+  Lane's map 14-4 runs at an almost steady 60 FPS (55.7 on average, BlueStacks
+  56.2 on the same PC, see the [benchmarks](docs/BENCHMARKS.md)). Google's
+  translation is still there as a second choice.
+- **OpenGL, DirectX or Vulkan.** OpenGL is the default; DirectX (Mesa's OpenGL
+  on Direct3D 12) and Vulkan (ANGLE) are there for graphics drivers whose
+  OpenGL makes trouble.
 - **Android 17 with Google Play**, straight from Google. No root, nothing
   modified.
 - **Setup on the first start.** NekoPlayer shows what it needs from Google and
@@ -36,13 +44,14 @@
   checked, and a cancelled download picks up where it stopped.
 - **Move over from BlueStacks.** Pick your apps and NekoPlayer copies them
   over, with split APKs, OBB files and game data (`Android/data`).
-- **Tools at hand:** back, home and recent apps; fullscreen; in-app volume;
+- **Tools at hand:** back, home and recent apps; fullscreen; a volume slider
+  and mute switch per Android sound stream;
   screenshots; install apps (`.apk`, and app bundles `.apkm`, `.xapk`,
   `.apks`) and copy files, also by drag and drop;
   clipboard in both directions; rotate to portrait; shake; GPS location;
   a performance overlay (FPS, CPU, RAM).
 - **Settings you know from other players:** CPU cores, RAM, priority,
-  resolution, DPI and refresh rate.
+  resolution, DPI, refresh rate, graphics renderer and ARM translation.
 - **Portable.** Everything lives in the NekoPlayer folder. Move it, copy it,
   or delete it to uninstall.
 - **German and English.**
@@ -51,12 +60,12 @@
 
 | What | Why |
 |---|---|
-| Windows 10 or 11, 64-bit | Only platform for now |
+| Windows 10 or 11, 64-bit | Only platform for now (Linux is planned, see the [roadmap](docs/ROADMAP.md)) |
 | CPU virtualization on (AMD SVM / Intel VT-x, in the BIOS/UEFI) | Android runs in a virtual machine |
 | **Windows Hypervisor Platform** turned on | See [how to turn it on](BUILDING.md#enable-windows-hypervisor-platform) |
 | 8 GB RAM or more | Android gets 4 GB by default (you can change it) |
 | About 4 GB free disk space, plus room for your games | Android and the graphics parts |
-| Internet on the first start | Google's parts are downloaded from Google |
+| Internet on the first start | Google's parts are downloaded from Google (and, for DirectX, Microsoft's DXIL validator from Microsoft) |
 
 ## Getting started
 
@@ -71,10 +80,10 @@
 
 ## Good to know
 
-- **ARM games run through Google's ARM translation.** Most games ship ARM code
-  only. Google's translation is free to use but slower than the licensed one
-  BlueStacks uses, so heavy scenes can run at a lower frame rate (Azur Lane
-  battles: about 45 FPS instead of 56).
+- **Nyanslator is new.** It is tested mostly with Azur Lane and on AMD
+  processors. If a game crashes or misbehaves with it, switch to Google's
+  translation in the settings (Settings → Performance → ARM translation) and
+  please report the game in an issue.
 - **Key mapping is not there yet.** Gamepad and shortcuts come later.
 - **Portrait mode** shows Android upright in the middle of the window, with
   bars at the sides. A real portrait window is planned.
@@ -89,8 +98,8 @@ What comes next is in the [roadmap](docs/ROADMAP.md); all speed measurements, wi
 - **Portable:** nothing outside the NekoPlayer folder, no registry entries.
 - **Open source, legally clean:** this repository contains only NekoPlayer's
   own code. Licensed third-party parts (Android Emulator parts, system
-  images, Google apps) are downloaded by you, from the official source,
-  under their own licenses.
+  images, Google apps, Microsoft's DXIL validator) are downloaded by you,
+  from the official source, under their own licenses.
 - **Modding-friendly:** ADB can be turned on in the settings. It is off by
   default and only reachable from `127.0.0.1`.
 
