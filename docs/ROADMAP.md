@@ -126,9 +126,11 @@ settings and controls are built once, on the engine that stays.
 
 ## Phase 3 – Own Android setup
 
-- **NekoLauncher (next, after the boot fixes in 0.1.6):** our own home
-  launcher, written in Rust (egui on Android), with the same look as the
-  player; replaces the Pixel Launcher.
+- **NekoLauncher** ✅ (0.1.6): NekoPlayer's own home screen, Rust and egui in
+  a NativeActivity: app grid with Android's icons, folders, search, recent
+  apps, Android's wallpaper, the kitty as logo and app icon. NekoPlayer
+  builds and signs the APK on the PC and makes it the home screen after
+  each boot; Google's Pixel Launcher stays as a setting.
 - One image: Google Play, no root (decided 2026-12-12).
 - Import from BlueStacks (☰ menu): APK with split APKs, OBB and Android/data,
   straight from BlueStacks into the instance, nothing stored in between ✅
@@ -169,7 +171,7 @@ Quick start through snapshots is not planned: too much work for what it saves.
   read from the disk itself.
 - Nyanslator on Intel processors (only tested on AMD so far).
 
-## Multi-instance (later)
+## Multi-instance (next, 0.1.6)
 
 Several Androids at the same time, each in its own window, for players who
 keep many games open (BlueStacks has this too). The engine is already built
@@ -190,25 +192,9 @@ instances ("sync", e.g. for rerolls).
 All instances share the processor and the disk; on a hard disk, two instances
 booting at the same time slow each other down.
 
-## Phase 5 – Linux (CachyOS and other distributions)
+## Own gfxstream build (after multi-instance, 0.1.6)
 
-The core already fits Linux: crosvm is a Linux program at heart (KVM, X11 and
-Wayland windows), Nyanslator runs inside Android and does not care about the
-host, gfxstream comes in Google's Linux emulator package too, and the player's
-interface (egui) is cross-platform. What is Windows-only today:
-
-- NekoPlayer's crosvm patches: display, audio, vsock, battery, disk cache,
-  mouse (Linux needs counterparts only where crosvm lacks them, e.g. audio
-  through PipeWire, mouse wheel and Back button).
-- The player's Windows parts: embedding the Android window, priority and
-  booster, clipboard, the pipes of the ADB switch, the disk read-ahead and
-  held handles built around Windows' file cache.
-- The setup assistant: Google's Linux packages instead of the Windows zips;
-  `mke2fs` comes with the system.
-- The DirectX renderer (Windows only); OpenGL and Vulkan go to Mesa or the
-  graphics driver directly.
-
-**Own gfxstream build, for Linux and Windows.** gfxstream (the Android
+gfxstream (the Android
 graphics bridge, Apache-2.0) currently comes as a finished DLL from a pinned
 build of Google's Android Emulator (37.3.10), and the setup assistant
 downloads the whole 456 MB package for it. Building it ourselves from Google's
@@ -228,12 +214,32 @@ open sources and shipping it in the zip, on Windows too, would:
 It no longer promises speed: all three renderers run 14-4 equally fast, and
 the render thread is far from its limit.
 
+Shipped for Windows first; Phase 5 then uses the same build on Linux.
+
+## Phase 5 – Linux (CachyOS and other distributions)
+
+The core already fits Linux: crosvm is a Linux program at heart (KVM, X11 and
+Wayland windows), Nyanslator runs inside Android and does not care about the
+host, gfxstream comes in Google's Linux emulator package too, and the player's
+interface (egui) is cross-platform. What is Windows-only today:
+
+- NekoPlayer's crosvm patches: display, audio, vsock, battery, disk cache,
+  mouse (Linux needs counterparts only where crosvm lacks them, e.g. audio
+  through PipeWire, mouse wheel and Back button).
+- The player's Windows parts: embedding the Android window, priority and
+  booster, clipboard, the pipes of the ADB switch, the disk read-ahead and
+  held handles built around Windows' file cache.
+- The setup assistant: Google's Linux packages instead of the Windows zips;
+  `mke2fs` comes with the system.
+- The DirectX renderer (Windows only); OpenGL and Vulkan go to Mesa or the
+  graphics driver directly.
+
 Steps: 1. crosvm boots NekoPlayer's Android on KVM, with Nyanslator's disk and
 gfxstream, in crosvm's own window (developed in WSL2 with KVM, then tested on
 real CachyOS with an Intel CPU) · 2. the player on Linux: embedded window,
 audio, clipboard, ADB switch · 3. setup assistant with Google's Linux
-packages · 4. own gfxstream build, shipped for Linux and Windows · 5. Linux
-build in the release workflow, packaged (e.g. AppImage).
+packages, with NekoPlayer's own gfxstream build · 4. Linux build in the release
+workflow, packaged (e.g. AppImage).
 
 macOS is a bigger step: crosvm does not run there, so the engine would need
 Apple's Hypervisor or Virtualization framework. On Apple Silicon Android's
