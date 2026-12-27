@@ -123,8 +123,9 @@ settings and controls are built once, on the engine that stays.
 
 ## Phase 3 – Own Android setup
 
-- **NekoHome:** our own home launcher, written in Rust (egui on Android),
-  with the same look as the player.
+- **NekoHome (next, after 0.1.5):** our own home launcher, written in Rust
+  (egui on Android), with the same look as the player; replaces the Pixel
+  Launcher.
 - One image: Google Play, no root (decided 2026-12-12).
 - Import from BlueStacks (☰ menu): APK with split APKs, OBB and Android/data,
   straight from BlueStacks into the instance, nothing stored in between ✅
@@ -168,9 +169,52 @@ Google's open sources would:
 
 Quick start through snapshots is not planned: too much work for what it saves.
 
+## Open on Windows (after 0.1.5)
+
+- "System isn't responding" while booting, on PCs with many old crash reports:
+  Android's tombstone collection reads them on its main thread, which takes
+  long on a hard disk. NekoPlayer should notice large old reports and let
+  Android replace them with small ones, without root.
+- Three background "failed to complete startup" reports on every boot (Play
+  services, keyboard, restore; no dialog), caused by the boot's disk reads on a
+  hard disk.
+- Remove the unused Direct3D 11 path (`crates/neko-egl` and its ANGLE
+  patches); DirectX runs on Mesa's OpenGL on Direct3D 12.
+- Nyanslator on Intel processors (only tested on AMD so far).
+
+## Phase 5 – Linux (CachyOS and other distributions)
+
+The core already fits Linux: crosvm is a Linux program at heart (KVM, X11 and
+Wayland windows), Nyanslator runs inside Android and does not care about the
+host, gfxstream comes in Google's Linux emulator package too, and the player's
+interface (egui) is cross-platform. What is Windows-only today:
+
+- NekoPlayer's crosvm patches: display, audio, vsock, battery, disk cache,
+  mouse (Linux needs counterparts only where crosvm lacks them, e.g. audio
+  through PipeWire, mouse wheel and Back button).
+- The player's Windows parts: embedding the Android window, priority and
+  booster, clipboard, the pipes of the ADB switch, the disk read-ahead and
+  held handles built around Windows' file cache.
+- The setup assistant: Google's Linux packages instead of the Windows zips;
+  `mke2fs` comes with the system.
+- The DirectX renderer (Windows only); OpenGL and Vulkan go to Mesa or the
+  graphics driver directly.
+
+Steps: 1. crosvm boots NekoPlayer's Android on KVM, with Nyanslator's disk and
+gfxstream, in crosvm's own window (developed in WSL2 with KVM, then tested on
+real CachyOS with an Intel CPU) · 2. the player on Linux: embedded window,
+audio, clipboard, ADB switch · 3. setup assistant with Google's Linux
+packages · 4. Linux build in the release workflow, packaged (e.g. AppImage).
+
+macOS is a bigger step: crosvm does not run there, so the engine would need
+Apple's Hypervisor or Virtualization framework. On Apple Silicon Android's
+ARM64 image would run natively, without any translation.
+
 ## Long-term research
 
-- **Own ARM translation.** Azur Lane and most games ship ARM64 code only, so
+- **Own ARM translation: done in 0.1.5 (Nyanslator,** see `nyanslator/` and the
+  [benchmarks](BENCHMARKS.md): 14-4 at 55.7 FPS, BlueStacks 56.2). The notes
+  from before, kept for the history: Azur Lane and most games ship ARM64 code only, so
   they run through Google's ARM translation (`libndk_translation`). In battle
   this is the main gap to BlueStacks, which uses Intel's licensed libhoudini
   (map 14-4: NekoPlayer 42–46 FPS, BlueStacks 56.2; host-side levers such as
