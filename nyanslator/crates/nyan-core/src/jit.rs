@@ -1440,6 +1440,12 @@ enum NeonOp {
     MulElem { acc: u8, size: u8, index: u8 },
     /// FMLA / FMLS (scalar, by element).
     ScalarFmaElem { sub: bool, dbl: bool, index: u8 },
+    /// SHL / USHR / USRA of bytes.
+    ShiftBytes { kind: ShiftKind, sh: u8 },
+    /// UQADD / UQSUB of 32-bit lanes.
+    UqAddSub32 { sub: bool },
+    /// CMEQ / CMGT / CMHI ... (scalar, 64-bit, register): `ops` the compare.
+    ScalarCmp { kind: u8 },
 }
 
 /// LDXR / STXR and BFI / BFXIL in native code (developer switch
@@ -1588,6 +1594,9 @@ fn neon(w: u32) -> Option<Neon> {
                     (false, 0b00101, 1) => &[0xe9],
                     (true, 0b00101, 0) => &[0xd8], // uqsub
                     (true, 0b00101, 1) => &[0xd9],
+                    (true, 0b00001 | 0b00101, 2) => {
+                        return Some(Neon { op: NeonOp::UqAddSub32 { sub: opcode == 0b00101 }, q, rd, rn, rm });
+                    }
                     (true, 0b00010, 0) => &[0xe0], // urhadd
                     (true, 0b00010, 1) => &[0xe3],
                     (true, 0b00110 | 0b00111, _) => {
@@ -1635,7 +1644,7 @@ fn neon(w: u32) -> Option<Neon> {
                 NeonOp::IntBin { ops }
             }
         }
-        Group::Indexed if (w >> 23) & 1 == 0 => {
+        Group::Indexed if matches!(((w >> 12) & 15, u), (0b1000, false) | (0b0000, true) | (0b0100, true)) => {
             // Integer by element: MUL (U0 1000), MLA (U1 0000), MLS (U1 0100).
             let size = ((w >> 22) & 3) as u8;
             let acc = match ((w >> 12) & 15, u) {
@@ -1806,11 +1815,18 @@ fn neon(w: u32) -> Option<Neon> {
             NeonOp::Widen { op, signed: !u, size }
         }
         Group::ScalarThreeSame => {
-            // FABD (scalar): U1, size 1x, opcode 11010.
-            if !u || (w >> 23) & 1 != 1 || (w >> 11) & 31 != 0b11010 {
-                return None;
+            // FABD (scalar): U1, size 1x, opcode 11010; 64-bit integer compares.
+            let size = (w >> 22) & 3;
+            match ((w >> 11) & 31, u) {
+                (0b11010, true) if (w >> 23) & 1 == 1 => NeonOp::ScalarFabd { dbl: bit(22) },
+                (0b10001, true) if size == 3 => NeonOp::ScalarCmp { kind: 0 },  // cmeq
+                (0b00110, false) if size == 3 => NeonOp::ScalarCmp { kind: 1 }, // cmgt
+                (0b00111, false) if size == 3 => NeonOp::ScalarCmp { kind: 2 }, // cmge
+                (0b00110, true) if size == 3 => NeonOp::ScalarCmp { kind: 3 },  // cmhi
+                (0b00111, true) if size == 3 => NeonOp::ScalarCmp { kind: 4 },  // cmhs
+                (0b10001, false) if size == 3 => NeonOp::ScalarCmp { kind: 5 }, // cmtst
+                _ => return None,
             }
-            NeonOp::ScalarFabd { dbl: bit(22) }
         }
         Group::ScalarTwoMisc => {
             // SCVTF / UCVTF (integer in a SIMD register): size 0x, opcode 11101;
@@ -1901,7 +1917,17 @@ fn neon(w: u32) -> Option<Neon> {
             let immhb = (w >> 16) & 127;
             let es = match immh {
                 0 => return None,
-                1 => return None, // bytes: x86 has no byte shifts
+                1 => {
+                    // Bytes: 16-bit shifts, then the bits from the neighbour masked off.
+                    let kind = match ((w >> 11) & 31, u) {
+                        (0b01010, false) => ShiftKind::Shl,
+                        (0b00000, true) => ShiftKind::Ushr,
+                        (0b00010, true) => ShiftKind::Usra,
+                        _ => return None,
+                    };
+                    let sh = if kind == ShiftKind::Shl { immhb - 8 } else { 16 - immhb };
+                    return Some(Neon { op: NeonOp::ShiftBytes { kind, sh: sh as u8 }, q, rd, rn, rm: 0 });
+                }
                 2..=3 => 16,
                 4..=7 => 32,
                 _ => 64,
@@ -2043,6 +2069,13 @@ fn neon_vregs(n: &Neon, f: &mut impl FnMut(u8, bool)) {
             f(n.rd, false);
             f(n.rn, false);
             f(n.rm, false);
+            f(n.rd, true);
+        }
+        NeonOp::ShiftBytes { kind, .. } => {
+            f(n.rn, false);
+            if kind == ShiftKind::Usra {
+                f(n.rd, false);
+            }
             f(n.rd, true);
         }
         NeonOp::Widen { op, .. } => {
@@ -5142,6 +5175,91 @@ impl Translator {
                     finish(self, false, n.rd);
                 }
             }
+            NeonOp::ShiftBytes { kind, sh } => {
+                self.vreg_into(n.rn, 0);
+                let left = kind == ShiftKind::Shl;
+                self.a.sse_imm(Some(0x66), &[0x71], if left { 6 } else { 2 }, 0, sh); // psllw / psrlw
+                let lane: u64 = if left { (0xffu64 << sh) & 0xff } else { 0xff >> sh };
+                self.a.mov_ri(Rax, lane * 0x0101_0101_0101_0101);
+                self.a.movd_to_xmm(true, 1, Rax);
+                self.a.punpcklqdq(1, 1);
+                self.a.sse(Some(0x66), &[0xdb], 0, 1); // pand
+                if kind == ShiftKind::Usra {
+                    let d = self.vsrc(n.rd, 1);
+                    self.a.sse(Some(0x66), &[0xfc], 0, d); // paddb
+                }
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::UqAddSub32 { sub } => {
+                // r = n +/- m; wrapped (r < n for add, m > n for sub, unsigned):
+                // all ones / zero.
+                let (sn, sr) = (Mem::at(R15, OFF_VTMP), Mem::at(R15, OFF_VTMP + 16));
+                self.vreg_into(n.rn, 0);
+                self.a.movups_store(sn, 0);
+                let m = self.vsrc(n.rm, 1);
+                self.a.sse(Some(0x66), &[if sub { 0xfa } else { 0xfe }], 0, m); // psubd / paddd
+                self.a.movups_store(sr, 0);
+                self.a.mov_ri(Rax, K.0.as_ptr() as u64);
+                let sign = Mem::at(Rax, 16 * (K_SIGN + 2) as i32);
+                if sub {
+                    // borrow where m > n: mask = (m ^ s) > (n ^ s); r & !mask
+                    self.vreg_into(n.rm, 0);
+                    self.a.sse_mem(Some(0x66), &[0xef], 0, sign);
+                    self.a.movups_load(1, sn);
+                    self.a.sse_mem(Some(0x66), &[0xef], 1, sign);
+                    self.a.sse(Some(0x66), &[0x66], 0, 1); // pcmpgtd
+                    self.a.sse_mem(Some(0x66), &[0xdf], 0, sr); // pandn: !mask & r
+                } else {
+                    // carry where n > r: mask = (n ^ s) > (r ^ s); r | mask
+                    self.a.movups_load(0, sn);
+                    self.a.sse_mem(Some(0x66), &[0xef], 0, sign);
+                    self.a.movups_load(1, sr);
+                    self.a.sse_mem(Some(0x66), &[0xef], 1, sign);
+                    self.a.sse(Some(0x66), &[0x66], 0, 1); // pcmpgtd
+                    self.a.sse_mem(Some(0x66), &[0xeb], 0, sr); // por
+                }
+                finish(self, n.q, n.rd);
+            }
+            NeonOp::ScalarCmp { kind } => {
+                // 64-bit lanes: compare, the result in d[0], the upper half zero.
+                self.vreg_into(n.rn, 0);
+                self.vreg_into(n.rm, 1);
+                match kind {
+                    0 => self.a.sse(Some(0x66), &[0x38, 0x29], 0, 1), // pcmpeqq
+                    1 => self.a.sse(Some(0x66), &[0x38, 0x37], 0, 1), // pcmpgtq
+                    2 => {
+                        // n >= m = !(m > n)
+                        self.a.sse(Some(0x66), &[0x38, 0x37], 1, 0);
+                        self.a.movaps(0, 1);
+                        self.a.sse(Some(0x66), &[0x74], 1, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, 1);
+                    }
+                    3 | 4 => {
+                        self.a.mov_ri(Rax, K.0.as_ptr() as u64);
+                        let sign = Mem::at(Rax, 16 * (K_SIGN + 3) as i32);
+                        self.a.sse_mem(Some(0x66), &[0xef], 0, sign);
+                        self.a.sse_mem(Some(0x66), &[0xef], 1, sign);
+                        if kind == 3 {
+                            self.a.sse(Some(0x66), &[0x38, 0x37], 0, 1);
+                        } else {
+                            self.a.sse(Some(0x66), &[0x38, 0x37], 1, 0);
+                            self.a.movaps(0, 1);
+                            self.a.sse(Some(0x66), &[0x74], 1, 1);
+                            self.a.sse(Some(0x66), &[0xef], 0, 1);
+                        }
+                    }
+                    _ => {
+                        // CMTST: (n & m) != 0
+                        self.a.sse(Some(0x66), &[0xdb], 0, 1);
+                        self.a.sse(Some(0x66), &[0xef], 1, 1);
+                        self.a.sse(Some(0x66), &[0x38, 0x29], 0, 1);
+                        self.a.sse(Some(0x66), &[0x74], 1, 1);
+                        self.a.sse(Some(0x66), &[0xef], 0, 1);
+                    }
+                }
+                self.a.movq_xx(0, 0);
+                self.vst_full(n.rd, 0);
+            }
             NeonOp::QXtn { kind, size } => {
                 // Saturating narrow to lanes of 8 << size bits.
                 self.vreg_into(n.rn, 0);
@@ -7246,7 +7364,9 @@ mod tests {
                 }
                 // Sometimes a floating-point / SIMD instruction.
                 if rnd() % 2 == 0 {
-                    let (fixed, free) = match rnd() % 56 {
+                    let (fixed, free) = match rnd() % 58 {
+                        57 => (0x5ee0_0400, 0x201f_fbff), // scalar three same, 64-bit (CMxx ...)
+                        56 => (0x0f08_0400, 0x6007_ffff), // shifts by immediate of bytes
                         55 => (0x0f00_0000, 0x60ff_f7ff), // by element (integer MUL / MLA / MLS ...)
                         54 => (0x5f80_1000, 0x007f_4bff), // FMLA / FMLS (scalar, by element)
                         53 => (0x0e21_2800, 0x60c0_f3ff), // two-misc narrow / SHLL (SQXTN, UQXTN, SQXTUN ...)
