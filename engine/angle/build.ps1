@@ -50,7 +50,12 @@ Push-Location $src
 try {
     Step "dependencies (gclient sync)"
     Run python scripts\bootstrap.py
-    Run gclient sync --no-history --shallow --force -j 8
+    # gsutil installs itself on first use; several sync hooks at once then race
+    # for its lock file on Windows. Installed once up front, and a failed sync
+    # (network) gets a second try.
+    Run python (Join-Path $depot "gsutil.py") version
+    & gclient sync --no-history --shallow --force -j 8
+    if ($LASTEXITCODE -ne 0) { Run gclient sync --no-history --shallow --force -j 8 }
 
     # Chromium's build expects one exact Windows SDK. Builds with the newest SDK
     # installed here instead; only build settings change, not ANGLE's code.
