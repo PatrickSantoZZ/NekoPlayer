@@ -1,9 +1,10 @@
 //! NekoLauncher: NekoPlayer's Android home screen.
 //!
-//! An app grid with real icons, search, and a row of the apps started last
-//! (remembered by the launcher itself). A tap starts an app, a long press (or
-//! right click) opens Android's app info. Everything runs in Rust: egui draws,
-//! Android's own classes are reached through JNI (see `android`).
+//! An app grid with real icons, folders, search, and a row of the apps started
+//! last (remembered by the launcher itself). A tap starts an app; a long press
+//! (or right click) opens a menu: move to a folder, take out of a folder,
+//! Android's app info. Everything runs in Rust: egui draws, Android's own
+//! classes are reached through JNI (see `android`).
 
 #[cfg(target_os = "android")]
 mod android;
@@ -13,6 +14,8 @@ mod android;
 #[path = "../../crates/neko-player/src/kitty.rs"]
 #[allow(dead_code)]
 mod kitty;
+
+mod folders;
 
 #[cfg(target_os = "android")]
 pub use launcher::android_main;
@@ -30,10 +33,12 @@ mod launcher {
     use winit::platform::android::activity::AndroidApp;
 
     use crate::android::{Android, App, Icon};
+    use crate::folders::Folders;
 
     /// Laid over Android's wallpaper, so text stays readable on any picture.
     const SHADE: Color32 = Color32::from_rgba_premultiplied(6, 5, 9, 105);
     const TILE: Color32 = Color32::from_rgb(26, 23, 36);
+    const FOLDER: Color32 = Color32::from_rgba_premultiplied(40, 34, 54, 220);
     const ACCENT: Color32 = Color32::from_rgb(255, 122, 190);
     const DIM: Color32 = Color32::from_rgb(170, 165, 185);
     /// Icon size in points, and the pixels each icon is drawn at.
@@ -85,6 +90,56 @@ mod launcher {
         recent: &'static str,
         all: &'static str,
         empty: &'static str,
+        info: &'static str,
+        move_to: &'static str,
+        new_folder: &'static str,
+        take_out: &'static str,
+        folder: &'static str,
+        done: &'static str,
+    }
+
+    const DE: Texts = Texts {
+        wallpaper: "Hintergrund ändern",
+        search: "Apps durchsuchen…",
+        recent: "Zuletzt",
+        all: "Alle Apps",
+        empty: "Keine App gefunden.",
+        info: "App-Info",
+        move_to: "In Ordner verschieben",
+        new_folder: "Neuer Ordner",
+        take_out: "Aus Ordner nehmen",
+        folder: "Ordner",
+        done: "Fertig",
+    };
+
+    const EN: Texts = Texts {
+        wallpaper: "Change wallpaper",
+        search: "Search apps…",
+        recent: "Recent",
+        all: "All apps",
+        empty: "No app found.",
+        info: "App info",
+        move_to: "Move to folder",
+        new_folder: "New folder",
+        take_out: "Take out of folder",
+        folder: "Folder",
+        done: "Done",
+    };
+
+    /// What a tap or the menu asks for.
+    enum Action {
+        Launch(App),
+        Info(App),
+        /// Into folder number n, or a new one.
+        MoveTo(String, Option<usize>),
+        TakeOut(String),
+        OpenFolder(usize),
+    }
+
+    /// One cell of a grid.
+    enum Item<'a> {
+        App(&'a App),
+        Folder(usize),
     }
 
     struct Launcher {
@@ -96,7 +151,11 @@ mod launcher {
         search: String,
         recent: Vec<String>,
         recent_file: Option<PathBuf>,
-        texts: Texts,
+        folders: Folders,
+        folders_file: Option<PathBuf>,
+        /// The folder shown open, if any.
+        open_folder: Option<usize>,
+        texts: &'static Texts,
         pixels_per_point: f32,
         top_inset_px: f32,
     }
@@ -111,14 +170,20 @@ mod launcher {
             cc.egui_ctx.set_pixels_per_point(pixels_per_point);
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             let texts = match android.language().as_str() {
-                "de" => Texts { wallpaper: "Hintergrund ändern", search: "Apps durchsuchen…", recent: "Zuletzt", all: "Alle Apps", empty: "Keine App gefunden." },
-                _ => Texts { wallpaper: "Change wallpaper", search: "Search apps…", recent: "Recent", all: "All apps", empty: "No app found." },
+                "de" => &DE,
+                _ => &EN,
             };
-            let recent_file = data_dir.map(|d| d.join("recent.txt"));
+            let recent_file = data_dir.as_ref().map(|d| d.join("recent.txt"));
             let recent = recent_file
                 .as_ref()
                 .and_then(|f| std::fs::read_to_string(f).ok())
                 .map(|t| t.lines().map(str::to_owned).collect())
+                .unwrap_or_default();
+            let folders_file = data_dir.as_ref().map(|d| d.join("folders.txt"));
+            let folders = folders_file
+                .as_ref()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .map(|t| Folders::parse(&t))
                 .unwrap_or_default();
 
             let (tx, updates) = channel();
@@ -166,6 +231,9 @@ mod launcher {
                 search: String::new(),
                 recent,
                 recent_file,
+                folders,
+                folders_file,
+                open_folder: None,
                 texts,
                 pixels_per_point,
                 top_inset_px,
@@ -192,63 +260,190 @@ mod launcher {
             }
         }
 
-        fn launch(&mut self, app: &App) {
-            let _ = self.android.launch(app);
-            let k = key(app);
-            self.recent.retain(|r| *r != k);
-            self.recent.insert(0, k);
-            self.recent.truncate(RECENT_MAX);
-            if let Some(file) = &self.recent_file {
-                let _ = std::fs::write(file, self.recent.join("\n"));
+        fn save_folders(&self) {
+            if let Some(file) = &self.folders_file {
+                let _ = std::fs::write(file, self.folders.to_text());
             }
-            self.search.clear();
         }
 
-        /// One app: icon and name. Returns the app to start, if tapped.
-        fn tile(&self, ui: &mut egui::Ui, app: &App, size: Vec2) -> Option<App> {
+        fn act(&mut self, action: Action) {
+            match action {
+                Action::Launch(app) => {
+                    let _ = self.android.launch(&app);
+                    let k = key(&app);
+                    self.recent.retain(|r| *r != k);
+                    self.recent.insert(0, k);
+                    self.recent.truncate(RECENT_MAX);
+                    if let Some(file) = &self.recent_file {
+                        let _ = std::fs::write(file, self.recent.join("\n"));
+                    }
+                    self.search.clear();
+                    self.open_folder = None;
+                }
+                Action::Info(app) => {
+                    let _ = self.android.app_info(&app);
+                }
+                Action::MoveTo(app, folder) => {
+                    let index = match folder {
+                        Some(i) => i,
+                        None => self.folders.create(self.texts.folder),
+                    };
+                    self.folders.put(&app, index);
+                    self.save_folders();
+                    if folder.is_none() {
+                        // A new folder opens, so it can be named at once (its
+                        // number may have moved if the app's old folder went away).
+                        self.open_folder = self.folders.folder_of(&app);
+                    }
+                }
+                Action::TakeOut(app) => {
+                    let before = self.folders.len();
+                    self.folders.take_out(&app);
+                    if self.folders.len() != before {
+                        self.open_folder = None; // its folder was empty and is gone
+                    }
+                    self.save_folders();
+                }
+                Action::OpenFolder(i) => self.open_folder = Some(i),
+            }
+        }
+
+        fn app_by_key(&self, k: &str) -> Option<&App> {
+            self.apps.iter().find(|a| key(a) == k)
+        }
+
+        fn paint_icon(&self, painter: &egui::Painter, k: &str, rect: egui::Rect) {
+            match self.icons.get(k) {
+                Some(texture) => {
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    painter.image(texture.id(), rect, uv, Color32::WHITE);
+                }
+                None => {
+                    painter.rect_filled(rect, CornerRadius::same((rect.width() / 4.0) as u8), TILE);
+                }
+            }
+        }
+
+        /// One app or folder: icon and name.
+        fn tile(&self, ui: &mut egui::Ui, item: &Item, size: Vec2) -> Option<Action> {
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
             let painter = ui.painter_at(rect);
             if response.hovered() || response.is_pointer_button_down_on() {
                 painter.rect_filled(rect.shrink(2.0), CornerRadius::same(12), TILE);
             }
             let icon_rect = egui::Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 8.0 + ICON / 2.0), Vec2::splat(ICON));
-            match self.icons.get(&key(app)) {
-                Some(texture) => {
-                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                    painter.image(texture.id(), icon_rect, uv, Color32::WHITE);
+            let label = match item {
+                Item::App(app) => {
+                    self.paint_icon(&painter, &key(app), icon_rect);
+                    app.label.clone()
                 }
-                None => {
-                    painter.rect_filled(icon_rect, CornerRadius::same(14), TILE);
+                Item::Folder(i) => {
+                    // Up to four of its apps, small, on a rounded square.
+                    painter.rect_filled(icon_rect, CornerRadius::same(16), FOLDER);
+                    let inner = icon_rect.shrink(7.0);
+                    let cell = inner.width() / 2.0;
+                    let shown = self.folders.apps(*i).iter().filter(|k| self.app_by_key(k).is_some()).take(4);
+                    for (n, k) in shown.enumerate() {
+                        let min = inner.min + Vec2::new((n % 2) as f32 * cell, (n / 2) as f32 * cell);
+                        self.paint_icon(&painter, k, egui::Rect::from_min_size(min, Vec2::splat(cell)).shrink(2.0));
+                    }
+                    self.folders.name(*i).to_owned()
                 }
+            };
+            let galley = painter.layout(label, egui::FontId::proportional(12.5), Color32::from_gray(225), size.x - 8.0);
+            let text_pos = egui::pos2(rect.center().x - galley.size().x / 2.0, icon_rect.bottom() + 6.0);
+            painter.galley(text_pos, galley, Color32::from_gray(225));
+
+            let mut action = None;
+            if let Item::App(app) = item {
+                let k = key(app);
+                response.context_menu(|ui| {
+                    if ui.button(self.texts.info).clicked() {
+                        action = Some(Action::Info((*app).clone()));
+                        ui.close();
+                    }
+                    let current = self.folders.folder_of(&k);
+                    if current.is_some() && ui.button(self.texts.take_out).clicked() {
+                        action = Some(Action::TakeOut(k.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(self.texts.move_to).color(DIM));
+                    for i in 0..self.folders.len() {
+                        if Some(i) != current && ui.button(self.folders.name(i)).clicked() {
+                            action = Some(Action::MoveTo(k.clone(), Some(i)));
+                            ui.close();
+                        }
+                    }
+                    if ui.button(format!("+ {}", self.texts.new_folder)).clicked() {
+                        action = Some(Action::MoveTo(k.clone(), None));
+                        ui.close();
+                    }
+                });
             }
-            let label = painter.layout(app.label.clone(), egui::FontId::proportional(12.5), Color32::from_gray(225), size.x - 8.0);
-            let text_pos = egui::pos2(rect.center().x - label.size().x / 2.0, icon_rect.bottom() + 6.0);
-            painter.galley(text_pos, label, Color32::from_gray(225));
-            if response.long_touched() || response.secondary_clicked() {
-                let _ = self.android.app_info(app);
-                return None;
+            if response.clicked() {
+                action = Some(match item {
+                    Item::App(app) => Action::Launch((*app).clone()),
+                    Item::Folder(i) => Action::OpenFolder(*i),
+                });
             }
-            response.clicked().then(|| app.clone())
+            action
         }
 
-        fn grid(&self, ui: &mut egui::Ui, apps: &[&App]) -> Option<App> {
+        fn grid(&self, ui: &mut egui::Ui, items: &[Item]) -> Option<Action> {
             let width = ui.available_width();
             let tile = Vec2::new(96.0, ICON + 52.0);
             let columns = ((width / tile.x).floor() as usize).max(1);
             let spare = (width - columns as f32 * tile.x) / columns as f32;
             let size = Vec2::new(tile.x + spare, tile.y);
-            let mut started = None;
-            for row in apps.chunks(columns) {
+            let mut action = None;
+            for row in items.chunks(columns) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    for app in row {
-                        if let Some(app) = self.tile(ui, app, size) {
-                            started = Some(app);
+                    for item in row {
+                        if let Some(a) = self.tile(ui, item, size) {
+                            action = Some(a);
                         }
                     }
                 });
             }
-            started
+            action
+        }
+
+        /// The open folder, over the home screen: its name (editable) and apps.
+        fn folder_window(&mut self, ctx: &egui::Context) -> Option<Action> {
+            let i = self.open_folder?;
+            if i >= self.folders.len() {
+                self.open_folder = None;
+                return None;
+            }
+            let mut action = None;
+            let mut name = self.folders.name(i).to_owned();
+            let modal = egui::Modal::new(egui::Id::unique("folder")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() * 0.7).min(640.0));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut name).font(egui::TextStyle::Heading).desired_width(ui.available_width() - 90.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(self.texts.done).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let apps: Vec<&App> = self.folders.apps(i).iter().filter_map(|k| self.app_by_key(k)).collect();
+                let items: Vec<Item> = apps.into_iter().map(Item::App).collect();
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.6).show(ui, |ui| {
+                    action = self.grid(ui, &items);
+                });
+            });
+            if name != self.folders.name(i) {
+                self.folders.rename(i, name.trim_start());
+                self.save_folders();
+            }
+            if modal.should_close() {
+                self.open_folder = None;
+            }
+            action
         }
     }
 
@@ -264,7 +459,7 @@ mod launcher {
             }
             self.take_updates(&ctx);
             let top = (self.top_inset_px / self.pixels_per_point).max(24.0);
-            let mut started = None;
+            let mut action = None;
             let margin = egui::Margin { left: 16, right: 16, top: top as i8, bottom: 8 };
             egui::Frame::new().fill(SHADE).inner_margin(margin).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -286,26 +481,34 @@ mod launcher {
                 let query = self.search.trim().to_lowercase();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if query.is_empty() {
-                        let recent: Vec<&App> = self.recent.iter().filter_map(|k| self.apps.iter().find(|a| key(a) == *k)).collect();
+                        let recent: Vec<Item> = self.recent.iter().filter_map(|k| self.app_by_key(k)).map(Item::App).collect();
                         if !recent.is_empty() {
                             ui.label(RichText::new(self.texts.recent).color(DIM));
-                            started = started.take().or(self.grid(ui, &recent));
+                            action = action.take().or(self.grid(ui, &recent));
                             ui.add_space(8.0);
                             ui.label(RichText::new(self.texts.all).color(DIM));
                         }
-                        let all: Vec<&App> = self.apps.iter().collect();
-                        started = started.take().or(self.grid(ui, &all));
+                        // Folders that hold an installed app first, then the apps in no folder.
+                        let mut all: Vec<Item> = (0..self.folders.len())
+                            .filter(|&i| self.folders.apps(i).iter().any(|k| self.app_by_key(k).is_some()))
+                            .map(Item::Folder)
+                            .collect();
+                        all.extend(self.apps.iter().filter(|a| self.folders.folder_of(&key(a)).is_none()).map(Item::App));
+                        action = action.take().or(self.grid(ui, &all));
                     } else {
-                        let found: Vec<&App> = self.apps.iter().filter(|a| a.label.to_lowercase().contains(&query)).collect();
+                        let found: Vec<Item> = self.apps.iter().filter(|a| a.label.to_lowercase().contains(&query)).map(Item::App).collect();
                         if found.is_empty() {
                             ui.label(RichText::new(self.texts.empty).color(DIM));
                         }
-                        started = started.take().or(self.grid(ui, &found));
+                        action = action.take().or(self.grid(ui, &found));
                     }
                 });
             });
-            if let Some(app) = started {
-                self.launch(&app);
+            if let Some(a) = self.folder_window(&ctx) {
+                action = Some(a);
+            }
+            if let Some(a) = action {
+                self.act(a);
             }
         }
     }
