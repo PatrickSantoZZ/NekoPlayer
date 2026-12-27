@@ -903,6 +903,12 @@ impl Asm {
         self.buf.extend_from_slice(&[0x0f, 0xae, 0xf0]);
     }
 
+    /// lock or dword [rsp], 0: a full barrier for ordinary memory, cheaper
+    /// than mfence (what Linux uses for smp_mb on x86-64); [rsp] keeps its value.
+    pub fn full_fence(&mut self) {
+        self.buf.extend_from_slice(&[0xf0, 0x83, 0x0c, 0x24, 0x00]);
+    }
+
     pub fn pushfq(&mut self) {
         self.b(0x9c);
     }

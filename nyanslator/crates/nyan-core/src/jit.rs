@@ -7183,16 +7183,20 @@ impl Translator {
                 }
                 self.st(rt, Rax, true);
             }
-            Insn::Barrier => self.a.mfence(),
+            // DMB / DSB ISH (and SY): only a later load passing an earlier
+            // store needs stopping on x86 (no non-temporal stores here).
+            Insn::Barrier => self.a.full_fence(),
             Insn::AcqRel { size, store, rt, rn } => {
                 let b = self.src(rn, Rcx);
                 if store {
                     // STLR then LDAR stay in order on A64 (sequentially
-                    // consistent release / acquire): the store needs a fence
-                    // on x86, as compilers emit for seq_cst stores.
+                    // consistent release / acquire): an xchg store, as
+                    // compilers emit for seq_cst stores (a full barrier).
                     let v = self.src(rt, Rax);
-                    self.a.store(size, b, 0, v);
-                    self.a.mfence();
+                    if v != Rax {
+                        self.a.mov_rr(true, Rax, v);
+                    }
+                    self.a.xchg_m(size, Mem::at(b, 0), Rax);
                 } else {
                     // An x86 load already has acquire order.
                     match self.host(rt) {
@@ -7477,6 +7481,17 @@ mod tests {
         // b main; f: x0 += 5; ret; main: x0 = 1; bl f; bl f
         let code = [0x1400_0003, 0x9100_1400, 0xd65f_03c0, 0xd280_0020, 0x97ff_fffd, 0x97ff_fffc, SVC];
         assert_eq!(both_stack(&code, &[0], 512, true).x[0], 11);
+    }
+
+    #[test]
+    fn release_stores_and_barriers() {
+        // sub sp, #16; stlr x1, [sp]; dmb ish; ldar x2, [sp]; stlrb w3, [sp];
+        // ldr x4, [sp]; add sp, #16
+        let code = [0xd100_43ff, 0xc89f_ffe1, 0xd503_3bbf, 0xc8df_ffe2, 0x089f_ffe3, 0xf940_03e4, 0x9100_43ff, SVC];
+        let b = both(&code, &[0, 0x1122_3344_5566_7788, 0, 0xab]);
+        assert_eq!(b.x[2], 0x1122_3344_5566_7788);
+        assert_eq!(b.x[4], 0x1122_3344_5566_77ab);
+        assert_eq!(b.x[1], 0x1122_3344_5566_7788); // the source register kept
     }
 
     #[test]
