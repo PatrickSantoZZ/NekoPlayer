@@ -6,7 +6,12 @@
 //!   pinned to the build NekoPlayer's crosvm is tested with; only the few files
 //!   crosvm loads are unpacked (about 90 MB of the 1 GB package);
 //! - the platform tools (`mke2fs` makes Android's data disk);
-//! - the Android image with Google Play.
+//! - the Android image with Google Play;
+//! - for the DirectX renderer only: Microsoft's DXIL validator (`dxil.dll`,
+//!   it signs the shaders Mesa makes for Direct3D 12), from Microsoft's
+//!   DirectX Shader Compiler release on GitHub, once the user has accepted
+//!   Microsoft's license (Microsoft's terms for passing it on would bind every
+//!   user, so NekoPlayer does not ship it).
 //!
 //! Each download is checked against the SHA-1 in Google's catalog, unpacked
 //! below `data\engine\sdk` and then deleted. A stopped download continues
@@ -22,7 +27,7 @@ use std::time::Duration;
 use neko_paths::Layout;
 use sha1::{Digest, Sha1};
 
-use crate::AndroidSpec;
+use crate::{AndroidSpec, Renderer};
 use crate::vm::AdbKey;
 
 const REPOSITORY: &str = "https://dl.google.com/android/repository";
@@ -47,6 +52,19 @@ struct Pinned {
     license: &'static str,
 }
 
+/// Microsoft's DirectX Shader Compiler release whose `dxil.dll` the DirectX
+/// renderer uses (the same file mesa-dist-win 26.3.3 ships).
+const DXC: Pinned = Pinned {
+    revision: "1.10.2611",
+    file: "dxc_2026_11_26.zip",
+    sha1: "01d6ec405a82849fd9063ddbcc02d2b9250a70c4",
+    size: 32_522_444,
+    license: "microsoft-dxc",
+};
+const DXC_RELEASES: &str = "https://github.com/microsoft/DirectXShaderCompiler/releases/download";
+/// Where `dxil.dll` ends up, relative to the SDK folder.
+pub const DXIL_DLL: &str = "dxc/x64/dxil.dll";
+
 /// Files of the emulator package crosvm loads (the rest of `lib64` and the
 /// DLLs next to it are unpacked too, see [`keep_graphics_file`]).
 const GRAPHICS_FILES: [&str; 2] = ["lib64/libgfxstream_backend.dll", "lib64/libshadertranslator.dll"];
@@ -65,6 +83,8 @@ pub enum PartKind {
     Tools,
     /// The Android image with Google Play.
     Android,
+    /// Microsoft's `dxil.dll`, for the DirectX renderer.
+    DirectX,
 }
 
 /// The parts still missing for `spec`. Empty when Android can start.
@@ -80,6 +100,9 @@ pub fn missing(layout: &Layout, spec: &AndroidSpec) -> Vec<PartKind> {
     let image = sdk.join(spec.image_rel_dir());
     if IMAGE_FILES.iter().any(|f| !image.join(f).exists()) {
         parts.push(PartKind::Android);
+    }
+    if spec.renderer == Renderer::DirectX && !sdk.join(DXIL_DLL).exists() {
+        parts.push(PartKind::DirectX);
     }
     parts
 }
@@ -103,6 +126,8 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq)]
 pub struct License {
     pub id: String,
+    /// Whose license it is: "Google" or "Microsoft".
+    pub owner: &'static str,
     pub text: String,
 }
 
@@ -122,7 +147,11 @@ impl Plan {
 
 /// Reads Google's catalog and plans the downloads for `kinds`.
 pub fn plan(spec: &AndroidSpec, kinds: &[PartKind]) -> io::Result<Plan> {
-    let repository = fetch_text(&format!("{REPOSITORY}/repository2-3.xml"))?;
+    // Microsoft's part alone needs nothing from Google.
+    let repository = match kinds.iter().all(|k| *k == PartKind::DirectX) {
+        true => String::from("<sdk-repository/>"),
+        false => fetch_text(&format!("{REPOSITORY}/repository2-3.xml"))?,
+    };
     let images = match kinds.contains(&PartKind::Android) {
         true => Some(fetch_text(&format!("{REPOSITORY}/sys-img/{VARIANT}/sys-img2-4.xml"))?),
         false => None,
@@ -161,6 +190,16 @@ fn plan_from(spec: &AndroidSpec, kinds: &[PartKind], repository: &str, images: O
                 }
                 found.into_part(kind, &format!("{REPOSITORY}/sys-img/{VARIANT}"), spec.image_rel_dir())
             }
+            PartKind::DirectX => Part {
+                kind,
+                revision: DXC.revision.into(),
+                size: DXC.size,
+                url: format!("{DXC_RELEASES}/v{}/{}", DXC.revision, DXC.file),
+                file: DXC.file.into(),
+                sha1: DXC.sha1.into(),
+                license: DXC.license.into(),
+                dest: "dxc".into(),
+            },
         };
         parts.push(part);
     }
@@ -169,12 +208,17 @@ fn plan_from(spec: &AndroidSpec, kinds: &[PartKind], repository: &str, images: O
         if licenses.iter().any(|l| l.id == part.license) {
             continue;
         }
+        if part.license == DXC.license {
+            let text = include_str!("../licenses/microsoft-dxc.txt").replace("\r\n", "\n");
+            licenses.push(License { id: part.license.clone(), owner: "Microsoft", text });
+            continue;
+        }
         let text = [Some(&repository), images.as_ref()]
             .into_iter()
             .flatten()
             .find_map(|doc| license_text(doc, &part.license))
             .ok_or_else(|| missing_in_catalog(&part.license))?;
-        licenses.push(License { id: part.license.clone(), text });
+        licenses.push(License { id: part.license.clone(), owner: "Google", text });
     }
     Ok(Plan { parts, licenses })
 }
@@ -426,7 +470,13 @@ fn unpack(part: &Part, zip: &Path, dest: &Path, progress: &Progress) -> io::Resu
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(io::Error::other)?;
         let Some(rel) = entry.enclosed_name().as_deref().and_then(inside_top_folder) else { continue };
-        if entry.is_dir() || (part.kind == PartKind::Graphics && !keep_graphics_file(&rel)) {
+        let unwanted = match part.kind {
+            PartKind::Graphics => !keep_graphics_file(&rel),
+            // Only the validator from the compiler package (top folder `bin`).
+            PartKind::DirectX => rel != Path::new("x64/dxil.dll"),
+            _ => false,
+        };
+        if entry.is_dir() || unwanted {
             continue;
         }
         total += entry.size();
@@ -643,6 +693,21 @@ This is the Android Software Development Kit License Agreement</license>
         assert_eq!(plan.licenses.len(), 1);
         assert!(plan.licenses[0].text.starts_with("Terms and Conditions"));
         assert_eq!(plan.download_size(), GRAPHICS.size + 8_188_601 + 2_233_472_201);
+    }
+
+    #[test]
+    fn plans_microsofts_validator_for_directx_only() {
+        let root = std::env::temp_dir().join(format!("neko-setup-dx-{}", std::process::id()));
+        let layout = Layout::at(&root);
+        let opengl = AndroidSpec::default();
+        assert!(!missing(&layout, &opengl).contains(&PartKind::DirectX));
+        let directx = AndroidSpec { renderer: Renderer::DirectX, ..AndroidSpec::default() };
+        assert!(missing(&layout, &directx).contains(&PartKind::DirectX));
+        // No catalog from Google needed for it.
+        let plan = plan_from(&directx, &[PartKind::DirectX], "<sdk-repository/>", None).unwrap();
+        assert_eq!(plan.parts[0].url, format!("{DXC_RELEASES}/v1.10.2611/dxc_2026_11_26.zip"));
+        assert_eq!(plan.licenses[0].owner, "Microsoft");
+        assert!(plan.licenses[0].text.starts_with("MICROSOFT SOFTWARE LICENSE TERMS"));
     }
 
     #[test]

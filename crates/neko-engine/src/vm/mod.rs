@@ -142,16 +142,18 @@ pub fn crosvm_exe(layout: &Layout) -> PathBuf {
 
 /// Mesa's OpenGL on Direct3D 12 (GLOn12) for the DirectX renderer: the
 /// files NekoPlayer ships in `engine\directx\` (MIT, see the license there).
-const DIRECTX_FILES: [&str; 3] = ["opengl32.dll", "libgallium_wgl.dll", "dxil.dll"];
+const DIRECTX_FILES: [&str; 2] = ["opengl32.dll", "libgallium_wgl.dll"];
 
 /// The crosvm executable for the DirectX renderer: gfxstream loads
 /// `opengl32.dll` by name, and Windows looks next to the executable before
 /// System32, so crosvm runs from `engine\crosvm-directx\` with Mesa's
 /// OpenGL next to it (hard links to crosvm's own files, refreshed when they
-/// change). None if the DirectX files are missing.
+/// change), plus Microsoft's `dxil.dll` from the setup assistant (Direct3D 12
+/// refuses Mesa's shaders unsigned). None if a file is missing.
 fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
     let mesa = layout.engine().join("directx");
-    if !DIRECTX_FILES.iter().all(|f| mesa.join(f).exists()) {
+    let dxil = layout.engine().join("sdk").join(crate::setup::DXIL_DLL);
+    if !DIRECTX_FILES.iter().all(|f| mesa.join(f).exists()) || !dxil.exists() {
         return Ok(None);
     }
     let src = layout.engine().join("crosvm");
@@ -163,7 +165,8 @@ fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
     };
     let crosvm_files = ["crosvm.exe", "r8Brain.dll", "libslirp-0.dll"].map(|f| (src.join(f), dir.join(f)));
     let mesa_files = DIRECTX_FILES.map(|f| (mesa.join(f), dir.join(f)));
-    for (from, to) in crosvm_files.iter().chain(mesa_files.iter()) {
+    let dxil_file = [(dxil, dir.join("dxil.dll"))];
+    for (from, to) in crosvm_files.iter().chain(mesa_files.iter()).chain(dxil_file.iter()) {
         if same(from, to) {
             continue;
         }
@@ -236,13 +239,6 @@ struct BootTimes {
 impl Vm {
     /// Prepares the disks of `data\instances\<instance_id>\` and starts Android.
     pub fn start(layout: &Layout, instance_id: &str, spec: &AndroidSpec) -> Result<Self, StartError> {
-        // DirectX: crosvm next to Mesa's OpenGL on Direct3D 12 (OpenGL if the
-        // files are missing).
-        let directx = match spec.renderer {
-            Renderer::DirectX => directx_crosvm(layout)?,
-            _ => None,
-        };
-        let exe = directx.clone().unwrap_or_else(|| crosvm_exe(layout));
         let sdk = layout.engine().join("sdk");
         let emulator = sdk.join("emulator");
         // A missing DLL would not end crosvm but stop it at an invisible error box.
@@ -254,6 +250,13 @@ impl Vm {
         if !missing.is_empty() {
             return Err(StartError::ImageMissing { api: spec.api.clone() });
         }
+        // DirectX: crosvm next to Mesa's OpenGL on Direct3D 12 (OpenGL if
+        // NekoPlayer's Mesa files are missing).
+        let directx = match spec.renderer {
+            Renderer::DirectX => directx_crosvm(layout)?,
+            _ => None,
+        };
+        let exe = directx.clone().unwrap_or_else(|| crosvm_exe(layout));
         let image = sdk.join(spec.image_rel_dir());
 
         let dir = layout.instance(instance_id).join("vm");

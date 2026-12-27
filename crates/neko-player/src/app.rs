@@ -1004,6 +1004,7 @@ impl NekoApp {
                 "setup-part-android",
                 &[("version", android_version.clone().into()), ("revision", revision.to_owned().into())],
             ),
+            PartKind::DirectX => self.i18n.tr_args("setup-part-directx", &[("revision", revision.to_owned().into())]),
         };
 
         let width = rect.width().min(600.0) - 32.0;
@@ -1025,7 +1026,8 @@ impl NekoApp {
                         });
                     }
                     Step::Ready(plan) => {
-                        ui.label(self.tr("setup-intro"));
+                        let google = plan.parts.iter().any(|p| p.kind != PartKind::DirectX);
+                        ui.label(self.tr(if google { "setup-intro" } else { "setup-intro-directx" }));
                         ui.add_space(6.0);
                         for part in &plan.parts {
                             ui.label(format!("•  {}  ·  {}", part_name(part.kind, &part.revision), size_text(part.size)));
@@ -1034,7 +1036,14 @@ impl NekoApp {
                         let size = size_text(plan.download_size());
                         ui.label(RichText::new(self.i18n.tr_args("setup-total", &[("size", size.into())])).strong());
                         ui.add_space(8.0);
-                        ui.label(RichText::new(self.tr("setup-license")).strong());
+                        let owners: Vec<&str> = plan.licenses.iter().map(|l| l.owner).collect();
+                        let single = owners.len() == 1;
+                        let heading = match (single, owners.first()) {
+                            (true, Some(&"Microsoft")) => self.tr("setup-license-microsoft"),
+                            (true, _) => self.tr("setup-license"),
+                            (false, _) => self.tr("setup-licenses"),
+                        };
+                        ui.label(RichText::new(heading).strong());
                         egui::Frame::new()
                             .fill(Color32::from_rgb(16, 16, 20))
                             .inner_margin(Margin::same(8))
@@ -1043,12 +1052,21 @@ impl NekoApp {
                                 egui::ScrollArea::vertical().id_salt("license").max_height(180.0).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     for license in &plan.licenses {
+                                        if !single {
+                                            ui.label(RichText::new(license.owner).strong());
+                                        }
                                         ui.label(RichText::new(&license.text).small().color(DIM));
+                                        ui.add_space(6.0);
                                     }
                                 });
                             });
                         ui.add_space(6.0);
-                        ui.checkbox(&mut accepted, self.tr("setup-accept"));
+                        let accept = match (single, owners.first()) {
+                            (true, Some(&"Microsoft")) => "setup-accept-microsoft",
+                            (true, _) => "setup-accept",
+                            (false, _) => "setup-accept-all",
+                        };
+                        ui.checkbox(&mut accepted, self.tr(accept));
                         ui.add_space(6.0);
                         install = ui.add_enabled(accepted, egui::Button::new(self.tr("setup-start"))).clicked();
                     }
