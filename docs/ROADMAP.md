@@ -151,21 +151,7 @@ settings and controls are built once, on the engine that stays.
   (`wm size`), upright in the middle with bars at the sides ✅. It uses only
   the middle part of the 1280×720 picture, so it is less sharp. A sharp
   portrait window like BlueStacks needs the picture turned on the Windows
-  side, see "Own gfxstream build".
-
-## Next big step: own gfxstream build
-
-gfxstream (the Android graphics bridge, Apache-2.0) currently comes as a
-finished DLL from Google's Android Emulator. Building it ourselves from
-Google's open sources would:
-
-- turn the picture on the Windows side, so portrait apps get a portrait window
-  (tested 2026-12-13: Android's display driver in the image ignores size
-  changes of the main screen, and unplugging the main screen crashes Android's
-  SurfaceFlinger, so Android cannot do it alone);
-- let NekoPlayer ship the DLL itself, so the all-in-one release no longer needs
-  the emulator download for it;
-- open the graphics path for performance work.
+  side, see "Own gfxstream build" in Phase 5.
 
 Quick start through snapshots is not planned: too much work for what it saves.
 
@@ -200,11 +186,32 @@ interface (egui) is cross-platform. What is Windows-only today:
 - The DirectX renderer (Windows only); OpenGL and Vulkan go to Mesa or the
   graphics driver directly.
 
+**Own gfxstream build, for Linux and Windows.** gfxstream (the Android
+graphics bridge, Apache-2.0) currently comes as a finished DLL from a pinned
+build of Google's Android Emulator (37.3.10), and the setup assistant
+downloads the whole 456 MB package for it. Building it ourselves from Google's
+open sources and shipping it in the zip, on Windows too, would:
+
+- end the dependence on that pinned package (if Google removes it from its
+  server, the setup fails for new users; until then CI should check that it is
+  still there);
+- together with NekoPlayer's own ANGLE, make the graphics download from Google
+  unnecessary (first-start download about 2.25 GB instead of 2.7 GB);
+- give Linux the same graphics code from the same source;
+- turn the picture on the Windows side, so portrait apps get a sharp portrait
+  window (tested 2026-12-13: Android's display driver in the image ignores size
+  changes of the main screen, and unplugging the main screen crashes Android's
+  SurfaceFlinger, so Android cannot do it alone).
+
+It no longer promises speed: all three renderers run 14-4 equally fast, and
+the render thread is far from its limit.
+
 Steps: 1. crosvm boots NekoPlayer's Android on KVM, with Nyanslator's disk and
 gfxstream, in crosvm's own window (developed in WSL2 with KVM, then tested on
 real CachyOS with an Intel CPU) · 2. the player on Linux: embedded window,
 audio, clipboard, ADB switch · 3. setup assistant with Google's Linux
-packages · 4. Linux build in the release workflow, packaged (e.g. AppImage).
+packages · 4. own gfxstream build, shipped for Linux and Windows · 5. Linux
+build in the release workflow, packaged (e.g. AppImage).
 
 macOS is a bigger step: crosvm does not run there, so the engine would need
 Apple's Hypervisor or Virtualization framework. On Apple Silicon Android's
