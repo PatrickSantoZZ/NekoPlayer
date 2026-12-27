@@ -3,7 +3,9 @@
     python mkstubs.py build <out dir>     stubs from sysroot/symbols.txt
     python mkstubs.py dump <dir> > ...    symbols.txt from real libraries
 
-The bridge links against bionic's libc.so, libdl.so, libm.so and liblog.so.
+The bridge links against bionic's libc.so, libdl.so, libm.so and liblog.so;
+NekoLauncher (launcher/) also against libandroid.so, libEGL.so,
+libGLESv2.so, libGLESv3.so and libnativewindow.so.
 Linking needs only their exported names and symbol versions, not their code,
 so `build` makes empty stand-ins from `sysroot/symbols.txt` (the same idea as
 the Android NDK's stub libraries): functions are a bare `ret`, data symbols
@@ -21,7 +23,8 @@ import shutil
 import subprocess
 import sys
 
-LIBS = ["libc.so", "libdl.so", "libm.so", "liblog.so"]
+LIBS = ["libc.so", "libdl.so", "libm.so", "liblog.so",
+        "libandroid.so", "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libnativewindow.so"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSROOT = os.path.join(HERE, "..", "sysroot")
 
@@ -50,9 +53,12 @@ def dump(folder):
             else:
                 _, kind, sym = parts
                 size = "0"
-            if "@@" not in sym:
-                continue  # only default versions are linked against
-            name, version = sym.split("@@")
+            if "@@" in sym:
+                name, version = sym.split("@@")
+            elif "@" in sym:
+                continue  # hidden older versions are not linked against
+            else:
+                name, version = sym, "-"  # a library without symbol versions
             print(f"{lib} {version} {kind} {name} {int(size, 16)}")
 
 
@@ -70,7 +76,8 @@ def build(out):
         asm = []
         versions = {}
         for version, kind, name, size in syms:
-            versions.setdefault(version, []).append(name)
+            if version != "-":
+                versions.setdefault(version, []).append(name)
             if kind in "TtWwi":
                 asm += [".text", f".globl {name}", f".type {name},@function", f"{name}:", "ret"]
             else:
@@ -80,14 +87,17 @@ def build(out):
         base = os.path.join(out, lib[:-3])
         with open(base + ".s", "w", newline="\n") as f:
             f.write("\n".join(asm) + "\n")
-        with open(base + ".map", "w", newline="\n") as f:
-            for version, names in versions.items():
-                f.write(f"{version} {{ global: " + " ".join(n + ";" for n in names) + " };\n")
-        subprocess.run([clang, "--target=x86_64-linux-android", "-shared", "-nostdlib", "-fuse-ld=lld",
-                        f"-Wl,-soname,{lib}", f"-Wl,--version-script,{base}.map", "-o",
-                        os.path.join(out, lib), base + ".s"], check=True)
+        args = [clang, "--target=x86_64-linux-android", "-shared", "-nostdlib", "-fuse-ld=lld",
+                f"-Wl,-soname,{lib}", "-o", os.path.join(out, lib), base + ".s"]
+        if versions:
+            with open(base + ".map", "w", newline="\n") as f:
+                for version, names in versions.items():
+                    f.write(f"{version} {{ global: " + " ".join(n + ";" for n in names) + " };\n")
+            args.append(f"-Wl,--version-script,{base}.map")
+        subprocess.run(args, check=True)
         os.remove(base + ".s")
-        os.remove(base + ".map")
+        if versions:
+            os.remove(base + ".map")
     obj = os.path.join(out, "unwind_stub.o")
     subprocess.run([clang, "--target=x86_64-linux-android", "-O2", "-fPIC", "-c",
                     os.path.join(SYSROOT, "unwind_stub.c"), "-o", obj], check=True)

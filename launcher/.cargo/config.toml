@@ -1,0 +1,9 @@
+# libnekolauncher.so (Android x86-64): linked with Rust's LLVM linker against
+# stubs of Android's libraries (made by ../nyanslator/tools/mkstubs.py into
+# ../nyanslator/sysroot/x86_64), so no Android NDK is needed.
+[build]
+target = "x86_64-linux-android"
+
+[target.x86_64-linux-android]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-arg=-L../nyanslator/sysroot/x86_64", "-C", "link-arg=-z", "-C", "link-arg=max-page-size=4096"]
