@@ -1,5 +1,6 @@
 # Builds NekoPlayer and its Android engine (crosvm from Google's source with
-# NekoPlayer's patches) and puts them into a draft release, ready to download.
+# NekoPlayer's patches) for Windows and Linux and puts both into a draft
+# release, ready to download.
 #
 # Runs for a pushed version tag (v0.1.0, ...) or by hand ("Run workflow"; then
 # the zip is only kept as a build artifact). The release stays a draft until it
@@ -212,15 +213,100 @@ jobs:
           name: ${{ env.ZIP }}
           path: ${{ env.ZIP }}
 
+  # Linux (x86-64, KVM): the same programs, built for Linux; crosvm draws
+  # through gfxstream into an X11 window (XWayland on Wayland desktops) and
+  # plays through PulseAudio. libslirp and libpulse come with the system.
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build tools and libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm cmake ninja-build pkg-config \
+            python3 protobuf-compiler zip libx11-dev libxext-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libslirp-dev libcap-dev libdrm-dev libepoxy-dev \
+            libegl-dev libgles-dev libgl-dev libvulkan-dev libwayland-dev wayland-protocols libgbm-dev
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build NekoPlayer
+        run: cargo build --release --locked
+
+      - name: Test NekoPlayer
+        run: cargo test --workspace --locked
+
+      - name: Shader translator, gfxstream and crosvm
+        run: |
+          engine/shadertranslator/build.sh "$RUNNER_TEMP/NekoPlayer" "$RUNNER_TEMP/shadertranslator"
+          engine/gfxstream/build.sh "$RUNNER_TEMP/NekoPlayer" "$RUNNER_TEMP/gfxstream"
+          engine/crosvm/build.sh "$RUNNER_TEMP/NekoPlayer" "$RUNNER_TEMP/crosvm"
+
+      - name: Nyanslator's bridge and NekoLauncher (Android x86-64)
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target x86_64-linux-android
+          python3 nyanslator/tools/mkstubs.py build nyanslator/sysroot/x86_64
+          (cd nyanslator && cargo +1.99.1 build --release --locked -p nyan-bridge --target x86_64-linux-android)
+          mkdir -p "$RUNNER_TEMP/NekoPlayer/data/engine/nyanslator" "$RUNNER_TEMP/NekoPlayer/data/engine/launcher"
+          llvm-objcopy --strip-debug nyanslator/target/x86_64-linux-android/release/libnyanslator.so \
+            "$RUNNER_TEMP/NekoPlayer/data/engine/nyanslator/libnyanslator.so"
+          (cd launcher && cargo +1.99.1 build --release --locked)
+          cp launcher/target/x86_64-linux-android/release/libnekolauncher.so "$RUNNER_TEMP/NekoPlayer/data/engine/launcher/"
+
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; else version="dev-${GITHUB_SHA::7}"; fi
+          root="$RUNNER_TEMP/NekoPlayer"
+          cp target/release/NekoPlayer README.md LICENSE.md NOTICE.md "$root/"
+          licenses="$root/licenses"
+          mkdir -p "$licenses"
+          cargo about generate --workspace --config about.toml --manifest-path Cargo.toml -o "$licenses/NekoPlayer-crates.html" about.hbs
+          cargo about generate --config about.toml --manifest-path "$RUNNER_TEMP/crosvm/src/Cargo.toml" \
+            --features android-sparse,audio,balloon,gpu,net,slirp,gfxstream,x,wifi -o "$licenses/crosvm-crates.html" about.hbs
+          cargo about generate --config about.toml --manifest-path launcher/Cargo.toml -o "$licenses/NekoLauncher-crates.html" about.hbs
+          # A zip as on Windows (the update button unpacks it); zip keeps the
+          # programs' permission to run.
+          zip="$PWD/NekoPlayer-$version-linux-x64.zip"
+          (cd "$root" && zip -q -r "$zip" .)
+          echo "ZIP=$(basename "$zip")" >> "$GITHUB_ENV"
+
+      - name: Keep the zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ZIP }}
+          path: ${{ env.ZIP }}
+
+  # The draft release with both downloads, once both are built.
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The downloads
+        uses: actions/download-artifact@v7
+        with:
+          pattern: NekoPlayer-*
+          merge-multiple: true
+          path: downloads
+
       - name: Draft release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
         run: |
-          $notes = "docs\releases\${{ github.ref_name }}.md"
-          if (Test-Path $notes) {
-            gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" --draft --title "NekoPlayer ${{ github.ref_name }}" --notes-file $notes
-          } else {
-            gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" --draft --title "NekoPlayer ${{ github.ref_name }}" --generate-notes
-          }
+          notes="docs/releases/${{ github.ref_name }}.md"
+          if [ -f "$notes" ]; then
+            gh release create "${{ github.ref_name }}" downloads/* --draft --title "NekoPlayer ${{ github.ref_name }}" --notes-file "$notes"
+          else
+            gh release create "${{ github.ref_name }}" downloads/* --draft --title "NekoPlayer ${{ github.ref_name }}" --generate-notes
+          fi

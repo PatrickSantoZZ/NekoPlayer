@@ -118,7 +118,7 @@ pub fn install_and_restart(layout: &Layout, instance_id: &str, version: &str, st
     };
     let _ = std::fs::create_dir_all(layout.logs());
     let _ = std::fs::write(result_file(layout), note);
-    let exe = layout.root().join("NekoPlayer.exe");
+    let exe = layout.root().join(neko_engine::update::PROGRAM);
     let pid = std::process::id().to_string();
     let _ = std::process::Command::new(exe).args(["--instance", instance_id, "--wait-for", &pid]).spawn();
 }
@@ -155,8 +155,15 @@ pub fn wait_for_exit(pid: u32) {
     }
 }
 
+/// Linux: waits until the process `pid` has ended (at most a minute).
 #[cfg(not(windows))]
-pub fn wait_for_exit(_pid: u32) {}
+pub fn wait_for_exit(pid: u32) {
+    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while process.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
 
 /// The release notes as plain lines for the window (no Markdown markup).
 pub fn plain_notes(notes: &str) -> String {

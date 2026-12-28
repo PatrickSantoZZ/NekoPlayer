@@ -2,5 +2,7 @@
 # so `git apply` sees them exactly as they were made.
 * text=auto
 *.patch text eol=lf
+# Shell scripts run on Linux, where a CR at the line end breaks them.
+*.sh text eol=lf
 *.png binary
 *.ico binary

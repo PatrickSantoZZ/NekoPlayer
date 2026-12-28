@@ -23,8 +23,11 @@ use crate::setup::{Phase, Progress, curl, download_file, hex};
 
 /// NekoPlayer's repository on GitHub.
 pub const REPOSITORY: &str = "PatrickSantoZZ/NekoPlayer";
-/// Name ending of the release zip (`NekoPlayer-v0.1.6-windows-x64.zip`).
-const ZIP_SUFFIX: &str = "-windows-x64.zip";
+/// Name ending of the release zip for this system
+/// (`NekoPlayer-v0.1.7-windows-x64.zip`, `NekoPlayer-v0.1.7-linux-x64.zip`).
+const ZIP_SUFFIX: &str = if cfg!(windows) { "-windows-x64.zip" } else { "-linux-x64.zip" };
+/// The program in the NekoPlayer folder.
+pub const PROGRAM: &str = if cfg!(windows) { "NekoPlayer.exe" } else { "NekoPlayer" };
 /// Folder in `data\cache` the new files are unpacked into.
 const STAGING: &str = "update";
 /// Added to the name of a file that was replaced while Windows kept it open.
@@ -75,7 +78,7 @@ fn parse_release(json: &[u8]) -> io::Result<Release> {
         .into_iter()
         .flatten()
         .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("NekoPlayer-") && n.ends_with(ZIP_SUFFIX)))
-        .ok_or_else(|| bad("download for Windows"))?;
+        .ok_or_else(|| bad(if cfg!(windows) { "download for Windows" } else { "download for Linux" }))?;
     let sha256 = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or_else(|| bad("checksum"))?;
     Ok(Release {
         version: tag.trim_start_matches('v').to_owned(),
@@ -165,8 +168,8 @@ fn unpack(zip: &Path, staging: &Path, progress: &Progress) -> io::Result<()> {
         total += entry.size();
         wanted.push((index, rel));
     }
-    if !wanted.iter().any(|(_, rel)| rel == Path::new("NekoPlayer.exe")) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the download has no NekoPlayer.exe"));
+    if !wanted.iter().any(|(_, rel)| rel == Path::new(PROGRAM)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the download has no {PROGRAM}")));
     }
     progress.start(Phase::Unpack, total);
     for (index, rel) in wanted {
@@ -177,6 +180,12 @@ fn unpack(zip: &Path, staging: &Path, progress: &Progress) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
         let written = io::copy(&mut entry, &mut File::create(&target)?)?;
+        // Linux: programs keep their permission to run (crosvm, NekoPlayer).
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777))?;
+        }
         progress.done.fetch_add(written, Ordering::Relaxed);
     }
     Ok(())
@@ -289,14 +298,18 @@ mod tests {
     fn reads_githubs_release() {
         let json = br#"{"tag_name":"v0.1.7","body":"**New**\r\n* more","assets":[
             {"name":"notes.txt","size":1,"browser_download_url":"x","digest":"sha256:00"},
-            {"name":"NekoPlayer-v0.1.7-windows-x64.zip","size":123,"digest":"sha256:ABCD",
-             "browser_download_url":"https://github.com/PatrickSantoZZ/NekoPlayer/releases/download/v0.1.7/NekoPlayer-v0.1.7-windows-x64.zip"}]}"#;
+            {"name":"NekoPlayer-v0.1.7-SYSTEM-x64.zip","size":123,"digest":"sha256:ABCD",
+             "browser_download_url":"https://github.com/PatrickSantoZZ/NekoPlayer/releases/download/v0.1.7/NekoPlayer-v0.1.7-SYSTEM-x64.zip"}]}"#;
+        // The download for the system the tests run on.
+        let system = if cfg!(windows) { "windows" } else { "linux" };
+        let json = String::from_utf8_lossy(json).replace("SYSTEM", system).into_bytes();
+        let json = json.as_slice();
         let release = parse_release(json).unwrap();
         assert_eq!(release.version, "0.1.7");
         assert_eq!(release.size, 123);
         assert_eq!(release.sha256, "abcd");
         assert_eq!(release.notes, "**New**\n* more");
-        assert!(release.url.ends_with("NekoPlayer-v0.1.7-windows-x64.zip"));
+        assert!(release.url.ends_with(&format!("NekoPlayer-v0.1.7-{system}-x64.zip")));
         // Without GitHub's checksum the zip cannot be checked: refused.
         let unchecked = String::from_utf8_lossy(json).replace(r#","digest":"sha256:ABCD""#, "");
         assert!(parse_release(unchecked.as_bytes()).is_err());
