@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 use super::agent::sys::Pipe;
@@ -23,8 +24,15 @@ use super::agent::sys::Pipe;
 const COMMAND_MAX: usize = 64 * 1024;
 
 /// Pipe crosvm offers for the modem's port.
+#[cfg(not(target_os = "linux"))]
 pub fn pipe_name(host_guid: &str) -> String {
     format!(r"\\.\pipe\{host_guid}\modem")
+}
+
+/// Linux: a Unix socket the modem waits on; crosvm connects to it as it starts.
+#[cfg(target_os = "linux")]
+pub fn pipe_name(host_guid: &str) -> String {
+    std::env::temp_dir().join(format!("{host_guid}-modem.sock")).display().to_string()
 }
 
 /// "SIM card not inserted".
@@ -95,19 +103,43 @@ impl Modem {
         let stop = Arc::new(AtomicBool::new(false));
         let (pipe, stopped) = (pipe_name(host_guid), Arc::clone(&stop));
         let mut log = log.and_then(|log| File::create(log).ok());
-        thread::Builder::new()
-            .name("neko-vm-modem".into())
-            .spawn(move || {
-                while !stopped.load(Ordering::Relaxed) {
-                    // crosvm creates the pipe while it starts.
-                    if let Some(pipe) = Pipe::open(&pipe) {
-                        serve(&pipe, log.as_mut());
+        // Linux: the socket must wait before crosvm starts (crosvm connects to it).
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::net::UnixListener;
+            let _ = std::fs::remove_file(&pipe);
+            if let Ok(listener) = UnixListener::bind(&pipe) {
+                thread::Builder::new()
+                    .name("neko-vm-modem".into())
+                    .spawn(move || {
+                        for stream in listener.incoming().flatten() {
+                            if stopped.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let fd = std::os::fd::OwnedFd::from(stream);
+                            serve(&Pipe::from_file(File::from(fd)), log.as_mut());
+                        }
+                    })
+                    .expect("cannot start the modem thread");
+            }
+            Self { stop }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            thread::Builder::new()
+                .name("neko-vm-modem".into())
+                .spawn(move || {
+                    while !stopped.load(Ordering::Relaxed) {
+                        // crosvm creates the pipe while it starts.
+                        if let Some(pipe) = Pipe::open(&pipe) {
+                            serve(&pipe, log.as_mut());
+                        }
+                        thread::sleep(Duration::from_millis(100));
                     }
-                    thread::sleep(Duration::from_millis(100));
-                }
-            })
-            .expect("cannot start the modem thread");
-        Self { stop }
+                })
+                .expect("cannot start the modem thread");
+            Self { stop }
+        }
     }
 }
 

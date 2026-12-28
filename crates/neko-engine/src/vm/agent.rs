@@ -68,8 +68,15 @@ fn clipboard_messages(buf: &mut Vec<u8>) -> Vec<String> {
 }
 
 /// Pipe name crosvm connects to for guest port `port`.
+#[cfg(not(target_os = "linux"))]
 pub fn pipe_name(host_guid: &str, port: u32) -> String {
     format!(r"\\.\pipe\{host_guid}\vsock-{port}")
+}
+
+/// Linux: Android reaches the agent through vsock (one Android at a time so far).
+#[cfg(target_os = "linux")]
+pub fn pipe_name(_host_guid: &str, port: u32) -> String {
+    format!("vsock-listen:{port}")
 }
 
 /// Splits the service name off the start of a connection.
@@ -522,7 +529,143 @@ pub(super) mod sys {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: the same through vsock (see `super::super::vsock`).
+#[cfg(target_os = "linux")]
+pub(super) mod sys {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::Shared;
+    use crate::vm::vsock::{self, Name};
+
+    /// One connection with Android.
+    pub struct Pipe(File);
+
+    impl Pipe {
+        pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
+            match (&self.0).read(buf) {
+                Ok(n) if n > 0 => Some(n),
+                _ => None,
+            }
+        }
+
+        pub fn write(&self, data: &[u8]) -> bool {
+            (&self.0).write_all(data).is_ok()
+        }
+
+        /// Connects to Android (`vsock:<cid>:<port>`), retrying while it starts.
+        pub fn open(name: &str) -> Option<Pipe> {
+            let Some(Name::Connect { cid, port }) = vsock::parse(name) else {
+                thread::sleep(Duration::from_secs(1));
+                return None;
+            };
+            for _ in 0..50 {
+                if let Ok(file) = vsock::connect(cid, port) {
+                    return Some(Pipe(file));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            None
+        }
+
+        /// Wraps a connection made elsewhere (e.g. the modem's socket).
+        pub fn from_file(file: File) -> Pipe {
+            Pipe(file)
+        }
+
+        /// Ends a read or write waiting in another thread.
+        pub fn cancel(&self) {
+            vsock::shut_down(&self.0);
+        }
+    }
+
+    /// Answers Android's connections on `vsock-listen:<port>` until stopped.
+    ///
+    /// Every Android connects to the same port of the computer, and only one
+    /// program can wait on it: the first player takes it and passes the
+    /// connections of other instances' Androids (told apart by their address)
+    /// on to their players' own sockets. Each player waits on its own socket
+    /// too, and takes the port over once the player holding it has ended.
+    pub(super) fn serve(name: &str, shared: &Arc<Shared>) {
+        let Some(Name::Listen { port }) = vsock::parse(name) else { return };
+        let own = vsock::guest_cid();
+        let local = vsock::local_socket(port, own);
+        serve_local(&local, shared);
+        while !shared.stop.load(Ordering::Relaxed) {
+            let Ok(listener) = vsock::Listener::bind(port) else {
+                // Another player has the port.
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            };
+            while !shared.stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok(Some((file, cid))) if cid == own => {
+                        let (pipe, shared) = (Arc::new(Pipe(file)), Arc::clone(shared));
+                        thread::spawn(move || super::connection(pipe, &shared));
+                    }
+                    Ok(Some((file, cid))) => {
+                        let path = vsock::local_socket(port, cid);
+                        thread::spawn(move || pass_on(file, &path));
+                    }
+                    Ok(None) => (),
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&local);
+    }
+
+    /// Takes the connections another player passes on, on a thread of its own.
+    fn serve_local(path: &std::path::Path, shared: &Arc<Shared>) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let _ = std::fs::remove_file(path);
+        let Ok(listener) = UnixListener::bind(path) else { return };
+        // Only this user's programs may connect.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let shared = Arc::clone(shared);
+        thread::spawn(move || {
+            while !shared.stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let file = File::from(std::os::fd::OwnedFd::from(stream));
+                        let (pipe, shared) = (Arc::new(Pipe(file)), Arc::clone(&shared));
+                        thread::spawn(move || super::connection(pipe, &shared));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        });
+    }
+
+    /// Joins another instance's Android with its player, both ways.
+    fn pass_on(android: File, path: &std::path::Path) {
+        use std::os::unix::net::UnixStream;
+        let Ok(player) = UnixStream::connect(path) else { return };
+        let (Ok(mut android_in), Ok(mut player_in)) = (android.try_clone(), player.try_clone()) else { return };
+        let (mut android_out, mut player_out) = (android, player);
+        let up = thread::spawn(move || {
+            let _ = std::io::copy(&mut android_in, &mut player_out);
+            let _ = player_out.shutdown(std::net::Shutdown::Both);
+        });
+        let _ = std::io::copy(&mut player_in, &mut android_out);
+        vsock::shut_down(&android_out);
+        let _ = up.join();
+    }
+
+    /// The serve loop looks at its stop flag twice a second by itself.
+    pub(super) fn wake(_name: &str) {}
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) mod sys {
     use std::sync::Arc;
 

@@ -2081,6 +2081,8 @@ dependencies = [
 name = "neko-engine"
 version = "0.1.6"
 dependencies = [
+ "arboard",
+ "libc",
  "neko-paths",
  "num-bigint",
  "png",
@@ -2092,6 +2094,7 @@ dependencies = [
  "sha1",
  "sha2",
  "windows-sys 0.101.0",
+ "x11rb",
  "zip",
 ]
 
@@ -2112,8 +2115,11 @@ version = "0.1.6"
 name = "neko-player"
 version = "0.1.6"
 dependencies = [
+ "ab_glyph",
  "eframe",
  "egui_kittest",
+ "epaint_default_fonts",
+ "libc",
  "neko-engine",
  "neko-i18n",
  "neko-paths",

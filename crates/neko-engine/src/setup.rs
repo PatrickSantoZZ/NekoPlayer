@@ -62,6 +62,11 @@ pub const IMAGE_FILES: [&str; 5] = ["kernel-ranchu", "ramdisk.img", "system.img"
 /// what it unpacks to (Android's image grows by about a fifth).
 const SPACE_FACTOR: f64 = 2.4;
 
+/// Google's tool that makes Android's data disk (in the platform tools).
+pub const MKE2FS: &str = if cfg!(windows) { "mke2fs.exe" } else { "mke2fs" };
+/// Google's name for this PC's system in its catalog.
+const HOST_OS: &str = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macosx" } else { "linux" };
+
 /// A part NekoPlayer fetches from Google.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartKind {
@@ -77,7 +82,7 @@ pub enum PartKind {
 pub fn missing(layout: &Layout, spec: &AndroidSpec) -> Vec<PartKind> {
     let sdk = layout.engine().join("sdk");
     let mut parts = Vec::new();
-    if !sdk.join("platform-tools").join("mke2fs.exe").exists() {
+    if !sdk.join("platform-tools").join(MKE2FS).exists() {
         parts.push(PartKind::Tools);
     }
     let image = sdk.join(spec.image_rel_dir());
@@ -227,7 +232,7 @@ fn find_package(doc: &roxmltree::Document, path: &str) -> Option<Found> {
             continue;
         }
         let Some(archive) = child(package, "archives")?.children().filter(|a| a.has_tag_name("archive")).find(|a| {
-            text(child(*a, "host-os")).is_none_or(|os| os == "windows")
+            text(child(*a, "host-os")).is_none_or(|os| os == HOST_OS)
                 && text(child(*a, "host-arch")).is_none_or(|arch| arch == "x64")
         }) else {
             continue;
@@ -559,16 +564,21 @@ impl Drop for EndWithUs {
     }
 }
 
-/// Windows' own curl (part of Windows 10 and 11).
+/// Windows' own curl (part of Windows 10 and 11); elsewhere the system's curl.
+#[cfg(windows)]
 pub(crate) fn curl() -> Command {
     let system = std::env::var_os("SystemRoot").map(PathBuf::from).map(|r| r.join("System32").join("curl.exe"));
     let mut command = Command::new(system.filter(|p| p.exists()).unwrap_or_else(|| "curl.exe".into()));
-    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     command
+}
+
+#[cfg(not(windows))]
+pub(crate) fn curl() -> Command {
+    Command::new("curl")
 }
 
 fn fetch_text(url: &str) -> io::Result<String> {
@@ -651,13 +661,16 @@ This is the Android Software Development Kit License Agreement</license>
 </sys-img:sdk-sys-img>"#;
 
     #[test]
-    fn plans_stable_windows_downloads() {
+    fn plans_stable_downloads_for_this_system() {
         let spec = AndroidSpec::default();
         let all = [PartKind::Tools, PartKind::Android];
         let plan = plan_from(&spec, &all, REPOSITORY_XML, Some(IMAGES_XML)).unwrap();
         let tools = &plan.parts[0];
-        assert_eq!((tools.revision.as_str(), tools.size, tools.sha1.as_str()), ("37.0.3", 8_188_601, "cc"));
-        assert_eq!(tools.url, format!("{REPOSITORY}/platform-tools_r37.0.3-win.zip"));
+        // The platform tools built for the system NekoPlayer runs on.
+        let (size, sha1, file) =
+            if cfg!(windows) { (8_188_601, "cc", "platform-tools_r37.0.3-win.zip") } else { (2, "bb", "pt-linux.zip") };
+        assert_eq!((tools.revision.as_str(), tools.size, tools.sha1.as_str()), ("37.0.3", size, sha1));
+        assert_eq!(tools.url, format!("{REPOSITORY}/{file}"));
         let android = &plan.parts[1];
         assert_eq!(android.revision, "8");
         assert_eq!(android.url, format!("{REPOSITORY}/sys-img/google_apis_playstore/x86_64-37.0_r08.zip"));
@@ -665,7 +678,7 @@ This is the Android Software Development Kit License Agreement</license>
         // One license, shared by both.
         assert_eq!(plan.licenses.len(), 1);
         assert!(plan.licenses[0].text.starts_with("Terms and Conditions"));
-        assert_eq!(plan.download_size(), 8_188_601 + 2_233_472_201);
+        assert_eq!(plan.download_size(), size + 2_233_472_201);
     }
 
     #[test]

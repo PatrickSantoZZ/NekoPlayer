@@ -1,0 +1,430 @@
+Linux sound through PulseAudio (NekoPlayer), backend=pulse.
+
+crosvm's Linux sound card only had backends of ChromeOS and Android. The new
+one plays through PulseAudio, which every Linux desktop has (PipeWire's
+pipewire-pulse too); libpulse-simple is loaded when a stream opens, so a system
+without it stays silent instead of failing. Each playback stream has a thread
+that writes the guest's periods; its blocking writes follow the sound card's
+clock and the guest waits while two periods are queued, so it is paced by the
+card (about 40 ms in PulseAudio's buffer). The emulator-wide mute of patch 0018
+(CROSVM_AUDIO_MUTE_FILE) works here too. Capture stays the default (silence):
+NekoPlayer gives Android no microphone, as on Windows.
+
+diff --git a/devices/device_virtio_snd/src/sys/linux.rs b/devices/device_virtio_snd/src/sys/linux.rs
+--- a/devices/device_virtio_snd/src/sys/linux.rs
++++ b/devices/device_virtio_snd/src/sys/linux.rs
+@@ -75,6 +75,11 @@ use crate::parameters::StreamSourceBackend as Backend;
+ 
+ const AUDIO_THREAD_RTPRIO: u16 = 10; // Matches other cros audio clients.
+ 
++// NekoPlayer: sound through PulseAudio (also PipeWire's), `backend=pulse`.
++#[cfg(target_os = "linux")]
++#[path = "pulse.rs"]
++mod pulse;
++
+ pub(crate) type SysAudioStreamSourceGenerator = Box<dyn StreamSourceGenerator>;
+ pub(crate) type SysAudioStreamSource = Box<dyn StreamSource>;
+ pub(crate) type SysBufferReader = UnixBufferReader;
+@@ -95,6 +100,8 @@ pub enum StreamSourceBackend {
+     AAUDIO,
+     #[cfg(feature = "audio_cras")]
+     CRAS,
++    #[cfg(target_os = "linux")]
++    PULSE,
+ }
+ 
+ // Implemented to make backend serialization possible, since we deserialize from str.
+@@ -105,6 +112,8 @@ impl From<StreamSourceBackend> for String {
+             StreamSourceBackend::AAUDIO => "aaudio".to_owned(),
+             #[cfg(feature = "audio_cras")]
+             StreamSourceBackend::CRAS => "cras".to_owned(),
++            #[cfg(target_os = "linux")]
++            StreamSourceBackend::PULSE => "pulse".to_owned(),
+         }
+     }
+ }
+@@ -118,6 +127,8 @@ impl TryFrom<&str> for StreamSourceBackend {
+             "aaudio" => Ok(StreamSourceBackend::AAUDIO),
+             #[cfg(feature = "audio_cras")]
+             "cras" => Ok(StreamSourceBackend::CRAS),
++            #[cfg(target_os = "linux")]
++            "pulse" => Ok(StreamSourceBackend::PULSE),
+             _ => Err(ParametersError::InvalidBackend),
+         }
+     }
+@@ -319,6 +330,11 @@ pub(crate) fn create_stream_source_generators(
+         }
+         #[cfg(feature = "audio_cras")]
+         StreamSourceBackend::CRAS => Ok(create_cras_stream_source_generators(params, snd_data)),
++        // One PulseAudio stream source per PCM device.
++        #[cfg(target_os = "linux")]
++        StreamSourceBackend::PULSE => Ok((0..snd_data.pcm_info_len())
++            .map(|_| Box::new(pulse::PulseStreamSourceGenerator) as Box<dyn StreamSourceGenerator>)
++            .collect()),
+     }
+ }
+ 
+@@ -638,7 +654,10 @@ pub fn create_jail(
+         Backend::Sys(StreamSourceBackend::AAUDIO) => "snd_aaudio_device",
+         #[cfg(feature = "audio_cras")]
+         Backend::Sys(StreamSourceBackend::CRAS) => "snd_cras_device",
+-        #[cfg(not(any(feature = "audio_cras", feature = "audio_aaudio")))]
++        // PulseAudio needs the user's sound server: NekoPlayer runs crosvm without a sandbox.
++        #[cfg(target_os = "linux")]
++        Backend::Sys(StreamSourceBackend::PULSE) => "snd_null_device",
++        #[cfg(all(target_os = "android", not(any(feature = "audio_cras", feature = "audio_aaudio"))))]
+         _ => unreachable!(),
+     };
+ 
+diff --git a/devices/device_virtio_snd/src/sys/pulse.rs b/devices/device_virtio_snd/src/sys/pulse.rs
+new file mode 100644
+--- /dev/null
++++ b/devices/device_virtio_snd/src/sys/pulse.rs
+@@ -0,0 +1,347 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Sound through PulseAudio (NekoPlayer), `backend=pulse`: Linux desktops play it with PulseAudio
++//! or with PipeWire's PulseAudio server (pipewire-pulse). `libpulse-simple` is loaded when a
++//! stream opens, so crosvm runs (silent) on a system without it.
++//!
++//! Each playback stream has a thread that hands the guest's periods to PulseAudio; its blocking
++//! writes follow the sound card's clock, and the guest waits while periods are queued, so the
++//! guest is paced by the card and the delay stays small. While the file named by
++//! `CROSVM_AUDIO_MUTE_FILE` exists, playback is silence (NekoPlayer's "mute all").
++
++use std::ffi::c_char;
++use std::ffi::c_int;
++use std::ffi::c_void;
++use std::ffi::CString;
++use std::path::PathBuf;
++use std::sync::atomic::AtomicUsize;
++use std::sync::atomic::Ordering;
++use std::sync::mpsc;
++use std::sync::Arc;
++use std::sync::OnceLock;
++use std::time::Duration;
++use std::time::Instant;
++
++use async_trait::async_trait;
++use audio_streams::AsyncBufferCommit;
++use audio_streams::AsyncPlaybackBuffer;
++use audio_streams::AsyncPlaybackBufferStream;
++use audio_streams::AudioStreamsExecutor;
++use audio_streams::BoxError;
++use audio_streams::NoopStreamControl;
++use audio_streams::PlaybackBufferStream;
++use audio_streams::SampleFormat;
++use audio_streams::StreamControl;
++use audio_streams::StreamSource;
++use audio_streams::StreamSourceGenerator;
++use base::error;
++use base::warn;
++
++/// Periods handed to the writer thread and not yet written; the guest waits above this.
++const MAX_QUEUED: usize = 2;
++/// How long PulseAudio's buffer is at least (it is also at least three periods).
++const TARGET_LATENCY: Duration = Duration::from_millis(40);
++/// How often the guest looks again whether a queued period was written.
++const QUEUE_POLL: Duration = Duration::from_millis(1);
++/// How often the mute file is looked at.
++const MUTE_CHECK: Duration = Duration::from_millis(250);
++
++const PA_STREAM_PLAYBACK: c_int = 1;
++const PA_SAMPLE_U8: c_int = 0;
++const PA_SAMPLE_S16LE: c_int = 3;
++const PA_SAMPLE_S32LE: c_int = 7;
++const PA_SAMPLE_S24_32LE: c_int = 11;
++
++#[repr(C)]
++struct PaSampleSpec {
++    format: c_int,
++    rate: u32,
++    channels: u8,
++}
++
++#[repr(C)]
++struct PaBufferAttr {
++    maxlength: u32,
++    tlength: u32,
++    prebuf: u32,
++    minreq: u32,
++    fragsize: u32,
++}
++
++type PaSimpleNew = unsafe extern "C" fn(
++    server: *const c_char,
++    name: *const c_char,
++    dir: c_int,
++    dev: *const c_char,
++    stream_name: *const c_char,
++    ss: *const PaSampleSpec,
++    map: *const c_void,
++    attr: *const PaBufferAttr,
++    error: *mut c_int,
++) -> *mut c_void;
++type PaSimpleWrite =
++    unsafe extern "C" fn(s: *mut c_void, data: *const c_void, bytes: usize, error: *mut c_int) -> c_int;
++type PaSimpleFree = unsafe extern "C" fn(s: *mut c_void);
++
++/// The functions of `libpulse-simple`, loaded once.
++struct Library {
++    new: PaSimpleNew,
++    write: PaSimpleWrite,
++    free: PaSimpleFree,
++}
++
++fn library() -> Option<&'static Library> {
++    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
++    LIBRARY
++        .get_or_init(|| {
++            // SAFETY: dlopen and dlsym with NUL-terminated names; the library stays loaded for
++            // the process, and the symbols have the signatures of libpulse-simple's API.
++            unsafe {
++                let handle = libc::dlopen(c"libpulse-simple.so.0".as_ptr(), libc::RTLD_NOW);
++                if handle.is_null() {
++                    warn!("PulseAudio: libpulse-simple.so.0 is missing, Android stays silent");
++                    return None;
++                }
++                let symbol = |name: &std::ffi::CStr| libc::dlsym(handle, name.as_ptr());
++                let (new, write, free) = (
++                    symbol(c"pa_simple_new"),
++                    symbol(c"pa_simple_write"),
++                    symbol(c"pa_simple_free"),
++                );
++                if new.is_null() || write.is_null() || free.is_null() {
++                    return None;
++                }
++                Some(Library {
++                    new: std::mem::transmute::<*mut c_void, PaSimpleNew>(new),
++                    write: std::mem::transmute::<*mut c_void, PaSimpleWrite>(write),
++                    free: std::mem::transmute::<*mut c_void, PaSimpleFree>(free),
++                })
++            }
++        })
++        .as_ref()
++}
++
++/// Makes [`PulseStreamSource`]s.
++pub struct PulseStreamSourceGenerator;
++
++impl StreamSourceGenerator for PulseStreamSourceGenerator {
++    fn generate(&self) -> Result<Box<dyn StreamSource>, BoxError> {
++        Ok(Box::new(PulseStreamSource))
++    }
++}
++
++/// Playback streams on PulseAudio (capture: the default, silence).
++pub struct PulseStreamSource;
++
++impl StreamSource for PulseStreamSource {
++    #[allow(clippy::type_complexity)]
++    fn new_playback_stream(
++        &mut self,
++        _num_channels: usize,
++        _format: SampleFormat,
++        _frame_rate: u32,
++        _buffer_size: usize,
++    ) -> Result<(Box<dyn StreamControl>, Box<dyn PlaybackBufferStream>), BoxError> {
++        Err("PulseAudio playback is async only".into())
++    }
++
++    #[allow(clippy::type_complexity)]
++    fn new_async_playback_stream(
++        &mut self,
++        num_channels: usize,
++        format: SampleFormat,
++        frame_rate: u32,
++        buffer_size: usize,
++        _ex: &dyn AudioStreamsExecutor,
++    ) -> Result<(Box<dyn StreamControl>, Box<dyn AsyncPlaybackBufferStream>), BoxError> {
++        let stream = PulsePlayback::new(num_channels, format, frame_rate, buffer_size)?;
++        Ok((Box::new(NoopStreamControl::new()), Box::new(stream)))
++    }
++}
++
++/// One playback stream: the period the guest fills, and the way to the writer thread.
++struct PulsePlayback {
++    frame_size: usize,
++    buffer: Vec<u8>,
++    commit: PulseCommit,
++}
++
++/// Hands a filled period to the writer thread.
++struct PulseCommit {
++    /// The period buffer of the stream (`PulsePlayback::buffer`), read when it is committed.
++    data: *const u8,
++    capacity: usize,
++    frame_size: usize,
++    periods: mpsc::Sender<Vec<u8>>,
++    queued: Arc<AtomicUsize>,
++    mute: Mute,
++}
++
++// SAFETY: `data` points into the stream's own buffer and is only read in `commit`, while the
++// buffer is lent out for that very period (the stream is never used from two threads at once).
++unsafe impl Send for PulseCommit {}
++
++impl PulsePlayback {
++    fn new(
++        num_channels: usize,
++        format: SampleFormat,
++        frame_rate: u32,
++        period_frames: usize,
++    ) -> Result<Self, BoxError> {
++        let library = library().ok_or("PulseAudio is not available")?;
++        let pa_format = match format {
++            SampleFormat::U8 => PA_SAMPLE_U8,
++            SampleFormat::S16LE => PA_SAMPLE_S16LE,
++            SampleFormat::S24LE => PA_SAMPLE_S24_32LE,
++            SampleFormat::S32LE => PA_SAMPLE_S32LE,
++        };
++        let frame_size = format.sample_bytes() * num_channels;
++        let period_bytes = period_frames * frame_size;
++        let target = (TARGET_LATENCY.as_micros() as usize * frame_rate as usize / 1_000_000) * frame_size;
++        let tlength = target.max(3 * period_bytes) as u32;
++        let spec = PaSampleSpec {
++            format: pa_format,
++            rate: frame_rate,
++            channels: num_channels as u8,
++        };
++        let attr = PaBufferAttr {
++            maxlength: u32::MAX,
++            tlength,
++            prebuf: u32::MAX,
++            minreq: period_bytes as u32,
++            fragsize: u32::MAX,
++        };
++        let name = CString::new("NekoPlayer").unwrap();
++        let stream_name = CString::new("Android").unwrap();
++        let mut error: c_int = 0;
++        // SAFETY: valid NUL-terminated strings and structs that outlive the call; NULL picks the
++        // default server, device and channel map.
++        let simple = unsafe {
++            (library.new)(
++                std::ptr::null(),
++                name.as_ptr(),
++                PA_STREAM_PLAYBACK,
++                std::ptr::null(),
++                stream_name.as_ptr(),
++                &spec,
++                std::ptr::null(),
++                &attr,
++                &mut error,
++            )
++        };
++        if simple.is_null() {
++            return Err(format!("PulseAudio refused the stream (error {error})").into());
++        }
++        let simple = SimpleStream(simple);
++        let (periods, received) = mpsc::channel::<Vec<u8>>();
++        let queued = Arc::new(AtomicUsize::new(0));
++        let written = Arc::clone(&queued);
++        std::thread::Builder::new()
++            .name("v_snd_pulse".into())
++            .spawn(move || {
++                let simple = simple;
++                for period in received {
++                    let mut error: c_int = 0;
++                    // SAFETY: the stream is open; the bytes are valid for the call.
++                    let failed = unsafe {
++                        (library.write)(simple.0, period.as_ptr().cast(), period.len(), &mut error)
++                    } < 0;
++                    written.fetch_sub(1, Ordering::AcqRel);
++                    if failed {
++                        error!("PulseAudio: writing failed (error {error}), the stream stops");
++                        break;
++                    }
++                }
++                // Everything still queued stays unplayed; unblock a waiting guest.
++                written.store(0, Ordering::Release);
++                // SAFETY: the stream is open and freed once.
++                unsafe { (library.free)(simple.0) };
++            })?;
++        let buffer = vec![0u8; period_bytes];
++        Ok(Self {
++            frame_size,
++            commit: PulseCommit {
++                data: buffer.as_ptr(),
++                capacity: buffer.len(),
++                frame_size,
++                periods,
++                queued,
++                mute: Mute::from_env(),
++            },
++            buffer,
++        })
++    }
++}
++
++/// The `pa_simple` handle, owned by the writer thread.
++struct SimpleStream(*mut c_void);
++// SAFETY: a `pa_simple` may be used from another thread as long as only one uses it at a time;
++// only the writer thread does.
++unsafe impl Send for SimpleStream {}
++
++#[async_trait(?Send)]
++impl AsyncPlaybackBufferStream for PulsePlayback {
++    async fn next_playback_buffer<'a>(
++        &'a mut self,
++        ex: &dyn AudioStreamsExecutor,
++    ) -> Result<AsyncPlaybackBuffer<'a>, BoxError> {
++        // The sound card's pace: wait while enough periods are waiting to be played.
++        while self.commit.queued.load(Ordering::Acquire) >= MAX_QUEUED {
++            ex.delay(QUEUE_POLL).await?;
++        }
++        Ok(AsyncPlaybackBuffer::new(
++            self.frame_size,
++            &mut self.buffer,
++            &mut self.commit,
++        )?)
++    }
++}
++
++#[async_trait(?Send)]
++impl AsyncBufferCommit for PulseCommit {
++    async fn commit(&mut self, nframes: usize) {
++        let length = (nframes * self.frame_size).min(self.capacity);
++        // SAFETY: see `PulseCommit::data`; `length` stays within the buffer.
++        let bytes = unsafe { std::slice::from_raw_parts(self.data, length) };
++        let period = if self.mute.muted() {
++            vec![0u8; length]
++        } else {
++            bytes.to_vec()
++        };
++        self.queued.fetch_add(1, Ordering::AcqRel);
++        if self.periods.send(period).is_err() {
++            // The writer thread has stopped: nothing is played any more.
++            self.queued.store(0, Ordering::Release);
++        }
++    }
++}
++
++/// NekoPlayer's emulator-wide mute: the file exists while Android is muted.
++struct Mute {
++    path: Option<PathBuf>,
++    checked: Option<Instant>,
++    muted: bool,
++}
++
++impl Mute {
++    fn from_env() -> Self {
++        Self {
++            path: std::env::var_os("CROSVM_AUDIO_MUTE_FILE").map(PathBuf::from),
++            checked: None,
++            muted: false,
++        }
++    }
++
++    fn muted(&mut self) -> bool {
++        let Some(path) = &self.path else {
++            return false;
++        };
++        if self.checked.is_none_or(|at| at.elapsed() >= MUTE_CHECK) {
++            self.muted = path.exists();
++            self.checked = Some(Instant::now());
++        }
++        self.muted
++    }
++}

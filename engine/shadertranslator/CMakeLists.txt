@@ -28,19 +28,26 @@ target_include_directories(shadertranslator PRIVATE
     "${ANGLE}/src"
     "${ANGLE}/src/common/third_party/base")
 target_compile_definitions(shadertranslator PRIVATE
-    ANGLE_IS_WIN
+    $<IF:$<BOOL:${WIN32}>,ANGLE_IS_WIN,ANGLE_IS_LINUX>
     ANGLE_ENABLE_ESSL
     ANGLE_ENABLE_GLSL
     AEMU_TRANSLATOR
     # What Chromium's build (GN's //build) gives every Windows target.
-    NOMINMAX
-    WIN32_LEAN_AND_MEAN
-    UNICODE
-    _UNICODE
-    _CRT_SECURE_NO_WARNINGS)
+    $<$<BOOL:${WIN32}>:NOMINMAX>
+    $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN>
+    $<$<BOOL:${WIN32}>:UNICODE>
+    $<$<BOOL:${WIN32}>:_UNICODE>
+    $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>)
 # Only the C interface is exported (ANGLE_EXPORT there).
 set_source_files_properties("${ANGLE}/src/libShaderTranslator/libShaderTranslator.cpp"
     PROPERTIES COMPILE_DEFINITIONS LIBANGLE_IMPLEMENTATION)
+# ANGLE's headers count on <cstdint> and <cstring> coming along, as with Chromium's own C++
+# library; GNU's (Linux) brings them only when asked.
+if (NOT WIN32)
+    target_compile_options(shadertranslator PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-includecstdint>
+        $<$<COMPILE_LANGUAGE:CXX>:-includecstring>)
+endif()
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # ANGLE's own warnings settings come from Chromium's build; here they are noise.
     target_compile_options(shadertranslator PRIVATE -Wno-unused-parameter -Wno-unreachable-code-break)

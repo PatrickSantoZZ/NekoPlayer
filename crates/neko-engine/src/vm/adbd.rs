@@ -268,6 +268,22 @@ impl Adbd {
         // crosvm makes a fresh pipe for the next connection a moment after the last
         // one ended (and only once Android runs): retry briefly.
         const ERROR_PIPE_BUSY: i32 = 231;
+        // Linux: adbd through vsock (see `super::vsock`).
+        #[cfg(target_os = "linux")]
+        if let Some(super::vsock::Name::Connect { cid, port }) = super::vsock::parse(pipe_name) {
+            let mut tries = 0;
+            let line = loop {
+                match super::vsock::connect(cid, port) {
+                    Ok(line) => break line,
+                    Err(_) if tries < 20 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            return Self::sign_in(Box::new(line), key, features, false);
+        }
         let mut tries = 0;
         let pipe = loop {
             match OpenOptions::new().read(true).write(true).open(pipe_name) {

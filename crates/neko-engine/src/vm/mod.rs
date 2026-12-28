@@ -16,6 +16,8 @@ mod bootconfig;
 mod boost;
 pub mod disks;
 mod events;
+#[cfg(target_os = "linux")]
+pub mod vsock;
 mod foreground;
 mod modem;
 pub mod nyandisk;
@@ -53,7 +55,11 @@ const SETUP_RETRIES: u32 = 10;
 /// other; Android (a game loading its many small files) then waits on the disk
 /// most of the time, worst on a hard disk, which can only sort its head moves
 /// (NCQ) when it sees several requests.
+#[cfg(windows)]
 const DISK_IO: &str = "async-executor=\"overlapped,concurrency=16\"";
+/// Linux: io_uring, the kernel's own way to have many disk requests in flight.
+#[cfg(not(windows))]
+const DISK_IO: &str = "async-executor=uring";
 /// The current UTC time as "YYYYMMDD-hhmmss", for crash log names.
 pub fn utc_timestamp() -> String {
     let ((h, m, s), (day, month, year)) = agent::utc_now();
@@ -140,17 +146,17 @@ const LOGCAT_FILTER: &str = "*:I";
 /// The crosvm executable inside the engine folder (next to it: `r8Brain.dll`,
 /// `libslirp-0.dll` from the same build).
 pub fn crosvm_exe(layout: &Layout) -> PathBuf {
-    layout.engine().join("crosvm").join("crosvm.exe")
+    layout.engine().join("crosvm").join(if cfg!(windows) { "crosvm.exe" } else { "crosvm" })
 }
 
 /// NekoPlayer's own build of gfxstream (the Android graphics bridge), shipped
 /// next to crosvm.exe (engine/gfxstream/build.ps1).
-const GFXSTREAM: &str = "libgfxstream_backend.dll";
+const GFXSTREAM: &str = if cfg!(windows) { "libgfxstream_backend.dll" } else { "libgfxstream_backend.so" };
 
 /// NekoPlayer's own build of the ANGLE shader translator gfxstream loads for
 /// the OpenGL and DirectX renderers, next to crosvm.exe like `GFXSTREAM`
 /// (engine/shadertranslator/build.ps1).
-const SHADER_TRANSLATOR: &str = "libshadertranslator.dll";
+const SHADER_TRANSLATOR: &str = if cfg!(windows) { "libshadertranslator.dll" } else { "libshadertranslator.so" };
 
 /// Mesa's OpenGL on Direct3D 12 (GLOn12) for the DirectX renderer: the
 /// files NekoPlayer ships in `engine\directx\` (MIT, see the license there).
@@ -207,7 +213,13 @@ fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
 pub fn crosvm_ready(layout: &Layout) -> bool {
     let exe = crosvm_exe(layout);
     let dir = exe.parent().unwrap_or(Path::new("."));
-    ["r8Brain.dll", "libslirp-0.dll", GFXSTREAM, SHADER_TRANSLATOR].iter().all(|f| dir.join(f).exists()) && exe.exists()
+    // Linux: libslirp comes with the system; the audio resampler is Windows-only.
+    let libraries: &[&str] = if cfg!(windows) {
+        &["r8Brain.dll", "libslirp-0.dll", GFXSTREAM, SHADER_TRANSLATOR]
+    } else {
+        &[GFXSTREAM, SHADER_TRANSLATOR]
+    };
+    libraries.iter().all(|f| dir.join(f).exists()) && exe.exists()
 }
 
 pub struct Vm {
@@ -288,7 +300,7 @@ impl Vm {
         let dir = layout.instance(instance_id).join("vm");
         fs::create_dir_all(&dir)?;
         let disks = disks::Disks::in_dir(&dir);
-        let mke2fs = sdk.join("platform-tools").join("mke2fs.exe");
+        let mke2fs = sdk.join("platform-tools").join(crate::setup::MKE2FS);
         let first_start = disks.prepare(&image, &mke2fs, spec.data_partition_gb)?;
 
         let serial = stable_serial(&dir, instance_id)?;
@@ -410,6 +422,17 @@ impl Vm {
         // How the picture is turned in the window (crosvm patch 0023): landscape at the start.
         let _ = fs::write(dir.join(DISPLAY_ROTATION_FILE), b"0");
         command.env("CROSVM_DISPLAY_ROTATION_FILE", dir.join(DISPLAY_ROTATION_FILE));
+        // Linux: crosvm's window inside the player's (crosvm patch 0026).
+        #[cfg(target_os = "linux")]
+        if let Some(parent) = display_parent() {
+            command.env("CROSVM_X11_PARENT", parent.to_string());
+        }
+        // Linux looks for libraries next to a program only when told: crosvm loads
+        // gfxstream from its own folder, and gfxstream the shader translator.
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = exe.parent() {
+            command.env("LD_LIBRARY_PATH", dir);
+        }
         if directx.is_some() {
             // Mesa's Gallium driver: OpenGL on Direct3D 12.
             command.env("GALLIUM_DRIVER", "d3d12");
@@ -809,6 +832,39 @@ impl Vm {
 
 /// Marker file in the instance's `vm` folder: crosvm plays silence while it exists.
 const AUDIO_MUTE_FILE: &str = "audio-muted";
+/// The player's window crosvm puts its own into (Linux, X11), see `set_display_parent`.
+static DISPLAY_PARENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Linux: crosvm makes its window a child of `window` (the player's X11
+/// window), where gfxstream draws Android's picture scaled. Call before `Vm::start`.
+pub fn set_display_parent(window: Option<isize>) {
+    DISPLAY_PARENT.store(window.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+fn display_parent() -> Option<isize> {
+    Some(DISPLAY_PARENT.load(std::sync::atomic::Ordering::Relaxed)).filter(|w| *w != 0)
+}
+
+/// Android's address on the vsock bus (Linux, crosvm `--vsock`) for the first
+/// instance; the others count on from it (every VM needs its own).
+const FIRST_GUEST_CID: u32 = 3;
+
+/// This player's instance number (0 for the first), see `set_instance_number`.
+static INSTANCE_NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the engine which instance this player runs (0 for the first): Linux
+/// gives each instance's Android its own vsock address.
+pub fn set_instance_number(number: u32) {
+    INSTANCE_NUMBER.store(number, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Android's vsock address for this player's instance.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn guest_cid() -> u32 {
+    FIRST_GUEST_CID + INSTANCE_NUMBER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The key mapping crosvm uses, in the instance's `vm` folder (crosvm patch 0021).
 const KEYMAP_FILE: &str = "keymap.txt";
 /// How far crosvm shows the picture turned, in degrees (crosvm patch 0023).
@@ -900,7 +956,7 @@ pub fn screenshot_rgba(link: &AdbdLink) -> io::Result<(u32, u32, Vec<u8>)> {
     pixels.truncate(info.buffer_size());
     let rgba = match info.color_type {
         png::ColorType::Rgba => pixels,
-        png::ColorType::Rgb => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
         other => return Err(io::Error::other(format!("unexpected picture format {other:?}"))),
     };
     Ok((info.width, info.height, rgba))
@@ -934,7 +990,7 @@ fn programs_to_read(exe: &Path, angle: Option<&Path>, image: &Path) -> Vec<PathB
     };
     let mut files = vec![exe.to_path_buf()];
     for dir in [exe.parent(), angle].into_iter().flatten() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(dir) else { continue };
         files.extend(entries.flatten().map(|e| e.path()).filter(|p| is_program(p) && p.as_path() != exe));
     }
     files.push(image.join("kernel-ranchu"));
@@ -1149,8 +1205,15 @@ fn folder_hash(root: &Path) -> u32 {
     folder.trim_end_matches('\\').bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn adbd_pipe(host_guid: &str) -> String {
     format!(r"\\.\pipe\{host_guid}\vsock-connect-{}", adbd::ADBD_PORT)
+}
+
+/// Linux: adbd is reached through vsock.
+#[cfg(target_os = "linux")]
+fn adbd_pipe(_host_guid: &str) -> String {
+    format!("vsock:{}:{}", vsock::guest_cid(), adbd::ADBD_PORT)
 }
 
 /// The private adbd line of a running instance, for developer tools that get
@@ -1215,11 +1278,20 @@ fn arguments(
         features.push_str(&extra);
     }
     let features = format!(",renderer-features=\"{features}\"");
+    let linux = cfg!(target_os = "linux");
     let mut args: Vec<String> = vec![
         if logs.is_some() { "--log-level=info" } else { "--log-level=warn" }.into(),
-        "run-mp".into(),
-        "--hypervisor".into(),
-        "whpx".into(),
+    ];
+    // Windows: the multi-process mode on WHPX; Linux: KVM (crosvm's default).
+    if linux {
+        // crosvm's Linux sandbox forks a jailed process per device; that is refused once
+        // threads run (the disks' read cache starts some), and it needs crosvm's policy
+        // files besides. On Windows crosvm runs without it as well.
+        args.extend(["run".into(), "--disable-sandbox".into()]);
+    } else {
+        args.extend(["run-mp".into(), "--hypervisor".into(), "whpx".into()]);
+    }
+    args.extend::<Vec<String>>(vec![
         "--cpus".into(),
         spec.cores.to_string(),
         "--mem".into(),
@@ -1247,7 +1319,14 @@ fn arguments(
         "--serial".into(),
         "hardware=virtio-console,num=3,multiport".into(),
         "--virtio-console-port".into(),
-        format!("type=namedpipe,path={},name=modem", modem::pipe_name(host_guid)),
+        // Linux: the socket carries the modem's answers back only with
+        // input-unix-stream; without it Android's radio waits for them, gives
+        // up and starts again every few seconds.
+        format!(
+            "type={},path={},name=modem",
+            if linux { "unix-stream,input-unix-stream" } else { "namedpipe" },
+            modem::pipe_name(host_guid)
+        ),
         // Fixed slots: Android's fstab names system (03) and metadata (06) by PCI address,
         // and /data is the third virtio disk.
         "--block".into(),
@@ -1260,30 +1339,61 @@ fn arguments(
         format!("path={},pci-address=00:06.0,{DISK_IO}", p(&disks.metadata)),
         "--block".into(),
         read_only(&image.join("vendor.img"), "00:07.0"),
-    ];
+    ]);
     if let Some(dir) = nyanslator {
         args.extend(["--block".into(), read_only(&dir.join("nyanslator.img"), "00:11.0")]);
     }
+    // One display, and one sound card through Windows audio: on Windows crosvm
+    // creates the sound card together with the display (`audio-device-mode`).
+    // Linux: EGL on the X server rather than surfaceless, so gfxstream can draw into
+    // crosvm's window (crosvm patch 0026); Windows: sound comes with the display.
+    let audio = if linux { "surfaceless=false," } else { "audio-device-mode=one-global," };
+    // Developer switch: no Vulkan for Android, where the PC's Vulkan driver lacks what
+    // gfxstream needs (e.g. Mesa's Dozen on Direct3D 12 in WSL); OpenGL still works.
+    let guest_vulkan = std::env::var_os("NEKO_NO_GUEST_VULKAN").is_none();
     args.extend([
-        // One display, and one sound card through Windows audio: on Windows crosvm
-        // creates the sound card together with the display (`audio-device-mode`).
         "--gpu".into(),
         format!(
-            "backend=gfxstream,context-types=gfxstream-gles:gfxstream-vulkan:gfxstream-composer,egl=false,\
-             vulkan=true,max-num-displays=1,audio-device-mode=one-global,\
-             displays=[[mode=windowed[{w},{h}],dpi=[{dpi},{dpi}],refresh-rate={hz}]]{features}"
+            "backend=gfxstream,context-types=gfxstream-gles:{}gfxstream-composer,egl={},\
+             vulkan={guest_vulkan},max-num-displays=1,{audio}\
+             displays=[[mode=windowed[{w},{h}],dpi=[{dpi},{dpi}],refresh-rate={hz}]]{features}",
+            // rutabaga turns Vulkan on whenever its context type is offered.
+            if guest_vulkan { "gfxstream-vulkan:" } else { "" },
+            linux
         ),
-        // `path` is required by the parser but unused on Windows: events come from the window.
-        "--input".into(),
-        format!("multi-touch[path=window,width={w},height={h}]"),
-        "--host-guid".into(),
-        host_guid.into(),
+    ]);
+    if linux {
+        // crosvm's own window gives Android its touchscreen and keyboard; NekoPlayer
+        // and Android talk through vsock.
+        args.extend([
+            "--display-window-mouse".into(),
+            "--display-window-keyboard".into(),
+            "--vsock".into(),
+            format!("cid={}", guest_cid()),
+            // Sound through PulseAudio (PipeWire too; crosvm patch 0027); no microphone, as on
+            // Windows.
+            "--virtio-snd".into(),
+            "backend=pulse,num_input_devices=0,num_input_streams=0".into(),
+        ]);
+    } else {
+        args.extend([
+            // `path` is required by the parser but unused on Windows: events come from the window.
+            "--input".into(),
+            format!("multi-touch[path=window,width={w},height={h}]"),
+            "--host-guid".into(),
+            host_guid.into(),
+        ]);
+    }
+    args.extend([
         // A battery like the emulator's (ACPI GFSH0001): Android shows it full and charging.
         "--battery".into(),
         "type=goldfish".into(),
-        // Wi-Fi with the emulator's access point; see NETWORK_SETUP.
-        "--wifi".into(),
     ]);
+    // Wi-Fi with the emulator's access point; see NETWORK_SETUP. (Windows: crosvm's
+    // patch 0007 through libslirp; the Linux network comes later.)
+    if !linux {
+        args.push("--wifi".into());
+    }
     // "Game first": every virtual CPU at real-time priority.
     if spec.priority == Priority::Game && spec.cores > 0 {
         args.push("--rt-cpus".into());
@@ -1340,6 +1450,43 @@ pub fn prepare_nyanslator(layout: &Layout, dir: &Path, image: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_arguments() -> Vec<String> {
+        let dir = Path::new("vm");
+        arguments(&AndroidSpec::default(), Path::new("image"), &disks::Disks::in_dir(dir), &dir.join("initrd.img"), None, "guid", None)
+    }
+
+    /// The Linux port must not change what crosvm gets on Windows.
+    #[test]
+    #[cfg(windows)]
+    fn windows_arguments_stay_as_they_were() {
+        let args = sample_arguments();
+        let joined = args.join(" ");
+        assert_eq!(&args[1..4], ["run-mp", "--hypervisor", "whpx"]);
+        assert!(joined.contains("--host-guid guid"));
+        assert!(joined.contains("multi-touch[path=window"));
+        assert!(joined.contains("type=namedpipe,path=\\\\.\\pipe\\guid\\modem"));
+        assert!(joined.contains("async-executor=\"overlapped,concurrency=16\""));
+        assert!(joined.contains("context-types=gfxstream-gles:gfxstream-vulkan:gfxstream-composer,egl=false,vulkan=true"));
+        assert!(joined.contains("audio-device-mode=one-global"));
+        assert!(args.iter().any(|a| a == "--wifi"));
+        for linux_only in ["--vsock", "--display-window-mouse", "--disable-sandbox", "uring", "unix-stream", "surfaceless", "--virtio-snd"] {
+            assert!(!joined.contains(linux_only), "{linux_only}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_arguments() {
+        let joined = sample_arguments().join(" ");
+        assert!(joined.contains("run --disable-sandbox") && joined.contains("--vsock cid=3"));
+        assert!(joined.contains("--display-window-mouse") && joined.contains("type=unix-stream,input-unix-stream,"));
+        assert!(joined.contains("surfaceless=false"));
+        assert!(joined.contains("--virtio-snd backend=pulse,num_input_devices=0"));
+        for windows_only in ["whpx", "run-mp", "--host-guid", "--wifi", "overlapped", "namedpipe"] {
+            assert!(!joined.contains(windows_only), "{windows_only}");
+        }
+    }
 
     /// Reads the real Windows settings; shows what Android would get.
     #[test]
@@ -1408,7 +1555,9 @@ mod tests {
         assert!(blocks[0].contains("system.img") && blocks[0].contains("00:03.0"));
         assert!(blocks[2].contains("userdata.img") && blocks[2].contains("00:05.0"));
         assert!(blocks[3].contains("metadata.img") && blocks[3].contains("00:06.0"));
-        assert!(blocks.iter().all(|b| b.contains("overlapped,concurrency=16")), "every disk uses overlapped I/O");
+        assert!(blocks.iter().all(|b| b.contains(DISK_IO)), "every disk uses the system's fast I/O");
+        #[cfg(windows)]
+        assert!(DISK_IO.contains("overlapped,concurrency=16"), "overlapped I/O on Windows");
         assert!(!args.iter().any(|a| a == "--rt-cpus"), "normal priority by default");
         let game = AndroidSpec { priority: Priority::Game, cores: 4, ..AndroidSpec::default() };
         let game_args = arguments(&game, Path::new("img"), &disks, Path::new("initrd"), None, "guid", Some(Path::new("nyan")));

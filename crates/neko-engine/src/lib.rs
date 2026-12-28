@@ -24,7 +24,27 @@ pub mod vm;
 
 #[cfg(windows)]
 pub mod clipboard;
+/// Linux: gamepads for the player (held buttons, rumble).
+#[cfg(target_os = "linux")]
+#[path = "gamepad_linux.rs"]
+pub mod gamepad;
+/// Linux: small windows over Android's picture (overlay, hints).
+#[cfg(target_os = "linux")]
+#[path = "overlay_linux.rs"]
+pub mod overlay;
+/// Linux: keys held and their names (X11).
+#[cfg(target_os = "linux")]
+#[path = "keys_linux.rs"]
+pub mod keys;
+/// Linux: the desktop's clipboard (X11 or Wayland, through arboard).
+#[cfg(target_os = "linux")]
+#[path = "clipboard_linux.rs"]
+pub mod clipboard;
 #[cfg(windows)]
+pub mod embed;
+/// Linux: the same through X11.
+#[cfg(target_os = "linux")]
+#[path = "embed_x11.rs"]
 pub mod embed;
 #[cfg(windows)]
 pub mod follow;

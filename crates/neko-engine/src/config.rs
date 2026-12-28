@@ -191,7 +191,7 @@ pub fn write_initial_window(instance_dir: &Path, window: InitialWindow) -> io::R
 }
 
 fn config_ini(spec: &AndroidSpec) -> String {
-    let sysdir = format!("{}\\", spec.emulator_image_rel_dir().display());
+    let sysdir = format!("{}{}", spec.emulator_image_rel_dir().display(), std::path::MAIN_SEPARATOR);
     let entries: [(&str, String); 26] = [
         ("AvdId", AVD_NAME.into()),
         ("avd.ini.displayname", "NekoPlayer".into()),
@@ -241,12 +241,9 @@ mod tests {
         assert!(ini.contains("target=android-37.0"));
 
         let config = fs::read_to_string(avd_dir(&dir).join("config.ini")).unwrap();
-        for line in [
-            "hw.cpu.ncore=6",
-            "hw.gpu.mode=angle_indirect",
-            "image.sysdir.1=system-images\\android-37.0\\google_apis\\x86_64\\",
-            "hw.lcd.width=1280",
-        ] {
+        let sysdir = "image.sysdir.1=system-images\\android-37.0\\google_apis\\x86_64\\"
+            .replace('\\', std::path::MAIN_SEPARATOR_STR);
+        for line in ["hw.cpu.ncore=6", "hw.gpu.mode=angle_indirect", &sysdir, "hw.lcd.width=1280"] {
             assert!(config.contains(line), "missing `{line}`");
         }
         fs::remove_dir_all(dir).unwrap();

@@ -47,6 +47,10 @@ mod launcher {
     const RECENT_MAX: usize = 8;
     /// How often the app list is read again (installs and removals).
     const REFRESH: Duration = Duration::from_secs(3);
+    /// Stands in egui's own clipboard (which has nothing behind it on Android):
+    /// with it, Android's paste key and Ctrl+V reach the launcher as a paste,
+    /// which then takes Android's clipboard instead (see `raw_input_hook`).
+    const PASTE_PLACEHOLDER: &str = "\u{2063}";
 
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
@@ -60,6 +64,7 @@ mod launcher {
             Ok(a) => Arc::new(a),
             Err(_) => return,
         };
+        let keyboard = app.clone();
         {
             let android = android.clone();
             std::thread::spawn(move || android.show_wallpaper());
@@ -74,7 +79,7 @@ mod launcher {
         let _ = eframe::run_native(
             "NekoLauncher",
             options,
-            Box::new(move |cc| Ok(Box::new(Launcher::new(cc, android, density, top_inset, data_dir, names_file)))),
+            Box::new(move |cc| Ok(Box::new(Launcher::new(cc, android, keyboard, density, top_inset, data_dir, names_file)))),
         );
         // The activity is gone. Its window system can only start once per
         // process, so a second activity in this process would end at once:
@@ -161,6 +166,10 @@ mod launcher {
         texts: &'static Texts,
         pixels_per_point: f32,
         top_inset_px: f32,
+        /// For Android's on-screen keyboard.
+        app: AndroidApp,
+        /// The search had the keyboard last frame.
+        search_focused: bool,
     }
 
     /// One line per app: its package and its name, tab-separated.
@@ -183,6 +192,7 @@ mod launcher {
         fn new(
             cc: &eframe::CreationContext<'_>,
             android: Arc<Android>,
+            app: AndroidApp,
             density: f32,
             top_inset_px: f32,
             data_dir: Option<PathBuf>,
@@ -191,6 +201,7 @@ mod launcher {
             let pixels_per_point = (density / 160.0).max(1.0);
             cc.egui_ctx.set_pixels_per_point(pixels_per_point);
             cc.egui_ctx.set_theme(egui::Theme::Dark);
+            cc.egui_ctx.copy_text(PASTE_PLACEHOLDER.to_owned());
             let texts = match android.language().as_str() {
                 "de" => &DE,
                 _ => &EN,
@@ -262,6 +273,8 @@ mod launcher {
                 texts,
                 pixels_per_point,
                 top_inset_px,
+                app,
+                search_focused: false,
             }
         }
 
@@ -477,6 +490,23 @@ mod launcher {
             [0.0, 0.0, 0.0, 0.0]
         }
 
+        /// A paste (Android's paste key, Ctrl+V; also NekoPlayer's "paste from
+        /// the desktop") takes the text on Android's clipboard.
+        fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+            let mut pasted = false;
+            for event in &mut raw_input.events {
+                if let egui::Event::Paste(text) = event {
+                    pasted = true;
+                    *text = self.android.clipboard_text().unwrap_or_default().replace(['\r', '\n'], " ");
+                }
+            }
+            if pasted {
+                raw_input.events.retain(|e| !matches!(e, egui::Event::Paste(t) if t.is_empty()));
+                // Ready for the next paste (a copy in the search would have replaced it).
+                ctx.copy_text(PASTE_PLACEHOLDER.to_owned());
+            }
+        }
+
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let ctx = ui.ctx().clone();
             if (ctx.pixels_per_point() - self.pixels_per_point).abs() > 0.01 {
@@ -495,7 +525,21 @@ mod launcher {
                     ui.label(RichText::new("NekoLauncher").size(20.0).color(ACCENT).strong());
                     ui.add_space(16.0);
                     let width = (ui.available_width() - 190.0).clamp(120.0, 360.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(self.texts.search).desired_width(width));
+                    let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(self.texts.search).desired_width(width));
+                    // Android's keyboard: winit closes it only if it opened by itself, so the
+                    // launcher closes it when the search lets go of the keyboard (a tap
+                    // elsewhere, Back), and opens it again on a tap into the search.
+                    if search.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::BrowserBack)) {
+                        search.surrender_focus();
+                    }
+                    if search.clicked() {
+                        self.app.show_soft_input(false);
+                    }
+                    let focused = search.has_focus() && !ctx.input(|i| i.key_pressed(egui::Key::BrowserBack));
+                    if self.search_focused && !focused {
+                        self.app.hide_soft_input(false);
+                    }
+                    self.search_focused = focused;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(self.texts.wallpaper).clicked() {
                             let _ = self.android.choose_wallpaper(self.texts.wallpaper);

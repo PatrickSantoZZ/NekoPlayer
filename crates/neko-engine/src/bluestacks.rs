@@ -43,6 +43,12 @@ pub fn find() -> Option<Installation> {
     Some(parse_conf(&text))
 }
 
+/// BlueStacks is a Windows program: there is nothing to move over elsewhere.
+#[cfg(not(windows))]
+pub fn find() -> Option<Installation> {
+    None
+}
+
 /// BlueStacks' data folder (where `bluestacks.conf` lives) from the registry.
 #[cfg(windows)]
 fn registry_dir() -> Option<PathBuf> {
@@ -74,6 +80,7 @@ fn registry_dir() -> Option<PathBuf> {
 }
 
 /// Reads instances and the ADB switch from `bluestacks.conf` (`key="value"` lines).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_conf(text: &str) -> Installation {
     let values: BTreeMap<&str, &str> = text
         .lines()

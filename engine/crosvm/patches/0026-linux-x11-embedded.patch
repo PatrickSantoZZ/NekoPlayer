@@ -1,0 +1,269 @@
+Linux: crosvm's window inside NekoPlayer's, drawn by gfxstream (NekoPlayer).
+
+With CROSVM_X11_PARENT (an X11 window id) crosvm makes its window a child of
+NekoPlayer's, so no window manager ever handles it as a window of its own (a
+top-level window reparented later still belongs to the window manager's
+frame on some desktops). gfxstream then draws the picture into it on the
+GPU, scaled to its size (gfxstream_backend_setup_window, again after every
+resize), as on Windows: the scanout copy through the CPU and crosvm's own
+drawing are skipped, and every flush goes to gfxstream. Mouse positions are
+scaled from the window to the display, and a click gives the window the
+keyboard. Taps also send BTN_TOUCH: the touchscreen has it, and Android
+takes contacts without it for a hovering pen.
+
+diff --git a/gpu_display/src/gpu_display_x.rs b/gpu_display/src/gpu_display_x.rs
+--- a/gpu_display/src/gpu_display_x.rs
++++ b/gpu_display/src/gpu_display_x.rs
+@@ -36,6 +36,30 @@ use libc::IPC_RMID;
+ use linux_input_sys::virtio_input_event;
+ use vm_control::gpu::DisplayParameters;
+ 
++// NekoPlayer: crosvm's window inside NekoPlayer's (CROSVM_X11_PARENT, a window id), with
++// gfxstream drawing the picture into it on the GPU, scaled to its size, as on Windows.
++extern "C" {
++    fn gfxstream_backend_setup_window(
++        hwnd: *const c_void,
++        window_x: i32,
++        window_y: i32,
++        window_width: i32,
++        window_height: i32,
++        fb_width: i32,
++        fb_height: i32,
++    );
++    fn XSetInputFocus(display: *mut xlib::Display, focus: xlib::Window, revert_to: i32, time: c_ulong) -> i32;
++}
++const CONFIGURE_NOTIFY: u32 = 22;
++const STRUCTURE_NOTIFY_MASK: i64 = 1 << 17;
++const REVERT_TO_PARENT: i32 = 2;
++
++/// NekoPlayer's window to show crosvm's in, if it asked for that.
++fn x11_parent() -> Option<xlib::Window> {
++    let value = std::env::var("CROSVM_X11_PARENT").ok()?;
++    value.trim().parse::<u64>().ok().filter(|v| *v != 0).map(|v| v as xlib::Window)
++}
++
+ use crate::keycode_converter::KeycodeTranslator;
+ use crate::keycode_converter::KeycodeTypes;
+ use crate::DisplayT;
+@@ -194,6 +218,11 @@ impl XEvent {
+                 },
+             ),
+             xlib::Expose => XEventEnum::Expose,
++            CONFIGURE_NOTIFY => {
++                // SAFETY: the event is a ConfigureNotify, so `xconfigure` is the active field.
++                let configure = unsafe { self.0.xconfigure };
++                XEventEnum::Configure(configure.width, configure.height)
++            }
+             xlib::ClientMessage => {
+                 XEventEnum::ClientMessage(
+                     // TODO(b/315870313): Add safety comment
+@@ -225,6 +254,8 @@ enum XEventEnum {
+     },
+     Motion(xlib::XMotionEvent),
+     Expose,
++    /// The window's new size (NekoPlayer).
++    Configure(i32, i32),
+     ClientMessage(u64),
+     ShmCompletionEvent(xlib::ShmSeg),
+     // We don't care about most kinds of events,
+@@ -500,6 +531,11 @@ pub struct DisplayX {
+     keycode_translator: KeycodeTranslator,
+     current_event: Option<XEvent>,
+     mt_tracking_id: u16,
++    /// NekoPlayer: gfxstream draws into the window (embedded in NekoPlayer's), so crosvm
++    /// itself draws nothing; the window's and the display's sizes, for the mouse.
++    gfxstream_draws: bool,
++    window_size: (i32, i32),
++    display_size: (i32, i32),
+ }
+ 
+ impl DisplayX {
+@@ -573,10 +609,20 @@ impl DisplayX {
+                 keycode_translator,
+                 current_event: None,
+                 mt_tracking_id: 0,
++                gfxstream_draws: false,
++                window_size: (1, 1),
++                display_size: (1, 1),
+             })
+         }
+     }
+ 
++    /// A point in the window to the display's own (the window may be scaled when embedded).
++    fn to_display(&self, x: i32, y: i32) -> (i32, i32) {
++        let (ww, wh) = (self.window_size.0.max(1) as i64, self.window_size.1.max(1) as i64);
++        let (dw, dh) = (self.display_size.0 as i64, self.display_size.1 as i64);
++        ((x as i64 * dw / ww) as i32, (y as i64 * dh / wh) as i32)
++    }
++
+     pub fn next_tracking_id(&mut self) -> i32 {
+         let cur_id: i32 = self.mt_tracking_id as i32;
+         self.mt_tracking_id = self.mt_tracking_id.wrapping_add(1);
+@@ -640,6 +686,14 @@ impl DisplayT for DisplayX {
+                 // events come from mouse device, i.e. only one touch is possible at a time.
+                 // Full MT protocol has to be implemented and properly wired later.
+                 if button_event.button & xlib::Button1 != 0 {
++                    if pressed && self.gfxstream_draws {
++                        // Embedded: a click gives Android the keyboard.
++                        // SAFETY: plain call on our own, mapped window.
++                        unsafe {
++                            XSetInputFocus(self.display.as_ptr(), button_event.window, REVERT_TO_PARENT, 0)
++                        };
++                    }
++                    let (x, y) = self.to_display(button_event.x, button_event.y);
+                     // The touch event *must* be first per the Linux input subsystem's guidance.
+                     let mut events = vec![virtio_input_event::multitouch_slot(0)];
+ 
+@@ -647,17 +701,14 @@ impl DisplayT for DisplayX {
+                         events.push(virtio_input_event::multitouch_tracking_id(
+                             self.next_tracking_id(),
+                         ));
+-                        events.push(virtio_input_event::multitouch_absolute_x(max(
+-                            0,
+-                            button_event.x,
+-                        )));
+-                        events.push(virtio_input_event::multitouch_absolute_y(max(
+-                            0,
+-                            button_event.y,
+-                        )));
++                        events.push(virtio_input_event::multitouch_absolute_x(max(0, x)));
++                        events.push(virtio_input_event::multitouch_absolute_y(max(0, y)));
+                     } else {
+                         events.push(virtio_input_event::multitouch_tracking_id(-1));
+                     }
++                    // NekoPlayer: the touchscreen says it has BTN_TOUCH, and Android takes a
++                    // contact without it for a hovering pen: no tap would ever land.
++                    events.push(virtio_input_event::touch(pressed));
+ 
+                     return Some(GpuDisplayEvents {
+                         events,
+@@ -667,11 +718,12 @@ impl DisplayT for DisplayX {
+             }
+             XEventEnum::Motion(motion) => {
+                 if motion.state & xlib::Button1Mask != 0 {
++                    let (x, y) = self.to_display(motion.x, motion.y);
+                     let events = vec![
+                         virtio_input_event::multitouch_slot(0),
+                         virtio_input_event::multitouch_tracking_id(self.current_tracking_id()),
+-                        virtio_input_event::multitouch_absolute_x(max(0, motion.x)),
+-                        virtio_input_event::multitouch_absolute_y(max(0, motion.y)),
++                        virtio_input_event::multitouch_absolute_x(max(0, x)),
++                        virtio_input_event::multitouch_absolute_y(max(0, y)),
+                     ];
+ 
+                     return Some(GpuDisplayEvents {
+@@ -680,7 +732,26 @@ impl DisplayT for DisplayX {
+                     });
+                 }
+             }
++            XEventEnum::Expose if self.gfxstream_draws => (),
+             XEventEnum::Expose => surface.draw_current_buffer(),
++            XEventEnum::Configure(width, height) => {
++                if self.gfxstream_draws && (width, height) != self.window_size && width > 0 && height > 0 {
++                    self.window_size = (width, height);
++                    // SAFETY: our own window; gfxstream draws into it at the new size.
++                    unsafe {
++                        gfxstream_backend_setup_window(
++                            ev.window() as *const c_void,
++                            0,
++                            0,
++                            width,
++                            height,
++                            width,
++                            height,
++                        )
++                    };
++                }
++                return None;
++            }
+             XEventEnum::ClientMessage(xclient_data) => {
+                 surface.on_client_message(xclient_data);
+                 return None;
+@@ -715,17 +786,21 @@ impl DisplayT for DisplayX {
+ 
+             let black_pixel = xlib::XBlackPixelOfScreen(self.screen.as_ptr());
+ 
++            let parent = x11_parent();
+             let window = xlib::XCreateSimpleWindow(
+                 self.display.as_ptr(),
+-                xlib::XRootWindowOfScreen(self.screen.as_ptr()),
++                parent.unwrap_or_else(|| xlib::XRootWindowOfScreen(self.screen.as_ptr())),
+                 0,
+                 0,
+                 width,
+                 height,
+-                1,
++                if parent.is_some() { 0 } else { 1 },
+                 black_pixel,
+                 black_pixel,
+             );
++            self.gfxstream_draws = parent.is_some();
++            self.window_size = (width as i32, height as i32);
++            self.display_size = (width as i32, height as i32);
+ 
+             xlib::XStoreName(self.display.as_ptr(), window, c"crosvm".as_ptr());
+ 
+@@ -758,7 +833,8 @@ impl DisplayT for DisplayX {
+                     | xlib::KeyReleaseMask
+                     | xlib::ButtonPressMask
+                     | xlib::ButtonReleaseMask
+-                    | xlib::PointerMotionMask) as i64,
++                    | xlib::PointerMotionMask) as i64
++                    | if parent.is_some() { STRUCTURE_NOTIFY_MASK } else { 0 },
+             );
+ 
+             xlib::XClearWindow(self.display.as_ptr(), window);
+@@ -766,6 +842,18 @@ impl DisplayT for DisplayX {
+ 
+             // Flush everything so that the window is visible immediately.
+             self.display.flush();
++            if parent.is_some() {
++                // gfxstream makes its child window in ours and draws into it from now on.
++                gfxstream_backend_setup_window(
++                    window as *const c_void,
++                    0,
++                    0,
++                    width as i32,
++                    height as i32,
++                    width as i32,
++                    height as i32,
++                );
++            }
+ 
+             Ok(Box::new(XSurface {
+                 display: self.display.clone(),
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -424,6 +424,13 @@ impl VirtioGpuScanout {
+             return Ok(OkNoData);
+         }
+ 
++        // NekoPlayer: embedded in NekoPlayer's window, gfxstream draws the picture itself
++        // (patch 0026); the copy below would be thrown away.
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        if std::env::var_os("CROSVM_X11_PARENT").is_some() {
++            return Ok(OkNoData);
++        }
++
+         // Import failed, fall back to a copy.
+         let mut display = display.borrow_mut();
+ 
+@@ -921,6 +928,17 @@ impl VirtioGpu {
+             Err(e) => return Err(ErrRutabaga(e)),
+         }
+ 
++        // NekoPlayer: embedded in NekoPlayer's window (patch 0026), gfxstream draws the picture
++        // into its X11 window itself, as on Windows; the flush is what makes it draw.
++        #[cfg(target_os = "linux")]
++        if std::env::var_os("CROSVM_X11_PARENT").is_some() {
++            match self.rutabaga.resource_flush(resource_id) {
++                Ok(_) => return Ok(OkNoData),
++                Err(rutabaga_gfx::RutabagaError::MagmaGpuError(RutabagaUnsupported)) => {}
++                Err(e) => return Err(ErrRutabaga(e)),
++            }
++        }
++
+         let resource = self
+             .resources
+             .get_mut(&resource_id)

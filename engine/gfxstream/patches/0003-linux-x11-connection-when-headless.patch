@@ -1,0 +1,26 @@
+Open the X connection even when gfxstream runs headless
+
+The virtio-gpu frontend sets ANDROID_EMU_HEADLESS=1 for every start, so on
+Linux the EGL display never opened its X connection. NekoPlayer hands
+gfxstream an X11 window through gfxstream_backend_setup_window, and the
+window checks then called XGetGeometry/XSync on a NULL display: crosvm's
+v_gpu thread crashed in libX11. XOpenDisplay returns NULL when there is no
+X server, so a real headless host is unchanged. Linux only (__linux__).
+
+diff --git a/host/gl/glestranslator/egl/egl_os_api_egl.cpp b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+index 9e841ff..8ea9b75 100644
+--- a/host/gl/glestranslator/egl/egl_os_api_egl.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+@@ -492,8 +492,10 @@ EglOsEglDisplay::EglOsEglDisplay(bool nullEgl) {
+ #ifdef __ANDROID__
+     mGlxDisplay = nullptr;
+ #elif defined(__linux__)
+-    if (mHeadless) mGlxDisplay = nullptr;
+-    else mGlxDisplay = getX11Api()->XOpenDisplay(0);
++    // The virtio-gpu frontend always sets headless, yet a host window can
++    // still come in through setup_window, and its checks need an X
++    // connection: open one whenever an X server is there (NULL if none).
++    mGlxDisplay = getX11Api()->XOpenDisplay(0);
+ #endif // __linux__
+ 
+     if (clientExts != nullptr && HasExtension(clientExts, "EGL_ANDROID_blob_cache")) {

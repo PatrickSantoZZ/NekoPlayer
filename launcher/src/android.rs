@@ -226,6 +226,36 @@ impl Android {
         false
     }
 
+    /// The text on Android's clipboard, if there is any (an app may read it
+    /// while it is in front; Android then says so in a toast).
+    pub fn clipboard_text(&self) -> Option<String> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let result = (|| -> jni::errors::Result<Option<String>> {
+            let name = env.new_string("clipboard")?;
+            let manager = env
+                .call_method(&self.activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?
+                .l()?;
+            if manager.is_null() {
+                return Ok(None);
+            }
+            let clip = env.call_method(&manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?.l()?;
+            if clip.is_null() || env.call_method(&clip, "getItemCount", "()I", &[])?.i()? < 1 {
+                return Ok(None);
+            }
+            let item = env.call_method(&clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", &[JValue::Int(0)])?.l()?;
+            let text = env
+                .call_method(&item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", &[JValue::Object(&self.activity)])?
+                .l()?;
+            if text.is_null() {
+                return Ok(None);
+            }
+            let text = env.call_method(&text, "toString", "()Ljava/lang/String;", &[])?.l()?;
+            Ok(Some(env.get_string(&JString::from(text))?.into()))
+        })();
+        clear_exception(&mut env);
+        result.ok().flatten()
+    }
+
     /// Android's language ("de", "en", ...).
     pub fn language(&self) -> String {
         let Ok(mut env) = self.vm.attach_current_thread() else { return "en".into() };

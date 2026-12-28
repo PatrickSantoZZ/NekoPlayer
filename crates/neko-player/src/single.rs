@@ -5,7 +5,9 @@
 //! The lock is a named mutex that Windows removes when the process ends, also
 //! after a crash, so no lock file is left behind. Its name comes from the
 //! NekoPlayer folder and the instance, so copies in different folders still
-//! run side by side.
+//! run side by side. On Linux it is a lock (`flock`) on a file of that name in
+//! the user's runtime folder, which the system also lets go when the process
+//! ends.
 
 use std::path::Path;
 
@@ -32,7 +34,19 @@ pub fn acquire(root: &Path, id: &str, title: Option<&str>) -> bool {
     !already_running
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn acquire(root: &Path, id: &str, title: Option<&str>) -> bool {
+    let Some(file) = lock_file(root, id) else { return true };
+    if !try_lock(&file, libc::LOCK_EX) {
+        neko_engine::embed::activate_window(title.unwrap_or(""), TITLE_SUFFIX);
+        return false;
+    }
+    // Held for the whole process on purpose (the system lets go when it ends).
+    std::mem::forget(file);
+    true
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn acquire(_root: &Path, _id: &str, _title: Option<&str>) -> bool {
     true
 }
@@ -54,13 +68,43 @@ pub fn running(root: &Path, id: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Whether instance `id` runs (another process holds its lock).
+#[cfg(target_os = "linux")]
+pub fn running(root: &Path, id: &str) -> bool {
+    use std::os::fd::AsRawFd;
+    let Some(file) = lock_file(root, id) else { return false };
+    if try_lock(&file, libc::LOCK_SH) {
+        // SAFETY: a plain call on our own descriptor.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return false;
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn running(_root: &Path, _id: &str) -> bool {
     false
 }
 
+/// The lock file of instance `id` in the user's runtime folder.
+#[cfg(target_os = "linux")]
+fn lock_file(root: &Path, id: &str) -> Option<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let name = mutex_name(root, id).replace("Local\\", "") + ".lock";
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(name)).ok()
+}
+
+/// Takes the lock without waiting; false if another process holds it.
+#[cfg(target_os = "linux")]
+fn try_lock(file: &std::fs::File, kind: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain call on our own descriptor.
+    unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) == 0 }
+}
+
 /// `Local\NekoPlayer-<hash of the folder>` for the first instance, plus
 /// `-<id>` for the others; the folder is compared case-insensitively.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn mutex_name(root: &Path, id: &str) -> String {
     let folder = root.to_string_lossy().to_lowercase();
     // FNV-1a: stable across Rust versions (unlike the std hasher).

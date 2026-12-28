@@ -26,17 +26,18 @@ impl Sync {
             let mut written = None::<String>;
             loop {
                 // This instance's window, for the others' sync.
-                if let Some(window) = neko_engine::embed::display_window() {
+                if let Some(window) = display_window() {
                     let text = window.to_string();
                     if fs::read_to_string(&own_window).ok().as_deref() != Some(text.as_str()) {
                         let _ = fs::write(&own_window, text);
                     }
                 }
                 let list = if flag.load(Ordering::Relaxed) { others(&layout, &instance_id) } else { String::new() };
-                if written.as_deref() != Some(list.as_str()) && own_list.parent().is_some_and(|d| d.exists()) {
-                    if fs::write(&own_list, &list).is_ok() {
-                        written = Some(list);
-                    }
+                if written.as_deref() != Some(list.as_str())
+                    && own_list.parent().is_some_and(|d| d.exists())
+                    && fs::write(&own_list, &list).is_ok()
+                {
+                    written = Some(list);
                 }
                 thread::sleep(Duration::from_secs(1));
             }
@@ -51,6 +52,17 @@ impl Sync {
     pub fn set_on(&self, on: bool) {
         self.on.store(on, Ordering::Relaxed);
     }
+}
+
+/// This instance's display window, once the player has taken it over.
+#[cfg(any(windows, target_os = "linux"))]
+fn display_window() -> Option<isize> {
+    neko_engine::embed::display_window()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn display_window() -> Option<isize> {
+    None
 }
 
 /// The display windows of the other running instances, one per line.

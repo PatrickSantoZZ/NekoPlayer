@@ -2,7 +2,7 @@
 
 ANGLE builds with GN; its file lists live in .gni files (plain lists with
 `+=` under simple platform conditions). This reads the lists the shader
-translator needs, as GN would for a Windows build, so the CMake build here
+translator needs, as GN would for a Windows (or Linux) build, so the CMake build here
 never keeps its own copy of them.
 
     python gni_sources.py <angle source> <output .cmake>
@@ -11,8 +11,11 @@ import re
 import sys
 from pathlib import Path
 
-# What GN would know for this build: Windows (not UWP), 64-bit.
-FACTS = {"is_win": True, "target_os": "win"}
+# What GN would know for this build: Windows (not UWP) or Linux, 64-bit.
+if sys.platform == "win32":
+    FACTS = {"is_win": True, "target_os": "win"}
+else:
+    FACTS = {"is_linux": True, "target_os": "linux"}
 
 TOKEN = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_.]*|\+=|==|!=|\|\||&&|[=\[\]{}(),!]')
 

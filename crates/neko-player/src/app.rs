@@ -30,6 +30,11 @@ fn instance_file(layout: &Layout, id: &str) -> std::path::PathBuf {
 pub const TOP_BAR_HEIGHT: f32 = 36.0;
 pub const SIDEBAR_WIDTH: f32 = 48.0;
 /// Shake feedback: Android picture and shake icon wiggle sideways.
+/// The clipboard buttons' texts: Windows says Windows, Linux the desktop.
+const CLIPBOARD_PASTE: &str = if cfg!(windows) { "clipboard-paste" } else { "clipboard-paste-linux" };
+const CLIPBOARD_COPY: &str = if cfg!(windows) { "clipboard-copy" } else { "clipboard-copy-linux" };
+const TOAST_COPIED: &str = if cfg!(windows) { "toast-copied-to-windows" } else { "toast-copied-to-desktop" };
+
 const SHAKE_SECONDS: f64 = 0.45;
 const SHAKE_AMPLITUDE: f64 = 6.0;
 const SHAKE_HZ: f64 = 11.0;
@@ -210,7 +215,7 @@ pub struct NekoApp {
     discord_status: Option<crate::discord::Status>,
     /// When NekoPlayer started (Unix time), for the time shown in Discord.
     started_unix: u64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     perf_overlay: Option<crate::perf_overlay::PerfOverlay>,
     /// Android's audio streams once read, for the audio panel.
     audio: Option<AudioState>,
@@ -224,7 +229,7 @@ pub struct NekoApp {
     #[cfg(windows)]
     follow: Option<std::sync::Arc<crate::engine_host::FollowState>>,
     /// Native tooltip for the buttons (lies over Android's picture).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     hint: Option<crate::hint::NativeHint>,
     /// Central area this frame (screen plus possible black bars), in points.
     screen_area: Option<Rect>,
@@ -281,6 +286,7 @@ impl NekoApp {
         });
         let mut engine = EngineHost::start(&layout, &instance_id, &instance.android, owner);
         engine.set_adb_port(neko_engine::vm::adb_port(instance.number));
+        neko_engine::vm::set_instance_number(instance.number);
         engine.set_waker(cc.egui_ctx.clone());
         engine.set_adb_access(settings.adb_access);
         let updater = crate::update::Updater::new(layout.clone(), cc.egui_ctx.clone());
@@ -306,9 +312,9 @@ impl NekoApp {
             engine,
             #[cfg(windows)]
             follow,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             hint: owner.and_then(crate::hint::NativeHint::new),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             perf_overlay: owner.and_then(crate::perf_overlay::PerfOverlay::new),
             kitty,
             screen_rect: None,
@@ -476,7 +482,7 @@ impl NekoApp {
                 (Ok(names), Action::InstallApk | Action::PushFiles | Action::Dropped(_)) => {
                     self.i18n.tr_args("toast-files-done", &[("files", names.clone().into())])
                 }
-                (Ok(_), Action::CopyToWindows) => self.tr("toast-copied-to-windows"),
+                (Ok(_), Action::CopyToWindows) => self.tr(TOAST_COPIED),
                 (Ok(answer), Action::Rotate) => {
                     self.set_portrait(ctx, answer == "portrait");
                     continue;
@@ -596,7 +602,7 @@ impl NekoApp {
 
     /// One of our dialogs or menus is open: the Android window (always on top
     /// of the player's own drawing) must step aside.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn dialog_open(&self, ctx: &egui::Context) -> bool {
         self.settings_open
             || self.location_open
@@ -649,7 +655,26 @@ impl NekoApp {
             self.engine.place(rect, origin, !covered && !minimized);
             self.engine.after_paint();
         }
-        #[cfg(not(windows))]
+        // Linux: crosvm's window is a child of ours (see `neko_engine::embed`).
+        #[cfg(target_os = "linux")]
+        {
+            use crate::engine_host::PixelRect;
+            let covered = self.dialog_open(ctx);
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            let ppp = ctx.pixels_per_point();
+            let px = |v: f32| (v * ppp).round() as i32;
+            let rect = self.screen_rect.map(|r| PixelRect {
+                x: px(r.min.x),
+                y: px(r.min.y),
+                width: px(r.width()),
+                height: px(r.height()),
+            });
+            // Typing goes to Android unless one of our own fields or dialogs has it.
+            self.engine.set_forward_keys(!covered && !minimized && !ctx.egui_wants_keyboard_input());
+            // A position starts the engine; crosvm's window is reparented anyway.
+            self.engine.place(rect, Some((0, 0)), !covered && !minimized);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = ctx;
     }
 
@@ -778,7 +803,8 @@ impl NekoApp {
                     open_settings = true;
                     ui.close();
                 }
-                if menu_row(ui, Icon::InstallApk, &self.tr("menu-import-bluestacks"), None).clicked() {
+                // BlueStacks exists only on Windows: elsewhere there is nothing to move over.
+                if cfg!(windows) && menu_row(ui, Icon::InstallApk, &self.tr("menu-import-bluestacks"), None).clicked() {
                     open_import = true;
                     ui.close();
                 }
@@ -857,6 +883,23 @@ impl NekoApp {
             let rows = perf_rows(&self.engine.stats(), |key| self.i18n.tr(key));
             overlay.show(rows, on_screen, ppp);
         }
+        // Linux: the overlay is a window inside the player's, placed in its pixels.
+        #[cfg(target_os = "linux")]
+        {
+            let covered = self.dialog_open(ctx);
+            let visible = self.perf_open && !covered && self.engine.is_running();
+            let Some(overlay) = self.perf_overlay.as_mut() else { return };
+            let (true, Some(screen)) = (visible, self.screen_rect) else {
+                overlay.hide();
+                return;
+            };
+            let ppp = ctx.pixels_per_point();
+            let corner = screen.min + Vec2::splat(8.0);
+            let rows = perf_rows(&self.engine.stats(), |key| self.i18n.tr(key));
+            overlay.show(rows, ((corner.x * ppp).round() as i32, (corner.y * ppp).round() as i32), ppp);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = ctx;
     }
 
     /// Shows the hint of the hovered button as a native tooltip: Android's
@@ -888,7 +931,27 @@ impl NekoApp {
             };
             native.show(&text, anchor, side);
         }
-        #[cfg(not(windows))]
+        // Linux: the hint is a window inside the player's, placed in its pixels.
+        #[cfg(target_os = "linux")]
+        {
+            let available = self.hint.is_some();
+            ctx.data_mut(|d| d.insert_temp(native_hint_id(), available));
+            let Some(native) = self.hint.as_mut() else { return };
+            let window = ctx.input(|i| i.viewport().inner_rect);
+            let (Some((text, rect)), Some(window)) = (hovered, window) else {
+                native.hide();
+                return;
+            };
+            let ppp = ctx.pixels_per_point();
+            let anchor = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|v| (v * ppp).round() as i32);
+            let side = if rect.center().x > window.width() - SIDEBAR_WIDTH {
+                crate::hint::Side::Left
+            } else {
+                crate::hint::Side::Below
+            };
+            native.show(&text, anchor, side);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = hovered;
     }
 
@@ -936,8 +999,8 @@ impl NekoApp {
                     }
                     if tool == Tool::Clipboard && self.clipboard_open {
                         for (icon, key, action) in [
-                            (Icon::PasteToAndroid, "clipboard-paste", Action::PasteFromWindows),
-                            (Icon::CopyToWindows, "clipboard-copy", Action::CopyToWindows),
+                            (Icon::PasteToAndroid, CLIPBOARD_PASTE, Action::PasteFromWindows),
+                            (Icon::CopyToWindows, CLIPBOARD_COPY, Action::CopyToWindows),
                         ] {
                             if icon_button(ui, icon, &self.tr(key), size * Vec2::new(1.0, 0.8), BAR_HOVER).clicked() {
                                 clipboard_action = Some((action, key));
@@ -1848,7 +1911,7 @@ impl eframe::App for NekoApp {
     }
 
     fn on_exit(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(hint) = self.hint.as_mut() {
             hint.hide();
         }
@@ -1874,6 +1937,9 @@ fn native_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        // Linux (X11): the window's id, for reparenting crosvm's window into it.
+        RawWindowHandle::Xlib(handle) => Some(handle.window as isize),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get() as isize),
         _ => None,
     }
 }
@@ -1911,8 +1977,8 @@ fn action_label(action: &Action) -> &'static str {
         Action::InstallApk | Action::Dropped(_) => "tool-install-apk",
         Action::PushFiles => "tool-files",
         Action::ReadVolume | Action::SetVolume { .. } | Action::SetMute { .. } | Action::MuteAll(_) => "tool-volume",
-        Action::PasteFromWindows => "clipboard-paste",
-        Action::CopyToWindows => "clipboard-copy",
+        Action::PasteFromWindows => CLIPBOARD_PASTE,
+        Action::CopyToWindows => CLIPBOARD_COPY,
         Action::Rotate => "tool-rotate",
     }
 }
@@ -2023,7 +2089,7 @@ fn icon_button_at(
 }
 
 /// The overlay's three rows (FPS, CPU, memory) from the samples so far.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn perf_rows(samples: &[neko_engine::vm::GuestStats], tr: impl Fn(&str) -> String) -> [crate::perf_overlay::Row; 3] {
     use crate::perf_overlay::{GRAPH_POINTS, Row};
     let recent = &samples[samples.len().saturating_sub(GRAPH_POINTS)..];

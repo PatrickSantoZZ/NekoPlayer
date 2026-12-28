@@ -1,0 +1,44 @@
+Linux: red and blue the right way round in crosvm's own window.
+
+On Linux the scanout is copied into the window's framebuffer (X11) byte for
+byte; Android's picture is RGBA in memory, the window's BGRA, so red and blue
+came out swapped (blue icons orange). The copy now swaps them back, unless
+the blob scanout says it already is BGRA (DRM ARGB/XRGB8888). Windows shows
+the picture through gfxstream's own window and is not touched.
+
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -445,6 +445,32 @@
+         );
+         rutabaga.transfer_read(0, resource.resource_id, transfer, Some(buf))?;
+ 
++        // NekoPlayer: Android's picture is RGBA in memory, the Linux window's (X11) BGRA; the
++        // copy above takes the bytes as they are, so red and blue are swapped back here, unless
++        // the scanout says it already is BGRA (DRM ARGB/XRGB8888).
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        {
++            const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
++            const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
++            let bgra = resource
++                .scanout_data
++                .as_ref()
++                .is_some_and(|d| d.drm_format == DRM_FORMAT_ARGB8888 || d.drm_format == DRM_FORMAT_XRGB8888);
++            if !bgra {
++                let stride = (fb.stride() as usize).max(1);
++                let row_bytes = self.width as usize * 4;
++                // SAFETY: the display's buffer, as handed to the copy above.
++                let bytes =
++                    unsafe { std::slice::from_raw_parts_mut(fb_slice.as_mut_ptr(), fb_slice.size()) };
++                for row in bytes.chunks_mut(stride).take(self.height as usize) {
++                    let end = row_bytes.min(row.len());
++                    for pixel in row[..end].chunks_exact_mut(4) {
++                        pixel.swap(0, 2);
++                    }
++                }
++            }
++        }
++
+         display.flip(surface_id);
+         Ok(OkNoData)
+     }

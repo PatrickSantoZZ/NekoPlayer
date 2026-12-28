@@ -4,9 +4,17 @@ mod app;
 mod controls;
 mod discord;
 mod engine_host;
+#[cfg(target_os = "linux")]
+mod canvas_linux;
 #[cfg(windows)]
 mod hint;
+#[cfg(target_os = "linux")]
+#[path = "hint_linux.rs"]
+mod hint;
 #[cfg(windows)]
+mod perf_overlay;
+#[cfg(target_os = "linux")]
+#[path = "perf_overlay_linux.rs"]
 mod perf_overlay;
 mod icons;
 mod import;
@@ -25,6 +33,13 @@ use eframe::egui;
 use crate::settings::{DEFAULT_INSTANCE, INSTANCE_FILE, InstanceConfig, Settings, WindowGeometry};
 
 fn main() -> eframe::Result {
+    // Linux: X11 (XWayland on a Wayland desktop), since only X11 lets crosvm's window be
+    // put into ours; crosvm inherits it.
+    #[cfg(target_os = "linux")]
+    // SAFETY: before any other thread exists.
+    unsafe {
+        std::env::remove_var("WAYLAND_DISPLAY")
+    };
     let layout = neko_paths::Layout::discover().expect("cannot determine the NekoPlayer folder");
     // `--instance <id>` opens another instance in its own window (see `instances`).
     let instance_id = instances::from_args(std::env::args())

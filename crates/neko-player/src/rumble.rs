@@ -1,6 +1,7 @@
 //! Android's vibrations on the gamepad: what would make a phone vibrate (a
-//! game's reward, a hit) makes the Xbox-style controllers (XInput) rumble, for
-//! as long and as strong as Android asks. Runs on a thread of its own.
+//! game's reward, a hit) makes the Xbox-style controllers (XInput; on Linux
+//! every gamepad that can rumble) rumble, for as long and as strong as Android
+//! asks. Runs on a thread of its own.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
@@ -83,5 +84,10 @@ fn set_motors(amplitude: f32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn set_motors(amplitude: f32) {
+    neko_engine::gamepad::set_rumble(amplitude);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn set_motors(_amplitude: f32) {}

@@ -182,7 +182,8 @@ mod tests {
     #[test]
     fn outside_paths_stay_absolute() {
         let layout = Layout::at(r"D:\NekoPlayer");
-        let apk = PathBuf::from(r"C:\Users\someone\Downloads\game.apk");
+        // An absolute path of the system the tests run on.
+        let apk = PathBuf::from(if cfg!(windows) { r"C:\Users\someone\Downloads\game.apk" } else { "/home/someone/Downloads/game.apk" });
         assert_eq!(layout.to_stored(&apk), apk);
         assert_eq!(layout.resolve(&apk), apk);
     }

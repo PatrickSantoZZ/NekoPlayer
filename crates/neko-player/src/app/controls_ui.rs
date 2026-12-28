@@ -525,7 +525,13 @@ fn key_text(scancode: u32) -> Option<String> {
     (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
 }
 
-#[cfg(not(windows))]
+/// The key's name in the keyboard's layout (X11).
+#[cfg(target_os = "linux")]
+fn key_text(scancode: u32) -> Option<String> {
+    neko_engine::keys::key_text(scancode)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn key_text(_scancode: u32) -> Option<String> {
     None
 }
@@ -544,7 +550,12 @@ fn pressed_scancode() -> Option<u32> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn pressed_scancode() -> Option<u32> {
+    neko_engine::keys::pressed_scancode()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn pressed_scancode() -> Option<u32> {
     None
 }
@@ -576,7 +587,12 @@ fn pressed_pad_button() -> Option<&'static str> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn pressed_pad_button() -> Option<&'static str> {
+    neko_engine::gamepad::pressed_button().and_then(|i| keymap::PAD_BUTTONS.get(i).copied())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn pressed_pad_button() -> Option<&'static str> {
     None
 }

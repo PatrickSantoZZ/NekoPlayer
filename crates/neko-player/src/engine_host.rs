@@ -17,9 +17,9 @@ use neko_engine::vm::{AdbdLink, Foreground, GuestStats, Vm};
 use neko_engine::{AndroidSpec, Console, Emulator, NavKey, StartError};
 use neko_paths::Layout;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use neko_engine::embed::PixelRect;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use neko_engine::embed::{EmbedHandle, Target};
 #[cfg(windows)]
 pub use neko_engine::follow::FollowState;
@@ -104,7 +104,7 @@ impl Backend {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn window(&self) -> Target {
         match self {
             Backend::Emulator(e) => Target::EmulatorTitle(e.window_title()),
@@ -193,10 +193,10 @@ pub struct EngineHost {
     last_launch: Option<Launch>,
     /// How often that has happened.
     boot_restarts: u32,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     embed: EmbedHandle,
     /// Last rectangle / visibility sent to the window thread.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     placed: (Option<PixelRect>, bool),
     owner: Option<isize>,
     /// Wakes the UI when something happens in the background (Android ended,
@@ -256,15 +256,17 @@ impl EngineHost {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let kind = EngineKind::from_env();
+        // Linux: crosvm puts its window into ours from the start.
+        neko_engine::vm::set_display_parent(owner);
         let mut host = Self {
             engine: None,
             launch: Some(Launch { kind, layout: layout.clone(), instance_id: instance_id.to_owned(), spec: spec.clone() }),
             setup_launch: None,
             last_launch: None,
             boot_restarts: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             embed: EmbedHandle::spawn(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             placed: (None, false),
             owner,
             waker: None,
@@ -296,7 +298,7 @@ impl EngineHost {
         let started = match launch.kind {
             EngineKind::Emulator => {
                 // crosvm keeps its window hidden by itself; Qt shows it at once.
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if self.owner.is_some() {
                     self.embed.hide_early(&launch.layout.engine());
                 }
@@ -552,7 +554,7 @@ impl EngineHost {
                 ),
                 _ => EngineState::Stopped,
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             self.embed.set_visible(false);
             self.engine = None;
             return finished;
@@ -562,16 +564,16 @@ impl EngineHost {
             emulator.capture_token();
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let (Some(owner), false) = (self.owner, self.embed.is_attached()) {
             self.embed.try_attach(engine.window(), owner);
         }
 
         if self.state == EngineState::Booting && engine.boot_completed() {
             let booted = *self.booted_at.get_or_insert_with(Instant::now);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let window_ready = self.embed.is_attached() || self.owner.is_none();
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let window_ready = true;
             if window_ready || booted.elapsed() > WINDOW_GRACE {
                 self.state = EngineState::Running;
@@ -586,7 +588,14 @@ impl EngineHost {
     /// Places the Android screen on `rect` (pixels relative to our client area)
     /// and shows it if `visible`. `origin` is our client area's screen position,
     /// used once to open the emulator window right over the player.
-    #[cfg(windows)]
+    /// Linux: whether keys typed into the player go to Android (Windows does
+    /// this in its window hook, `FollowState::set_forward_keys`).
+    #[cfg(target_os = "linux")]
+    pub fn set_forward_keys(&self, forward: bool) {
+        self.embed.set_forward_keys(forward);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn place(&mut self, rect: Option<PixelRect>, origin: Option<(i32, i32)>, visible: bool) {
         if let (Some(r), Some((ox, oy)), Some(launch)) = (rect, origin, self.launch.as_ref()) {
             // Frame of the emulator's window before NekoPlayer removes it (100 % scale).
@@ -627,9 +636,10 @@ impl EngineHost {
         };
         // The own engine does these natively: keys through its virtual keyboard,
         // shake and GPS through the host agent, the screenshot from its window.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Backend::Vm(vm) = engine {
             let result = match &action {
+                #[cfg(windows)]
                 Action::Nav(key) => {
                     self.embed.press_key(key.scancode());
                     Ok(String::new())
@@ -731,7 +741,7 @@ impl EngineHost {
     /// Waits (with the player window hidden) until Android has powered off,
     /// at most 30 s; crosvm never outlives NekoPlayer.
     pub fn stop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.embed.set_visible(false);
         #[cfg(windows)]
         if let Some(window) = self.owner {
@@ -802,6 +812,12 @@ fn perform_adbd(action: &Action, link: &AdbdLink) -> Result<String, Option<Strin
         Action::PushFiles => install_or_push(&pick_files()?, install, push),
         Action::Dropped(files) => install_or_push(files, install, push),
         Action::PasteFromWindows => link.with(|a| a.shell("input keyevent KEYCODE_PASTE")).map(|_| String::new()).map_err(fail),
+        // Linux: Back, Home and the app switcher as Android keys (Windows sends
+        // them through crosvm's keyboard, see EngineHost::run).
+        Action::Nav(key) => link
+            .with(|a| a.shell(&format!("input keyevent {}", key.android_keycode())))
+            .map(|_| String::new())
+            .map_err(fail),
         Action::Rotate => link
             .with(|a| {
                 let portrait = rotation_after(&a.shell("settings get system user_rotation")?);

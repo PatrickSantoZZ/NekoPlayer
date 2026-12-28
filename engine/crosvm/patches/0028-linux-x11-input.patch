@@ -1,0 +1,1754 @@
+Linux: NekoPlayer's input in crosvm's X11 window, as on Windows (NekoPlayer).
+
+The window's input goes through neko_x11_input: the mouse is a finger and
+shares the touchscreen with the others (BTN_TOUCH on while any is down), the
+wheel drags a second finger (patch 0013's way), the right and the back button
+are Android's Back; the key mapping of patch 0021 (its keymap.rs as it is,
+keys turned into Windows scancodes through the key table) puts fingers down
+for keys and gamepad buttons; the gamepad (neko_x11_gamepad: the controller's
+evdev device, turned into XInput's layout) goes to the key mapping or to
+Android's Xbox-style gamepad of patch 0022, which Linux crosvm now adds with
+CROSVM_GAMEPAD, while the player's window has the keyboard; the picture is
+shown turned as CROSVM_DISPLAY_ROTATION_FILE says (patch 0023), fitted into
+the window, with the mouse turned back; and with CROSVM_MIRROR_FILE (X11
+window ids) keys, clicks, drags, the wheel and the gamepad go to the other
+instances' windows too (patch 0024), which take them as their own and never
+pass them on. A held key repeats as presses only (detectable auto-repeat),
+losing the keyboard lifts the key mapping's fingers.
+
+Windows has window timers; here a thread with its own X connection sends the
+window a message every 8 ms. An X event gives events for one device only, so
+the rest wait and the window sends itself a message to fetch them. X errors
+are ignored instead of ending crosvm (a mirrored window may be gone).
+
+gfxstream draws only when a new picture comes: when a hint or the overlay over
+the picture goes, crosvm gets the Expose events of gfxstream's window and the
+GPU hands the last picture over again (resource_flush), so nothing is left on it.
+
+diff --git a/gpu_display/src/lib.rs b/gpu_display/src/lib.rs
+--- a/gpu_display/src/lib.rs
++++ b/gpu_display/src/lib.rs
+@@ -293,6 +293,18 @@ trait GpuDisplaySurface {
+     fn on_shm_completion(&mut self, _shm_complete: u64) {
+         // no-op
+     }
++
++    /// NekoPlayer: part of the picture was uncovered and must be drawn again (gfxstream draws
++    /// only when a new picture comes).
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    #[allow(dead_code)]
++    fn request_redraw(&mut self) {}
++
++    /// Whether the picture must be drawn again (once per request).
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    fn take_redraw_request(&mut self) -> bool {
++        false
++    }
+ }
+ 
+ struct GpuDisplayEvents {
+@@ -661,6 +673,15 @@ impl GpuDisplay {
+ 
+     /// Returns true if the identified top level surface has been told to close by the compositor,
+     /// and by extension the user.
++    /// NekoPlayer: whether the surface's picture must be drawn again (see
++    /// `GpuDisplaySurface::request_redraw`).
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub fn take_redraw_request(&mut self, surface_id: u32) -> bool {
++        self.surfaces
++            .get_mut(&surface_id)
++            .is_some_and(|s| s.take_redraw_request())
++    }
++
+     pub fn close_requested(&self, surface_id: u32) -> bool {
+         self.surfaces
+             .get(&surface_id)
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -895,6 +895,24 @@ impl VirtioGpu {
+             }
+         }
+ 
++        // NekoPlayer: a part of the picture was uncovered (a hint or the overlay over it went);
++        // gfxstream draws only when a new picture comes, so the last one is handed over again.
++        #[cfg(target_os = "linux")]
++        {
++            let redraw: Vec<u32> = self
++                .scanouts
++                .values()
++                .filter(|s| s.surface_id.is_some_and(|id| display.take_redraw_request(id)))
++                .filter_map(|s| s.resource_id.map(|r| r.get()))
++                .collect();
++            drop(display);
++            for resource_id in redraw {
++                if let Err(e) = self.rutabaga.resource_flush(resource_id) {
++                    base::warn!("redrawing the picture failed: {}", e);
++                }
++            }
++        }
++
+         ProcessDisplayResult::Success
+     }
+ 
+diff --git a/gpu_display/src/gpu_display_x.rs b/gpu_display/src/gpu_display_x.rs
+--- a/gpu_display/src/gpu_display_x.rs
++++ b/gpu_display/src/gpu_display_x.rs
+@@ -54,6 +54,17 @@ const CONFIGURE_NOTIFY: u32 = 22;
+ const STRUCTURE_NOTIFY_MASK: i64 = 1 << 17;
+ const REVERT_TO_PARENT: i32 = 2;
+ 
++// NekoPlayer's input (key mapping, gamepad, wheel, Back, turned picture, mirroring): the key
++// mapping of the Windows window as it is, the rest for X11.
++#[path = "gpu_display_win/keymap.rs"]
++mod keymap;
++#[path = "neko_x11_gamepad.rs"]
++mod gamepad;
++#[path = "neko_x11_input.rs"]
++mod neko_input;
++use neko_input::NekoInput;
++const FOCUS_CHANGE_MASK: i64 = 1 << 21;
++
+ /// NekoPlayer's window to show crosvm's in, if it asked for that.
+ fn x11_parent() -> Option<xlib::Window> {
+     let value = std::env::var("CROSVM_X11_PARENT").ok()?;
+@@ -345,6 +356,8 @@ struct XSurface {
+     // Fields for handling window close requests
+     delete_window_atom: c_ulong,
+     close_requested: bool,
++    /// NekoPlayer: gfxstream's picture was uncovered (see `request_redraw`).
++    redraw_requested: bool,
+ }
+ 
+ impl XSurface {
+@@ -484,6 +497,14 @@ impl GpuDisplaySurface for XSurface {
+         self.close_requested
+     }
+ 
++    fn request_redraw(&mut self) {
++        self.redraw_requested = true;
++    }
++
++    fn take_redraw_request(&mut self) -> bool {
++        std::mem::take(&mut self.redraw_requested)
++    }
++
+     fn flip(&mut self) {
+         let current_buffer_index = self.buffer_next;
+         self.buffer_next = (self.buffer_next + 1) % self.buffers.len();
+@@ -536,6 +557,8 @@ pub struct DisplayX {
+     gfxstream_draws: bool,
+     window_size: (i32, i32),
+     display_size: (i32, i32),
++    /// NekoPlayer's input for the window (`neko_x11_input`), once it exists.
++    neko: Option<NekoInput>,
+ }
+ 
+ impl DisplayX {
+@@ -612,6 +635,7 @@ impl DisplayX {
+                 gfxstream_draws: false,
+                 window_size: (1, 1),
+                 display_size: (1, 1),
++                neko: None,
+             })
+         }
+     }
+@@ -650,7 +674,11 @@ impl DisplayT for DisplayX {
+     #[allow(clippy::unnecessary_cast)]
+     fn next_event(&mut self) -> GpuDisplayResult<u64> {
+         let ev = self.display.next_event();
+-        let descriptor = ev.window() as u64;
++        // NekoPlayer: gfxstream's window inside ours counts as ours (its Expose events).
++        let descriptor = match &self.neko {
++            Some(neko) => neko.owning_window(ev.window()) as u64,
++            None => ev.window() as u64,
++        };
+         self.current_event = Some(ev);
+         Ok(descriptor)
+     }
+@@ -662,6 +690,41 @@ impl DisplayT for DisplayX {
+         // Should not panic since the common layer only calls this when an event exists.
+         let ev = self.current_event.take().unwrap();
+ 
++        // NekoPlayer: its input handles the window's input and messages (`neko_x11_input`).
++        if let Some(neko) = self.neko.as_mut() {
++            let mut handled = true;
++            let mut set_up_picture = false;
++            // SAFETY: each field of the event union is read for its own event type only.
++            unsafe {
++                match ev.type_() {
++                    xlib::KeyPress | xlib::KeyRelease => neko.key(&ev.0.xkey),
++                    // The keyboard focus stays with the player's window (a focus change would
++                    // break off a window drag): keys come with the mouse over the picture, or
++                    // passed on by the player.
++                    xlib::ButtonPress | xlib::ButtonRelease => neko.button(&ev.0.xbutton),
++                    xlib::MotionNotify => neko.motion(&ev.0.xmotion),
++                    xlib::ClientMessage if ev.0.xclient.message_type == neko.message_atom() => {
++                        set_up_picture = neko.message(ev.0.xclient.data.l);
++                    }
++                    CONFIGURE_NOTIFY => {
++                        let configure = ev.0.xconfigure;
++                        set_up_picture = neko.resize(configure.width, configure.height);
++                    }
++                    t if NekoInput::is_focus_out(t as i32) => neko.focus_out(),
++                    _ => handled = false,
++                }
++            }
++            if set_up_picture && self.gfxstream_draws {
++                let (x, y, w, h) = neko.picture();
++                // SAFETY: our own window; gfxstream draws the picture into this part of it.
++                unsafe { gfxstream_backend_setup_window(ev.window() as *const c_void, x, y, w, h, w, h) };
++                neko.watch_picture_windows();
++            }
++            if handled {
++                return neko.pop();
++            }
++        }
++
+         match ev.as_enum(surface.buffer_completion_type()) {
+             XEventEnum::KeyEvent(key) => {
+                 if let Some(linux_keycode) = self.keycode_translator.translate(key.keycode) {
+@@ -732,7 +795,8 @@ impl DisplayT for DisplayX {
+                     });
+                 }
+             }
+-            XEventEnum::Expose if self.gfxstream_draws => (),
++            // NekoPlayer: gfxstream's picture was uncovered: the GPU hands it over again.
++            XEventEnum::Expose if self.gfxstream_draws => surface.request_redraw(),
+             XEventEnum::Expose => surface.draw_current_buffer(),
+             XEventEnum::Configure(width, height) => {
+                 if self.gfxstream_draws && (width, height) != self.window_size && width > 0 && height > 0 {
+@@ -834,6 +898,7 @@ impl DisplayT for DisplayX {
+                     | xlib::ButtonPressMask
+                     | xlib::ButtonReleaseMask
+                     | xlib::PointerMotionMask) as i64
++                    | FOCUS_CHANGE_MASK
+                     | if parent.is_some() { STRUCTURE_NOTIFY_MASK } else { 0 },
+             );
+ 
+@@ -842,18 +907,15 @@ impl DisplayT for DisplayX {
+ 
+             // Flush everything so that the window is visible immediately.
+             self.display.flush();
++            let neko = NekoInput::new(self.display.as_ptr(), window, parent, (width as i32, height as i32));
+             if parent.is_some() {
+                 // gfxstream makes its child window in ours and draws into it from now on.
+-                gfxstream_backend_setup_window(
+-                    window as *const c_void,
+-                    0,
+-                    0,
+-                    width as i32,
+-                    height as i32,
+-                    width as i32,
+-                    height as i32,
+-                );
++                let (x, y, w, h) = neko.picture();
++                gfxstream_backend_setup_window(window as *const c_void, x, y, w, h, w, h);
+             }
++            let mut neko = neko;
++            neko.watch_picture_windows();
++            self.neko = Some(neko);
+ 
+             Ok(Box::new(XSurface {
+                 display: self.display.clone(),
+@@ -868,6 +930,7 @@ impl DisplayT for DisplayX {
+                 buffer_completion_type,
+                 delete_window_atom,
+                 close_requested: false,
++                redraw_requested: false,
+             }))
+         }
+     }
+diff --git a/gpu_display/src/keycode_converter/mod.rs b/gpu_display/src/keycode_converter/mod.rs
+--- a/gpu_display/src/keycode_converter/mod.rs
++++ b/gpu_display/src/keycode_converter/mod.rs
+@@ -45,6 +45,12 @@ impl KeycodeTranslator {
+     pub fn translate(&self, from_code: u32) -> Option<u16> {
+         Some(self.keycode_map.get(&from_code)?.linux_keycode)
+     }
++
++    /// NekoPlayer: the Windows scancode of the key (extended keys 0xe0..), as its key mapping
++    /// names keys on every system.
++    pub fn win_scancode(&self, from_code: u32) -> Option<u32> {
++        Some(self.keycode_map.get(&from_code)?.win).filter(|code| *code != 0)
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/crosvm/sys/linux.rs b/src/crosvm/sys/linux.rs
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -375,6 +375,27 @@ fn create_virtio_devices(
+                 ));
+                 event_devices.push(EventDevice::keyboard(event_device_socket));
+             }
++            // NekoPlayer: a gamepad for Android, fed from the display window (evdev; the
++            // Xbox-style virtio gamepad of patch 0022).
++            if std::env::var_os("CROSVM_GAMEPAD").is_some() {
++                let (event_device_socket, virtio_dev_socket) =
++                    StreamChannel::pair(BlockingMode::Nonblocking, FramingMode::Byte)
++                        .context("failed to create socket")?;
++                let dev = virtio::input::new_gamepad(
++                    u32::MAX,
++                    virtio_dev_socket,
++                    virtio::base_features(cfg.protection_type),
++                )
++                .context("failed to set up gamepad device")?;
++                devs.push((
++                    "window_gamepad",
++                    VirtioDeviceStub {
++                        dev: Box::new(dev),
++                        jail: simple_jail(cfg.jail_config.as_ref(), "input_device")?,
++                    },
++                ));
++                event_devices.push(EventDevice::gamepad(event_device_socket));
++            }
+ 
+             let (gpu_control_host_tube, gpu_control_device_tube) =
+                 Tube::pair().context("failed to create gpu tube")?;
+diff --git a/gpu_display/src/neko_x11_input.rs b/gpu_display/src/neko_x11_input.rs
+new file mode 100644
+--- /dev/null
++++ b/gpu_display/src/neko_x11_input.rs
+@@ -0,0 +1,868 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! NekoPlayer's input for crosvm's X11 window on Linux, the same as on Windows
++//! (`gpu_display_win`): the mouse is a finger (several fingers share the touchscreen, BTN_TOUCH on
++//! while any is down), the wheel drags a second finger (patch 0013), the right and the back
++//! button are Android's Back, the key mapping puts fingers down for keys and gamepad buttons
++//! (patch 0021, its `keymap.rs` as it is), the gamepad goes to it or to Android's gamepad
++//! (patch 0022, read through evdev here), the picture is shown turned for a portrait window
++//! (patch 0023), and input is mirrored to the other instances' windows (patch 0024).
++//!
++//! Windows has timers in the window; here a thread with its own X connection sends the window a
++//! client message every 8 ms (`Ticker`). An X event gives events for one input device at a time,
++//! so the others wait in a queue, and the window sends itself a message to come back for them.
++
++use std::collections::VecDeque;
++use std::ffi::c_int;
++use std::ffi::c_long;
++use std::ffi::c_uint;
++use std::ffi::c_ulong;
++use std::ffi::c_void;
++use std::path::PathBuf;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
++use std::sync::Arc;
++use std::time::Duration;
++use std::time::Instant;
++use std::time::SystemTime;
++
++use base::info;
++use base::warn;
++use linux_input_sys::virtio_input_event;
++
++use super::gamepad::Gamepads;
++use super::gamepad::Pad;
++use super::keymap::FingerChange;
++use super::keymap::Keymap;
++use super::xlib;
++use crate::keycode_converter::KeycodeTranslator;
++use crate::keycode_converter::KeycodeTypes;
++use crate::EventDeviceKind;
++use crate::GpuDisplayEvents;
++
++extern "C" {
++    fn XSendEvent(
++        display: *mut xlib::Display,
++        window: xlib::Window,
++        propagate: c_int,
++        event_mask: c_long,
++        event: *mut xlib::XEvent,
++    ) -> c_int;
++    fn XGetInputFocus(display: *mut xlib::Display, focus: *mut xlib::Window, revert_to: *mut c_int) -> c_int;
++    fn XQueryTree(
++        display: *mut xlib::Display,
++        window: xlib::Window,
++        root: *mut xlib::Window,
++        parent: *mut xlib::Window,
++        children: *mut *mut xlib::Window,
++        count: *mut c_uint,
++    ) -> c_int;
++    fn XGetGeometry(
++        display: *mut xlib::Display,
++        drawable: xlib::Window,
++        root: *mut xlib::Window,
++        x: *mut c_int,
++        y: *mut c_int,
++        width: *mut c_uint,
++        height: *mut c_uint,
++        border: *mut c_uint,
++        depth: *mut c_uint,
++    ) -> c_int;
++    fn XSetErrorHandler(handler: Option<unsafe extern "C" fn(*mut xlib::Display, *mut c_void) -> c_int>) -> *mut c_void;
++    fn XkbSetDetectableAutoRepeat(display: *mut xlib::Display, detectable: c_int, supported: *mut c_int) -> c_int;
++    fn gfxstream_backend_set_display_rotation(degrees: f32);
++}
++
++/// Client messages to crosvm's window (in the first data word).
++pub(super) const NEKO_TICK: c_long = 0x4e4b_5401;
++pub(super) const NEKO_WAKE: c_long = 0x4e4b_5402;
++pub(super) const NEKO_PAD: c_long = 0x4e4b_5403;
++
++const TICK: Duration = Duration::from_millis(8);
++const KEYMAP_TICK: Duration = Duration::from_millis(16);
++const FILES_CHECK: Duration = Duration::from_millis(250);
++const FOCUS_CHECK: Duration = Duration::from_millis(100);
++/// A mirrored gamepad state counts this long (the sender repeats it at half the time).
++const MIRRORED_PAD_TIMEOUT: Duration = Duration::from_millis(200);
++
++/// The mouse's finger and the wheel's.
++const MOUSE_SLOT: i32 = 0;
++const WHEEL_SLOT: i32 = 1;
++/// Guest pixels one wheel notch drags.
++const WHEEL_NOTCH_PX: f64 = 160.0;
++/// Share of the remaining way the wheel finger moves per step, and its smallest step.
++const WHEEL_EASE: f64 = 0.35;
++const WHEEL_MIN_STEP_PX: f64 = 16.0;
++/// How long the wheel finger rests before it lifts; Android treats a finger as stopped after 40 ms.
++const WHEEL_REST: Duration = Duration::from_millis(60);
++/// Linux KEY_BACK: Android's Back, for the right and the back mouse button.
++const KEY_BACK: u16 = 158;
++
++const FOCUS_OUT: c_int = 10;
++/// Marks keys NekoPlayer passes on from its window (in the event's subwindow field).
++const FORWARDED_KEY: xlib::Window = 0x4e4b_4b45;
++const KEY_RELEASE: c_int = 3;
++const BUTTON_RELEASE: c_int = 5;
++
++/// A wheel scroll in progress (display coordinates).
++struct WheelDrag {
++    start: (f64, f64),
++    pos: (f64, f64),
++    remaining: (f64, f64),
++    moved_at: Instant,
++    down: bool,
++}
++
++pub(super) struct NekoInput {
++    display: *mut xlib::Display,
++    window: xlib::Window,
++    parent: Option<xlib::Window>,
++    message_atom: xlib::Atom,
++    window_size: (i32, i32),
++    display_size: (i32, i32),
++    /// How far the picture is shown turned clockwise (0, 90, 180, 270).
++    rotation: u32,
++    rotation_file: Option<PathBuf>,
++    /// Where the picture lies in the window: x, y, width, height.
++    picture: (i32, i32, i32, i32),
++    keys: KeycodeTranslator,
++    keymap: Keymap,
++    gamepads: Option<Gamepads>,
++    pad_sent: Pad,
++    pad_on_controls: bool,
++    mirror: Mirror,
++    mirrored_pad: Option<(Pad, Instant)>,
++    pad_forwarded: Option<(Pad, Instant)>,
++    /// Touch slots with a finger down (bit per slot): BTN_TOUCH is on while any is down.
++    contacts: u16,
++    left_down: bool,
++    wheel: Option<WheelDrag>,
++    queue: VecDeque<GpuDisplayEvents>,
++    woken: bool,
++    /// gfxstream's window(s) inside ours.
++    picture_windows: Vec<xlib::Window>,
++    keymap_ticked: Instant,
++    files_checked: Instant,
++    focus_checked: Option<Instant>,
++    in_front: bool,
++    _ticker: Option<Ticker>,
++}
++
++/// X errors (a window of another instance that is gone, say) must not end crosvm, which is what
++/// Xlib's own handler does.
++unsafe extern "C" fn ignore_x_error(_display: *mut xlib::Display, _event: *mut c_void) -> c_int {
++    0
++}
++
++impl NekoInput {
++    pub fn new(
++        display: *mut xlib::Display,
++        window: xlib::Window,
++        parent: Option<xlib::Window>,
++        size: (i32, i32),
++    ) -> Self {
++        // SAFETY: plain calls on crosvm's own, open connection.
++        let message_atom = unsafe {
++            XSetErrorHandler(Some(ignore_x_error));
++            // A held key repeats as presses only (X sends a release before every repeat
++            // otherwise, which would lift a key mapping finger each time).
++            XkbSetDetectableAutoRepeat(display, 1, std::ptr::null_mut());
++            xlib::XInternAtom(display, c"_NEKO_INPUT".as_ptr(), 0)
++        };
++        let keymap = Keymap::from_env();
++        let gamepads = std::env::var_os("CROSVM_GAMEPAD").map(|_| Gamepads::new());
++        let mirror = Mirror::from_env();
++        let rotation_file = std::env::var_os("CROSVM_DISPLAY_ROTATION_FILE").map(PathBuf::from);
++        let needs_ticks =
++            keymap.has_file() || gamepads.is_some() || mirror.path.is_some() || rotation_file.is_some();
++        let mut input = Self {
++            display,
++            window,
++            parent,
++            message_atom,
++            window_size: size,
++            display_size: size,
++            rotation: 0,
++            rotation_file,
++            picture: (0, 0, size.0, size.1),
++            keys: KeycodeTranslator::new(KeycodeTypes::XkbScancode),
++            keymap,
++            gamepads,
++            pad_sent: Pad::default(),
++            pad_on_controls: false,
++            mirror,
++            mirrored_pad: None,
++            pad_forwarded: None,
++            contacts: 0,
++            left_down: false,
++            wheel: None,
++            queue: VecDeque::new(),
++            woken: false,
++            picture_windows: Vec::new(),
++            keymap_ticked: Instant::now(),
++            files_checked: Instant::now(),
++            focus_checked: None,
++            in_front: false,
++            _ticker: needs_ticks.then(|| Ticker::start(window, message_atom)),
++        };
++        input.check_rotation();
++        input
++    }
++
++    /// Gets the Expose events of gfxstream's window inside ours (call after every setup of the
++    /// picture): it is uncovered when a hint or the overlay over it goes, and only crosvm can
++    /// have the picture drawn again.
++    pub fn watch_picture_windows(&mut self) {
++        let (mut root, mut parent, mut children, mut count) = (0, 0, std::ptr::null_mut(), 0);
++        // SAFETY: plain calls on crosvm's own connection; the child list is freed.
++        unsafe {
++            if XQueryTree(self.display, self.window, &mut root, &mut parent, &mut children, &mut count) == 0 {
++                return;
++            }
++            if !children.is_null() {
++                let list = std::slice::from_raw_parts(children, count as usize).to_vec();
++                xlib::XFree(children.cast());
++                for &child in &list {
++                    // Only for crosvm's connection; gfxstream keeps its own events.
++                    xlib::XSelectInput(self.display, child, xlib::ExposureMask as c_long);
++                }
++                self.picture_windows = list;
++            }
++        }
++    }
++
++    /// The window an event belongs to: ours for gfxstream's inside it.
++    pub fn owning_window(&self, window: xlib::Window) -> xlib::Window {
++        if self.picture_windows.contains(&window) {
++            self.window
++        } else {
++            window
++        }
++    }
++
++    /// The atom of NekoPlayer's client messages.
++    pub fn message_atom(&self) -> xlib::Atom {
++        self.message_atom
++    }
++
++    /// Where gfxstream draws the picture in the window: x, y, width, height.
++    pub fn picture(&self) -> (i32, i32, i32, i32) {
++        self.picture
++    }
++
++    /// The window has a new size; true if the picture moved.
++    pub fn resize(&mut self, width: i32, height: i32) -> bool {
++        if (width, height) == self.window_size || width <= 0 || height <= 0 {
++            return false;
++        }
++        self.window_size = (width, height);
++        self.fit_picture()
++    }
++
++    /// The display as shown (turned a quarter: width and height swapped).
++    fn shown_size(&self) -> (f64, f64) {
++        let (w, h) = (self.display_size.0.max(1) as f64, self.display_size.1.max(1) as f64);
++        if self.rotation % 180 == 90 {
++            (h, w)
++        } else {
++            (w, h)
++        }
++    }
++
++    /// Fits the picture as shown into the window, centered; true if it moved.
++    fn fit_picture(&mut self) -> bool {
++        let (ww, wh) = (self.window_size.0.max(1) as f64, self.window_size.1.max(1) as f64);
++        let (sw, sh) = self.shown_size();
++        let scale = (ww / sw).min(wh / sh);
++        let (w, h) = ((sw * scale).round(), (sh * scale).round());
++        let picture = (((ww - w) / 2.0).floor() as i32, ((wh - h) / 2.0).floor() as i32, w as i32, h as i32);
++        let moved = picture != self.picture;
++        self.picture = picture;
++        moved
++    }
++
++    /// A point in the window to the display's own coordinates (through the turn).
++    fn to_display(&self, x: i32, y: i32) -> (f64, f64) {
++        let (bx, by, bw, bh) = self.picture;
++        let (sw, sh) = self.shown_size();
++        let u = (x - bx) as f64 * sw / bw.max(1) as f64;
++        let v = (y - by) as f64 * sh / bh.max(1) as f64;
++        let (gw, gh) = (self.display_size.0 as f64, self.display_size.1 as f64);
++        let (gx, gy) = match self.rotation {
++            // Shown turned clockwise: u = gh - gy, v = gx.
++            90 => (v, gh - u),
++            180 => (gw - u, gh - v),
++            // Shown turned counterclockwise: u = gy, v = gw - gx.
++            270 => (gw - v, u),
++            _ => (u, v),
++        };
++        self.clamp((gx, gy))
++    }
++
++    /// A move on the screen as shown to one on the display.
++    fn delta_to_display(&self, (du, dv): (f64, f64)) -> (f64, f64) {
++        match self.rotation {
++            90 => (dv, -du),
++            180 => (-du, -dv),
++            270 => (-dv, du),
++            _ => (du, dv),
++        }
++    }
++
++    fn clamp(&self, (x, y): (f64, f64)) -> (f64, f64) {
++        let max_x = (self.display_size.0 - 1).max(0) as f64;
++        let max_y = (self.display_size.1 - 1).max(0) as f64;
++        (x.clamp(0.0, max_x), y.clamp(0.0, max_y))
++    }
++
++    /// Notes a finger of `slot` down or up; whether any finger is down (BTN_TOUCH).
++    fn contact(&mut self, slot: i32, down: bool) -> bool {
++        let bit = 1u16 << slot;
++        self.contacts = if down { self.contacts | bit } else { self.contacts & !bit };
++        self.contacts != 0
++    }
++
++    /// One finger down at / moved to `pos`, or lifted.
++    fn finger(&mut self, slot: i32, pos: Option<(f64, f64)>) {
++        let mut events = vec![virtio_input_event::multitouch_slot(slot)];
++        match pos {
++            Some((x, y)) => {
++                events.push(virtio_input_event::multitouch_tracking_id(slot));
++                events.push(virtio_input_event::multitouch_absolute_x(x.round() as i32));
++                events.push(virtio_input_event::multitouch_absolute_y(y.round() as i32));
++                let any = self.contact(slot, true);
++                events.push(virtio_input_event::touch(any));
++            }
++            None => {
++                events.push(virtio_input_event::multitouch_tracking_id(-1));
++                let any = self.contact(slot, false);
++                events.push(virtio_input_event::touch(any));
++            }
++        }
++        self.push(events, EventDeviceKind::Touchscreen);
++    }
++
++    /// The key mapping's fingers as one report.
++    fn keymap_fingers(&mut self, changes: &[FingerChange]) {
++        if changes.is_empty() {
++            return;
++        }
++        let (w, h) = (self.display_size.0 as f64, self.display_size.1 as f64);
++        let mut events = Vec::new();
++        let mut any = self.contacts != 0;
++        for change in changes {
++            events.push(virtio_input_event::multitouch_slot(change.slot));
++            match change.pos {
++                Some((x, y)) => {
++                    let (x, y) = self.clamp((x * w, y * h));
++                    events.push(virtio_input_event::multitouch_tracking_id(change.slot));
++                    events.push(virtio_input_event::multitouch_absolute_x(x.round() as i32));
++                    events.push(virtio_input_event::multitouch_absolute_y(y.round() as i32));
++                    any = self.contact(change.slot, true);
++                }
++                None => {
++                    events.push(virtio_input_event::multitouch_tracking_id(-1));
++                    any = self.contact(change.slot, false);
++                }
++            }
++        }
++        events.push(virtio_input_event::touch(any));
++        self.push(events, EventDeviceKind::Touchscreen);
++    }
++
++    fn push(&mut self, events: Vec<virtio_input_event>, device_type: EventDeviceKind) {
++        if !events.is_empty() {
++            self.queue.push_back(GpuDisplayEvents { events, device_type });
++        }
++    }
++
++    /// The next events for Android; the window comes back for the rest.
++    pub fn pop(&mut self) -> Option<GpuDisplayEvents> {
++        let next = self.queue.pop_front();
++        if !self.queue.is_empty() && !self.woken {
++            self.woken = true;
++            self.send_message(self.window, NEKO_WAKE, [0; 4]);
++        }
++        next
++    }
++
++    fn send_message(&self, target: xlib::Window, kind: c_long, data: [c_long; 4]) {
++        // SAFETY: a zeroed XEvent is a valid client message once its fields are set; crosvm's
++        // own connection, used from its own thread.
++        unsafe {
++            let mut event: xlib::XEvent = std::mem::zeroed();
++            event.xclient.type_ = xlib::ClientMessage as c_int;
++            event.xclient.window = target;
++            event.xclient.message_type = self.message_atom;
++            event.xclient.format = 32;
++            event.xclient.data.l = [kind, data[0], data[1], data[2], data[3]];
++            XSendEvent(self.display, target, 0, 0, &mut event);
++        }
++    }
++
++    /// A key went down or up: to the key mapping if it uses it, else to Android's keyboard.
++    pub fn key(&mut self, event: &xlib::XKeyEvent) {
++        let down = event.type_ != KEY_RELEASE;
++        // Typed here, or typed into the player and passed on by it (marked).
++        if event.send_event == 0 || event.subwindow == FORWARDED_KEY {
++            self.mirror.forward_key(self.display, event);
++        }
++        if let Some(code) = self.keys.win_scancode(event.keycode) {
++            if let Some(changes) = self.keymap.key(code, down) {
++                self.keymap_fingers(&changes);
++                return;
++            }
++        }
++        if let Some(linux_keycode) = self.keys.translate(event.keycode) {
++            self.push(vec![virtio_input_event::key(linux_keycode, down, false)], EventDeviceKind::Keyboard);
++        }
++    }
++
++    /// A mouse button: left is the finger, right and back are Back, the wheel scrolls.
++    pub fn button(&mut self, event: &xlib::XButtonEvent) {
++        let pressed = event.type_ != BUTTON_RELEASE;
++        if event.send_event == 0 {
++            self.mirror.forward_pointer(self.display, self.window_size, event.type_, event.x, event.y, event.state, event.button);
++        }
++        match event.button {
++            1 => {
++                self.cancel_wheel();
++                self.left_down = pressed;
++                let pos = pressed.then(|| self.to_display(event.x, event.y));
++                self.finger(MOUSE_SLOT, pos);
++            }
++            3 | 8 => self.push(vec![virtio_input_event::key(KEY_BACK, pressed, false)], EventDeviceKind::Keyboard),
++            // The wheel comes as presses (and releases, which say nothing).
++            4..=7 if pressed => {
++                let (du, dv) = match event.button {
++                    // Up: the content follows a finger moving down.
++                    4 => (0.0, WHEEL_NOTCH_PX),
++                    5 => (0.0, -WHEEL_NOTCH_PX),
++                    6 => (WHEEL_NOTCH_PX, 0.0),
++                    _ => (-WHEEL_NOTCH_PX, 0.0),
++                };
++                // Notches are in the picture's pixels as shown; the finger moves on the display.
++                let scale = self.shown_size().0 / self.picture.2.max(1) as f64;
++                let delta = self.delta_to_display((du, dv));
++                let delta = (delta.0 * scale.max(1.0), delta.1 * scale.max(1.0));
++                self.wheel_scroll(delta, self.to_display(event.x, event.y));
++            }
++            _ => (),
++        }
++    }
++
++    /// The mouse moved: the finger follows while the left button is down.
++    pub fn motion(&mut self, event: &xlib::XMotionEvent) {
++        if event.send_event == 0 && event.state & xlib::Button1Mask != 0 {
++            self.mirror.forward_pointer(self.display, self.window_size, xlib::MotionNotify as c_int, event.x, event.y, event.state, 0);
++        }
++        if self.left_down && event.state & xlib::Button1Mask != 0 {
++            let pos = self.to_display(event.x, event.y);
++            self.finger(MOUSE_SLOT, Some(pos));
++        }
++    }
++
++    /// The window lost the keyboard: no key mapping finger may stay down.
++    pub fn focus_out(&mut self) {
++        let changes = self.keymap.release_all();
++        self.keymap_fingers(&changes);
++    }
++
++    pub fn is_focus_out(event_type: c_int) -> bool {
++        event_type == FOCUS_OUT
++    }
++
++    /// A NekoPlayer client message; true if the picture must be set up again.
++    pub fn message(&mut self, data: [c_long; 5]) -> bool {
++        match data[0] {
++            NEKO_TICK => return self.tick(),
++            NEKO_WAKE => self.woken = false,
++            NEKO_PAD => {
++                let pad = Pad::from_params(data[1] as u64, data[2] as u64);
++                self.mirrored_pad = Some((pad, Instant::now()));
++            }
++            _ => (),
++        }
++        false
++    }
++
++    fn tick(&mut self) -> bool {
++        let mut picture_moved = false;
++        if self.files_checked.elapsed() >= FILES_CHECK {
++            self.files_checked = Instant::now();
++            self.mirror.reload_if_changed(self.display);
++            let changes = self.keymap.reload_if_changed();
++            self.keymap_fingers(&changes);
++            picture_moved = self.check_rotation();
++        }
++        if self.keymap_ticked.elapsed() >= KEYMAP_TICK && self.keymap.moving() {
++            self.keymap_ticked = Instant::now();
++            let changes = self.keymap.tick();
++            self.keymap_fingers(&changes);
++        }
++        self.wheel_tick();
++        self.gamepad_tick();
++        picture_moved
++    }
++
++    /// Turns the picture if its file asks for another rotation; true if it moved.
++    fn check_rotation(&mut self) -> bool {
++        let Some(path) = &self.rotation_file else {
++            return false;
++        };
++        let rotation = match std::fs::read_to_string(path).unwrap_or_default().trim() {
++            "90" => 90,
++            "180" => 180,
++            "270" => 270,
++            _ => 0,
++        };
++        if rotation == self.rotation {
++            return false;
++        }
++        info!("Showing the display turned by {} degrees", rotation);
++        self.rotation = rotation;
++        // SAFETY: a plain call into NekoPlayer's gfxstream (its patch 0002).
++        unsafe { gfxstream_backend_set_display_rotation(rotation as f32) };
++        self.fit_picture();
++        true
++    }
++
++    /// Whether the player's window (or this one) has the keyboard: the gamepad counts then.
++    fn in_front(&mut self) -> bool {
++        if self.focus_checked.is_some_and(|at| at.elapsed() < FOCUS_CHECK) {
++            return self.in_front;
++        }
++        self.focus_checked = Some(Instant::now());
++        let mut focus: xlib::Window = 0;
++        let mut revert: c_int = 0;
++        // SAFETY: plain calls on crosvm's own connection with valid out pointers.
++        self.in_front = unsafe {
++            XGetInputFocus(self.display, &mut focus, &mut revert);
++            let ours = |w: xlib::Window| w == self.window || Some(w) == self.parent;
++            if ours(focus) {
++                true
++            } else if focus > 1 {
++                // A window inside ours (gfxstream's) has it.
++                let (mut root, mut parent, mut children, mut count) = (0, 0, std::ptr::null_mut(), 0);
++                let found = XQueryTree(self.display, focus, &mut root, &mut parent, &mut children, &mut count) != 0;
++                if !children.is_null() {
++                    xlib::XFree(children.cast());
++                }
++                found && ours(parent)
++            } else {
++                false
++            }
++        };
++        self.in_front
++    }
++
++    /// Reads the gamepad: to the key mapping's controls if they use it, else to Android's gamepad.
++    fn gamepad_tick(&mut self) {
++        if self.gamepads.is_none() {
++            return;
++        }
++        let in_front = self.in_front();
++        let mirrored = self.mirrored_pad.filter(|(_, at)| at.elapsed() < MIRRORED_PAD_TIMEOUT);
++        let pad = match (mirrored, in_front) {
++            // Another instance plays this one (input mirroring).
++            (Some((pad, _)), _) => pad,
++            (None, true) => self.gamepads.as_mut().and_then(Gamepads::read).unwrap_or_default(),
++            _ => Pad::default(),
++        };
++        if in_front && mirrored.is_none() && self.mirror.is_on() {
++            let due = self
++                .pad_forwarded
++                .is_none_or(|(sent, at)| sent != pad || at.elapsed() > MIRRORED_PAD_TIMEOUT / 2);
++            if due {
++                let (w, l) = pad.to_params();
++                for target in self.mirror.targets() {
++                    self.send_message(target, NEKO_PAD, [w as c_long, l as c_long, 0, 0]);
++                }
++                self.pad_forwarded = Some((pad, Instant::now()));
++            }
++        }
++        if self.keymap.uses_gamepad() {
++            if !self.pad_on_controls {
++                self.send_pad(Pad::default());
++                self.pad_on_controls = true;
++            }
++            let changes = self.keymap.pad(&pad.codes(), pad.sticks());
++            self.keymap_fingers(&changes);
++        } else {
++            if self.pad_on_controls {
++                let changes = self.keymap.pad(&Default::default(), [(0.0, 0.0); 2]);
++                self.keymap_fingers(&changes);
++                self.pad_on_controls = false;
++            }
++            self.send_pad(pad);
++        }
++    }
++
++    fn send_pad(&mut self, pad: Pad) {
++        let events = pad.events_since(&self.pad_sent);
++        self.push(events, EventDeviceKind::Gamepad);
++        self.pad_sent = pad;
++    }
++
++    /// Adds `delta` to the wheel scroll in progress, or starts one at `start`.
++    fn wheel_scroll(&mut self, delta: (f64, f64), start: (f64, f64)) {
++        if self.left_down {
++            return;
++        }
++        let wheel = self.wheel.get_or_insert(WheelDrag {
++            start,
++            pos: start,
++            remaining: (0.0, 0.0),
++            moved_at: Instant::now(),
++            down: false,
++        });
++        wheel.remaining.0 += delta.0;
++        wheel.remaining.1 += delta.1;
++        // The finger goes down at once; it moves from the next step on.
++        let goes_down = !wheel.down;
++        if goes_down {
++            wheel.down = true;
++            wheel.moved_at = Instant::now();
++        }
++        let pos = wheel.pos;
++        if goes_down {
++            self.finger(WHEEL_SLOT, Some(pos));
++        }
++    }
++
++    /// One step of the wheel scroll: move the finger, let it rest, lift it.
++    fn wheel_tick(&mut self) {
++        let Some(mut wheel) = self.wheel.take() else {
++            return;
++        };
++        if !wheel.down {
++            wheel.down = true;
++            self.finger(WHEEL_SLOT, Some(wheel.pos));
++        }
++        let (rx, ry) = wheel.remaining;
++        let length = (rx * rx + ry * ry).sqrt();
++        if length >= 0.5 {
++            let want = (length * WHEEL_EASE).max(WHEEL_MIN_STEP_PX).min(length);
++            let step = (rx * want / length, ry * want / length);
++            let target = self.clamp((wheel.pos.0 + step.0, wheel.pos.1 + step.1));
++            let moved = (target.0 - wheel.pos.0, target.1 - wheel.pos.1);
++            if (moved.0 * moved.0 + moved.1 * moved.1).sqrt() >= 0.5 {
++                wheel.pos = target;
++                wheel.remaining = (rx - moved.0, ry - moved.1);
++                wheel.moved_at = Instant::now();
++                self.finger(WHEEL_SLOT, Some(wheel.pos));
++                self.wheel = Some(wheel);
++                return;
++            }
++            // The finger reached the edge: rest, lift, and go on from the start point, unless
++            // the start point is at that edge too.
++            if wheel.moved_at.elapsed() < WHEEL_REST {
++                self.wheel = Some(wheel);
++                return;
++            }
++            self.finger(WHEEL_SLOT, None);
++            let again = self.clamp((wheel.start.0 + step.0, wheel.start.1 + step.1));
++            if ((again.0 - wheel.start.0).powi(2) + (again.1 - wheel.start.1).powi(2)).sqrt() < 0.5 {
++                return;
++            }
++            wheel.pos = wheel.start;
++            wheel.down = false;
++            self.wheel = Some(wheel);
++            return;
++        }
++        if wheel.moved_at.elapsed() < WHEEL_REST {
++            self.wheel = Some(wheel);
++            return;
++        }
++        self.finger(WHEEL_SLOT, None);
++    }
++
++    /// Ends a wheel scroll at once (a click).
++    fn cancel_wheel(&mut self) {
++        if let Some(wheel) = self.wheel.take() {
++            if wheel.down {
++                self.finger(WHEEL_SLOT, None);
++            }
++        }
++    }
++}
++
++/// Sends crosvm's window a tick every 8 ms, from a connection of its own.
++struct Ticker {
++    stop: Arc<AtomicBool>,
++}
++
++impl Ticker {
++    fn start(window: xlib::Window, atom: xlib::Atom) -> Self {
++        let stop = Arc::new(AtomicBool::new(false));
++        let stopped = Arc::clone(&stop);
++        let spawned = std::thread::Builder::new().name("v_gpu_ticks".into()).spawn(move || {
++            // SAFETY: a connection of this thread only; the event is a valid client message.
++            unsafe {
++                let display = xlib::XOpenDisplay(std::ptr::null());
++                if display.is_null() {
++                    warn!("Input: no X connection for the timer");
++                    return;
++                }
++                while !stopped.load(Ordering::Relaxed) {
++                    std::thread::sleep(TICK);
++                    let mut event: xlib::XEvent = std::mem::zeroed();
++                    event.xclient.type_ = xlib::ClientMessage as c_int;
++                    event.xclient.window = window;
++                    event.xclient.message_type = atom;
++                    event.xclient.format = 32;
++                    event.xclient.data.l = [NEKO_TICK, 0, 0, 0, 0];
++                    XSendEvent(display, window, 0, 0, &mut event);
++                    xlib::XFlush(display);
++                }
++                xlib::XCloseDisplay(display);
++            }
++        });
++        if let Err(e) = spawned {
++            warn!("Input: no timer thread: {}", e);
++        }
++        Self { stop }
++    }
++}
++
++impl Drop for Ticker {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::Relaxed);
++    }
++}
++
++/// Input mirroring (patch 0024 on Windows): NekoPlayer writes the other instances' crosvm
++/// windows (X11 window ids, one per line) into the file named by `CROSVM_MIRROR_FILE` while sync
++/// is on; keys, clicks, drags and the wheel go to them too, scaled to their size. A receiving
++/// window handles them as its own and never passes them on (they come as sent events).
++struct Mirror {
++    path: Option<PathBuf>,
++    stamp: Option<(SystemTime, u64)>,
++    /// The other windows and their sizes.
++    targets: Vec<(xlib::Window, (i32, i32))>,
++}
++
++impl Mirror {
++    fn from_env() -> Self {
++        Self {
++            path: std::env::var_os("CROSVM_MIRROR_FILE").map(PathBuf::from),
++            stamp: None,
++            targets: Vec::new(),
++        }
++    }
++
++    fn is_on(&self) -> bool {
++        !self.targets.is_empty()
++    }
++
++    fn targets(&self) -> Vec<xlib::Window> {
++        self.targets.iter().map(|(w, _)| *w).collect()
++    }
++
++    /// Reads the file again if it changed, and the windows' sizes.
++    fn reload_if_changed(&mut self, display: *mut xlib::Display) {
++        let Some(path) = &self.path else {
++            return;
++        };
++        let stamp = std::fs::metadata(path)
++            .ok()
++            .and_then(|m| Some((m.modified().ok()?, m.len())));
++        if stamp != self.stamp {
++            self.stamp = stamp;
++            let text = std::fs::read_to_string(path).unwrap_or_default();
++            self.targets = parse_windows(&text).into_iter().map(|w| (w, (1, 1))).collect();
++        }
++        for (window, size) in &mut self.targets {
++            let (mut root, mut x, mut y, mut w, mut h, mut border, mut depth) = (0, 0, 0, 0, 0, 0, 0);
++            // SAFETY: plain call with valid out pointers; a gone window just fails.
++            if unsafe { XGetGeometry(display, *window, &mut root, &mut x, &mut y, &mut w, &mut h, &mut border, &mut depth) } != 0 {
++                *size = (w.max(1) as i32, h.max(1) as i32);
++            }
++        }
++    }
++
++    fn forward_key(&self, display: *mut xlib::Display, key: &xlib::XKeyEvent) {
++        for &(target, _) in &self.targets {
++            let mut copy = *key;
++            copy.window = target;
++            copy.subwindow = 0;
++            let mask = if key.type_ == KEY_RELEASE { xlib::KeyReleaseMask } else { xlib::KeyPressMask };
++            // SAFETY: a copy of a received key event, sent to another window; a gone window
++            // gives an error that is ignored.
++            unsafe {
++                let mut event: xlib::XEvent = std::mem::zeroed();
++                event.xkey = copy;
++                XSendEvent(display, target, 0, mask as c_long, &mut event);
++            }
++        }
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn forward_pointer(
++        &self,
++        display: *mut xlib::Display,
++        from: (i32, i32),
++        kind: c_int,
++        x: i32,
++        y: i32,
++        state: c_uint,
++        button: c_uint,
++    ) {
++        for &(target, to) in &self.targets {
++            let sx = (i64::from(x) * i64::from(to.0) / i64::from(from.0.max(1))) as c_int;
++            let sy = (i64::from(y) * i64::from(to.1) / i64::from(from.1.max(1))) as c_int;
++            // SAFETY: a zeroed XEvent filled in as a button or motion event.
++            unsafe {
++                let mut event: xlib::XEvent = std::mem::zeroed();
++                let mask = if kind == xlib::MotionNotify as c_int {
++                    event.xmotion.type_ = kind;
++                    event.xmotion.window = target;
++                    event.xmotion.x = sx;
++                    event.xmotion.y = sy;
++                    event.xmotion.state = state;
++                    event.xmotion.same_screen = 1;
++                    xlib::PointerMotionMask
++                } else {
++                    event.xbutton.type_ = kind;
++                    event.xbutton.window = target;
++                    event.xbutton.x = sx;
++                    event.xbutton.y = sy;
++                    event.xbutton.state = state;
++                    event.xbutton.button = button;
++                    event.xbutton.same_screen = 1;
++                    if kind == BUTTON_RELEASE {
++                        xlib::ButtonReleaseMask
++                    } else {
++                        xlib::ButtonPressMask
++                    }
++                };
++                XSendEvent(display, target, 0, mask as c_long, &mut event);
++            }
++        }
++    }
++}
++
++fn parse_windows(text: &str) -> Vec<xlib::Window> {
++    text.lines()
++        .filter_map(|line| {
++            let line = line.trim();
++            let value = match line.strip_prefix("0x") {
++                Some(hex) => u64::from_str_radix(hex, 16).ok(),
++                None => line.parse().ok(),
++            }?;
++            (value != 0).then_some(value as c_ulong)
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reads_window_ids() {
++        assert_eq!(parse_windows("0x1a2b\n42\n\n0\nnonsense\n"), vec![0x1a2b, 42]);
++    }
++}
+diff --git a/gpu_display/src/neko_x11_gamepad.rs b/gpu_display/src/neko_x11_gamepad.rs
+new file mode 100644
+--- /dev/null
++++ b/gpu_display/src/neko_x11_gamepad.rs
+@@ -0,0 +1,568 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Gamepads on Linux (NekoPlayer): read from the kernel's event device of the controller (evdev,
++//! `/dev/input/event*`; desktops let the user at the seat read them), turned into the same state
++//! as Windows' XInput gives (`gpu_display_win/gamepad.rs`), so the key mapping and Android's
++//! gamepad (an Xbox One S controller on USB) behave the same on both systems. Xbox controllers
++//! (xpad, xpadneo, Bluetooth), PlayStation controllers and other gamepads with a south button and
++//! a left stick are found; a missing gamepad is looked for once a second.
++
++use std::collections::HashSet;
++use std::fs::File;
++use std::fs::OpenOptions;
++use std::io::ErrorKind;
++use std::io::Read;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::OpenOptionsExt;
++use std::time::Duration;
++use std::time::Instant;
++
++use base::info;
++use base::warn;
++use linux_input_sys::constants::*;
++use linux_input_sys::virtio_input_event;
++
++use super::keymap::PAD_CODE;
++
++/// How often a missing gamepad is looked for again.
++const SEARCH_EVERY: Duration = Duration::from_secs(1);
++/// A trigger counts as pressed from here (of 255).
++const TRIGGER_PRESSED: u8 = 60;
++
++// XInput's button bits (the state below is laid out like XInput's).
++const XI_UP: u16 = 0x0001;
++const XI_DOWN: u16 = 0x0002;
++const XI_LEFT: u16 = 0x0004;
++const XI_RIGHT: u16 = 0x0008;
++const XI_START: u16 = 0x0010;
++const XI_BACK: u16 = 0x0020;
++const XI_LS: u16 = 0x0040;
++const XI_RS: u16 = 0x0080;
++const XI_LB: u16 = 0x0100;
++const XI_RB: u16 = 0x0200;
++const XI_A: u16 = 0x1000;
++const XI_B: u16 = 0x2000;
++const XI_X: u16 = 0x4000;
++const XI_Y: u16 = 0x8000;
++
++/// XInput's buttons in the order of `keymap::PAD_BUTTONS`.
++const XINPUT_BUTTONS: [u16; 16] = [
++    XI_A, XI_B, XI_X, XI_Y, XI_LB, XI_RB, 0, 0, XI_BACK, XI_START, XI_LS, XI_RS, XI_UP, XI_DOWN,
++    XI_LEFT, XI_RIGHT,
++];
++
++// Linux event codes not in `linux_input_sys` (input-event-codes.h).
++const EV_KEY_TYPE: u16 = 0x01;
++const EV_ABS_TYPE: u16 = 0x03;
++const BTN_SOUTH: u16 = 0x130;
++const BTN_EAST: u16 = 0x131;
++const BTN_NORTH: u16 = 0x133;
++const BTN_WEST: u16 = 0x134;
++const BTN_TL2: u16 = 0x138;
++const BTN_TR2: u16 = 0x139;
++const BTN_DPAD_UP: u16 = 0x220;
++const BTN_DPAD_DOWN: u16 = 0x221;
++const BTN_DPAD_LEFT: u16 = 0x222;
++const BTN_DPAD_RIGHT: u16 = 0x223;
++const ABS_GAS: u16 = 0x09;
++const ABS_BRAKE: u16 = 0x0a;
++
++/// One gamepad's state, laid out as XInput reports it.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Pad {
++    buttons: u16,
++    left_trigger: u8,
++    right_trigger: u8,
++    lx: i16,
++    ly: i16,
++    rx: i16,
++    ry: i16,
++}
++
++impl Pad {
++    /// The state packed into two numbers (input mirroring, `neko_x11_input`).
++    pub fn to_params(&self) -> (u64, u64) {
++        let w = u64::from(self.buttons)
++            | u64::from(self.left_trigger) << 16
++            | u64::from(self.right_trigger) << 24
++            | u64::from(self.lx as u16) << 32
++            | u64::from(self.ly as u16) << 48;
++        let l = u64::from(self.rx as u16) | u64::from(self.ry as u16) << 16;
++        (w, l)
++    }
++
++    pub fn from_params(w: u64, l: u64) -> Self {
++        Self {
++            buttons: w as u16,
++            left_trigger: (w >> 16) as u8,
++            right_trigger: (w >> 24) as u8,
++            lx: (w >> 32) as u16 as i16,
++            ly: (w >> 48) as u16 as i16,
++            rx: l as u16 as i16,
++            ry: (l >> 16) as u16 as i16,
++        }
++    }
++
++    /// The buttons held, as key mapping codes (`PAD_CODE + index`).
++    pub fn codes(&self) -> HashSet<u32> {
++        let mut codes: HashSet<u32> = XINPUT_BUTTONS
++            .iter()
++            .enumerate()
++            .filter(|(_, bit)| **bit != 0 && self.buttons & **bit != 0)
++            .map(|(index, _)| PAD_CODE + index as u32)
++            .collect();
++        if self.left_trigger >= TRIGGER_PRESSED {
++            codes.insert(PAD_CODE + 6);
++        }
++        if self.right_trigger >= TRIGGER_PRESSED {
++            codes.insert(PAD_CODE + 7);
++        }
++        codes
++    }
++
++    /// Both sticks, x and y from -1 to 1, y pointing down (as on the screen).
++    pub fn sticks(&self) -> [(f64, f64); 2] {
++        let axis = |v: i16| (f64::from(v) / 32767.0).clamp(-1.0, 1.0);
++        [(axis(self.lx), -axis(self.ly)), (axis(self.rx), -axis(self.ry))]
++    }
++
++    /// Events for Android's gamepad that take it from `old` to this state.
++    pub fn events_since(&self, old: &Pad) -> Vec<virtio_input_event> {
++        let mut events = Vec::new();
++        let keys = [
++            (XI_A, BTN_A),
++            (XI_B, BTN_B),
++            (XI_X, BTN_X),
++            (XI_Y, BTN_Y),
++            (XI_LB, BTN_TL),
++            (XI_RB, BTN_TR),
++            (XI_BACK, BTN_SELECT),
++            (XI_START, BTN_START),
++            (XI_LS, BTN_THUMBL),
++            (XI_RS, BTN_THUMBR),
++        ];
++        for (bit, code) in keys {
++            let (was, is) = (old.buttons & bit != 0, self.buttons & bit != 0);
++            if was != is {
++                events.push(virtio_input_event::key(code, is, false));
++            }
++        }
++        // Linux reports "up" as negative, XInput as positive.
++        let flip = |v: i16| -(i32::from(v)) - 1;
++        let axes = [
++            (ABS_X, i32::from(old.lx), i32::from(self.lx)),
++            (ABS_Y, flip(old.ly), flip(self.ly)),
++            (ABS_RX, i32::from(old.rx), i32::from(self.rx)),
++            (ABS_RY, flip(old.ry), flip(self.ry)),
++            (ABS_Z, i32::from(old.left_trigger) * 4, i32::from(self.left_trigger) * 4),
++            (ABS_RZ, i32::from(old.right_trigger) * 4, i32::from(self.right_trigger) * 4),
++            (ABS_HAT0X, hat(old.buttons, XI_LEFT, XI_RIGHT), hat(self.buttons, XI_LEFT, XI_RIGHT)),
++            (ABS_HAT0Y, hat(old.buttons, XI_UP, XI_DOWN), hat(self.buttons, XI_UP, XI_DOWN)),
++        ];
++        for (code, was, is) in axes {
++            if was != is {
++                events.push(virtio_input_event::absolute(code, is));
++            }
++        }
++        events
++    }
++}
++
++/// The D-pad as one axis: -1, 0 or 1.
++fn hat(buttons: u16, negative: u16, positive: u16) -> i32 {
++    i32::from(buttons & positive != 0) - i32::from(buttons & negative != 0)
++}
++
++/// What an axis of the device is for.
++#[derive(Clone, Copy)]
++enum Axis {
++    Stick { field: usize, flip: bool },
++    Trigger { right: bool },
++    HatX,
++    HatY,
++}
++
++/// An axis with its range on this device.
++#[derive(Clone, Copy)]
++struct Range {
++    min: i32,
++    max: i32,
++}
++
++impl Range {
++    /// -32768..32767 for a stick.
++    fn stick(&self, value: i32) -> i16 {
++        let span = (self.max - self.min).max(1) as f64;
++        let share = (value - self.min) as f64 / span;
++        (share * 65535.0 - 32768.0).round().clamp(-32768.0, 32767.0) as i16
++    }
++
++    /// 0..255 for a trigger.
++    fn trigger(&self, value: i32) -> u8 {
++        let span = (self.max - self.min).max(1) as f64;
++        (((value - self.min) as f64 / span) * 255.0).round().clamp(0.0, 255.0) as u8
++    }
++}
++
++/// The open event device of a gamepad.
++struct Device {
++    file: File,
++    name: String,
++    pad: Pad,
++    /// Axis code -> its use and range.
++    axes: Vec<(u16, Axis, Range)>,
++    /// The D-pad from the hat axes, kept apart from D-pad buttons.
++    hat: (i32, i32),
++    dpad_buttons: u16,
++}
++
++pub(crate) struct Gamepads {
++    device: Option<Device>,
++    searched: Option<Instant>,
++    told_no_access: bool,
++}
++
++impl Gamepads {
++    pub fn new() -> Self {
++        Self {
++            device: None,
++            searched: None,
++            told_no_access: false,
++        }
++    }
++
++    /// The gamepad's state now; `None` without a gamepad (looked for once a second).
++    pub fn read(&mut self) -> Option<Pad> {
++        if self.device.is_none() {
++            if self.searched.is_some_and(|at| at.elapsed() < SEARCH_EVERY) {
++                return None;
++            }
++            self.searched = Some(Instant::now());
++            self.device = self.find();
++        }
++        let device = self.device.as_mut()?;
++        if device.read_events() {
++            Some(device.pad)
++        } else {
++            info!("Gamepad: {} is gone", device.name);
++            self.device = None;
++            None
++        }
++    }
++
++    fn find(&mut self) -> Option<Device> {
++        let mut paths: Vec<_> = std::fs::read_dir("/dev/input")
++            .ok()?
++            .flatten()
++            .map(|e| e.path())
++            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("event")))
++            .collect();
++        paths.sort();
++        for path in paths {
++            let file = match OpenOptions::new()
++                .read(true)
++                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
++                .open(&path)
++            {
++                Ok(file) => file,
++                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
++                    // Keyboards and mice are often closed to users, gamepads open: only a
++                    // gamepad that cannot be opened is worth a word, and that cannot be told
++                    // before opening. Say it once.
++                    if !self.told_no_access {
++                        self.told_no_access = true;
++                        info!("Gamepad: some input devices are not readable (e.g. {})", path.display());
++                    }
++                    continue;
++                }
++                Err(_) => continue,
++            };
++            if let Some(device) = Device::open(file) {
++                info!("Gamepad: using {} ({})", device.name, path.display());
++                return Some(device);
++            }
++        }
++        None
++    }
++}
++
++/// `_IOC(_IOC_READ, 'E', nr, size)`.
++fn eviocg(nr: u64, size: usize) -> u64 {
++    (2 << 30) | ((size as u64) << 16) | ((b'E' as u64) << 8) | nr
++}
++
++fn bits(file: &File, ev: u16, buffer: &mut [u8]) -> bool {
++    // SAFETY: EVIOCGBIT writes at most `buffer.len()` bytes into the buffer.
++    let result = unsafe {
++        libc::ioctl(
++            file.as_raw_fd(),
++            eviocg(0x20 + u64::from(ev), buffer.len()) as _,
++            buffer.as_mut_ptr(),
++        )
++    };
++    result >= 0
++}
++
++fn has(bits: &[u8], code: u16) -> bool {
++    bits.get(usize::from(code / 8)).is_some_and(|b| b & (1 << (code % 8)) != 0)
++}
++
++/// `struct input_absinfo`.
++#[repr(C)]
++#[derive(Default)]
++struct AbsInfo {
++    value: i32,
++    minimum: i32,
++    maximum: i32,
++    fuzz: i32,
++    flat: i32,
++    resolution: i32,
++}
++
++fn absinfo(file: &File, code: u16) -> Option<AbsInfo> {
++    let mut info = AbsInfo::default();
++    // SAFETY: EVIOCGABS writes one `input_absinfo` into `info`.
++    let result = unsafe {
++        libc::ioctl(
++            file.as_raw_fd(),
++            eviocg(0x40 + u64::from(code), std::mem::size_of::<AbsInfo>()) as _,
++            &mut info,
++        )
++    };
++    (result >= 0).then_some(info)
++}
++
++impl Device {
++    /// The device if it is a gamepad: a south button and a left stick.
++    fn open(file: File) -> Option<Device> {
++        let mut keys = [0u8; 0x300 / 8];
++        let mut abs = [0u8; 0x40 / 8];
++        if !bits(&file, EV_KEY_TYPE, &mut keys) || !bits(&file, EV_ABS_TYPE, &mut abs) {
++            return None;
++        }
++        if !has(&keys, BTN_SOUTH) || !has(&abs, ABS_X) || !has(&abs, ABS_Y) {
++            return None;
++        }
++        let mut name = [0u8; 128];
++        // SAFETY: EVIOCGNAME writes at most `name.len()` bytes.
++        unsafe { libc::ioctl(file.as_raw_fd(), eviocg(0x06, name.len()) as _, name.as_mut_ptr()) };
++        let name = String::from_utf8_lossy(&name)
++            .trim_end_matches('\0')
++            .to_string();
++        // A second stick on RX/RY makes Z/RZ the triggers (Xbox, PlayStation); without it,
++        // Z/RZ are the right stick (older DirectInput-style gamepads).
++        let right_stick_on_r = has(&abs, ABS_RX) && has(&abs, ABS_RY);
++        let mut uses: Vec<(u16, Axis)> = vec![
++            (ABS_X, Axis::Stick { field: 0, flip: false }),
++            (ABS_Y, Axis::Stick { field: 1, flip: true }),
++            (ABS_HAT0X, Axis::HatX),
++            (ABS_HAT0Y, Axis::HatY),
++            (ABS_GAS, Axis::Trigger { right: true }),
++            (ABS_BRAKE, Axis::Trigger { right: false }),
++        ];
++        if right_stick_on_r {
++            uses.extend([
++                (ABS_RX, Axis::Stick { field: 2, flip: false }),
++                (ABS_RY, Axis::Stick { field: 3, flip: true }),
++                (ABS_Z, Axis::Trigger { right: false }),
++                (ABS_RZ, Axis::Trigger { right: true }),
++            ]);
++        } else {
++            uses.extend([
++                (ABS_Z, Axis::Stick { field: 2, flip: false }),
++                (ABS_RZ, Axis::Stick { field: 3, flip: true }),
++            ]);
++        }
++        let mut device = Device {
++            file,
++            name,
++            pad: Pad::default(),
++            axes: Vec::new(),
++            hat: (0, 0),
++            dpad_buttons: 0,
++        };
++        for (code, axis) in uses {
++            if !has(&abs, code) {
++                continue;
++            }
++            let Some(info) = absinfo(&device.file, code) else {
++                continue;
++            };
++            let range = Range {
++                min: info.minimum,
++                max: info.maximum,
++            };
++            device.axes.push((code, axis, range));
++            device.abs(code, info.value);
++        }
++        // Buttons already held.
++        let mut held = [0u8; 0x300 / 8];
++        // SAFETY: EVIOCGKEY writes at most `held.len()` bytes.
++        if unsafe { libc::ioctl(device.file.as_raw_fd(), eviocg(0x18, held.len()) as _, held.as_mut_ptr()) } >= 0 {
++            for code in 0x100..0x2ff_u16 {
++                if has(&held, code) {
++                    device.key(code, true);
++                }
++            }
++        }
++        Some(device)
++    }
++
++    /// Reads what happened since; false if the device is gone.
++    fn read_events(&mut self) -> bool {
++        // struct input_event on 64-bit Linux: timeval (16 bytes), type, code, value.
++        const SIZE: usize = 24;
++        let mut buffer = [0u8; SIZE * 64];
++        loop {
++            match self.file.read(&mut buffer) {
++                Ok(0) => return false,
++                Ok(n) => {
++                    for event in buffer[..n - n % SIZE].chunks_exact(SIZE) {
++                        let kind = u16::from_ne_bytes([event[16], event[17]]);
++                        let code = u16::from_ne_bytes([event[18], event[19]]);
++                        let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
++                        match kind {
++                            EV_KEY_TYPE => self.key(code, value != 0),
++                            EV_ABS_TYPE => self.abs(code, value),
++                            _ => (),
++                        }
++                    }
++                }
++                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
++                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++                Err(e) => {
++                    warn!("Gamepad: reading {} failed: {}", self.name, e);
++                    return false;
++                }
++            }
++        }
++    }
++
++    fn key(&mut self, code: u16, down: bool) {
++        let bit = match code {
++            BTN_SOUTH => XI_A,
++            BTN_EAST => XI_B,
++            BTN_NORTH => XI_X,
++            BTN_WEST => XI_Y,
++            BTN_TL => XI_LB,
++            BTN_TR => XI_RB,
++            BTN_SELECT => XI_BACK,
++            BTN_START => XI_START,
++            BTN_THUMBL => XI_LS,
++            BTN_THUMBR => XI_RS,
++            BTN_DPAD_UP | BTN_DPAD_DOWN | BTN_DPAD_LEFT | BTN_DPAD_RIGHT => {
++                let bit = match code {
++                    BTN_DPAD_UP => XI_UP,
++                    BTN_DPAD_DOWN => XI_DOWN,
++                    BTN_DPAD_LEFT => XI_LEFT,
++                    _ => XI_RIGHT,
++                };
++                if down {
++                    self.dpad_buttons |= bit;
++                } else {
++                    self.dpad_buttons &= !bit;
++                }
++                self.update_dpad();
++                return;
++            }
++            // Triggers that are only buttons.
++            BTN_TL2 => {
++                self.pad.left_trigger = if down { 255 } else { 0 };
++                return;
++            }
++            BTN_TR2 => {
++                self.pad.right_trigger = if down { 255 } else { 0 };
++                return;
++            }
++            _ => return,
++        };
++        if down {
++            self.pad.buttons |= bit;
++        } else {
++            self.pad.buttons &= !bit;
++        }
++    }
++
++    fn abs(&mut self, code: u16, value: i32) {
++        let Some((_, axis, range)) = self.axes.iter().find(|(c, _, _)| *c == code).copied() else {
++            return;
++        };
++        match axis {
++            Axis::Stick { field, flip } => {
++                let v = range.stick(value);
++                // XInput: up is positive.
++                let v = if flip { v.saturating_neg().max(-32767) } else { v };
++                match field {
++                    0 => self.pad.lx = v,
++                    1 => self.pad.ly = v,
++                    2 => self.pad.rx = v,
++                    _ => self.pad.ry = v,
++                }
++            }
++            Axis::Trigger { right } => {
++                let v = range.trigger(value);
++                if right {
++                    self.pad.right_trigger = v;
++                } else {
++                    self.pad.left_trigger = v;
++                }
++            }
++            Axis::HatX => {
++                self.hat.0 = value.signum();
++                self.update_dpad();
++            }
++            Axis::HatY => {
++                self.hat.1 = value.signum();
++                self.update_dpad();
++            }
++        }
++    }
++
++    fn update_dpad(&mut self) {
++        let mut bits = self.dpad_buttons;
++        bits |= match self.hat.0 {
++            -1 => XI_LEFT,
++            1 => XI_RIGHT,
++            _ => 0,
++        };
++        bits |= match self.hat.1 {
++            -1 => XI_UP,
++            1 => XI_DOWN,
++            _ => 0,
++        };
++        let dpad = XI_UP | XI_DOWN | XI_LEFT | XI_RIGHT;
++        self.pad.buttons = (self.pad.buttons & !dpad) | bits;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ranges_and_mirroring() {
++        let stick = Range { min: -32768, max: 32767 };
++        assert_eq!(stick.stick(-32768), -32768);
++        assert_eq!(stick.stick(32767), 32767);
++        let byte_stick = Range { min: 0, max: 255 };
++        assert!(byte_stick.stick(128).abs() < 200, "middle of a 0..255 stick");
++        let trigger = Range { min: 0, max: 1023 };
++        assert_eq!(trigger.trigger(1023), 255);
++        assert_eq!(trigger.trigger(0), 0);
++        let pad = Pad {
++            buttons: XI_A | XI_RIGHT,
++            left_trigger: 200,
++            right_trigger: 10,
++            lx: 32767,
++            ly: -32768,
++            rx: 5,
++            ry: -6,
++        };
++        let (w, l) = pad.to_params();
++        assert_eq!(Pad::from_params(w, l), pad);
++        assert!(pad.codes().contains(&PAD_CODE));
++        assert!(pad.events_since(&Pad::default()).contains(&virtio_input_event::key(BTN_A, true, false)));
++    }
++}

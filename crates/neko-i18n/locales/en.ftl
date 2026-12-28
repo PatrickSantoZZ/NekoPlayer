@@ -38,6 +38,8 @@ tool-files = Files
 tool-clipboard = Clipboard
 clipboard-paste = Paste text from Windows into Android
 clipboard-copy = Take text copied in Android to Windows
+clipboard-paste-linux = Paste text from the desktop into Android
+clipboard-copy-linux = Take text copied in Android to the desktop
 tool-rotate = Rotate
 tool-shake = Shake
 tool-location = Location (GPS)
@@ -114,6 +116,7 @@ toast-action-failed = { $action } failed: { $error }
 toast-screenshot-saved = Screenshot saved in { $path }
 location-sent = Location set: { $lat }, { $lon }toast-files-done = Done: { $files }
 toast-copied-to-windows = Copied to the Windows clipboard
+toast-copied-to-desktop = Copied to the desktop's clipboard
 
 settings-default = Default
 settings-next-start = Applies from the next start.

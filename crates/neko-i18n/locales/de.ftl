@@ -38,6 +38,8 @@ tool-files = Dateien
 tool-clipboard = Zwischenablage
 clipboard-paste = Text aus Windows in Android einfügen
 clipboard-copy = In Android kopierten Text nach Windows übernehmen
+clipboard-paste-linux = Text vom Desktop in Android einfügen
+clipboard-copy-linux = In Android kopierten Text auf den Desktop übernehmen
 tool-rotate = Drehen
 tool-shake = Schütteln
 tool-location = Standort (GPS)
@@ -114,6 +116,7 @@ toast-action-failed = { $action } fehlgeschlagen: { $error }
 toast-screenshot-saved = Screenshot gespeichert in { $path }
 location-sent = Standort gesetzt: { $lat }, { $lon }toast-files-done = Fertig: { $files }
 toast-copied-to-windows = In die Windows-Zwischenablage übernommen
+toast-copied-to-desktop = In die Zwischenablage des Desktops übernommen
 
 settings-default = Standard
 settings-next-start = Gilt ab dem nächsten Start.
