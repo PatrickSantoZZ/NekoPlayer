@@ -53,6 +53,9 @@ mod launcher {
         let density = app.config().density().unwrap_or(160) as f32;
         let top_inset = app.content_rect().top.max(0) as f32;
         let data_dir = app.internal_data_path();
+        // The apps' names for NekoPlayer (its Discord status), where Android's shell can read
+        // them: the launcher's folder in shared storage.
+        let names_file = app.external_data_path().map(|d| d.join("app-names.txt"));
         let android = match Android::new(&app) {
             Ok(a) => Arc::new(a),
             Err(_) => return,
@@ -71,7 +74,7 @@ mod launcher {
         let _ = eframe::run_native(
             "NekoLauncher",
             options,
-            Box::new(move |cc| Ok(Box::new(Launcher::new(cc, android, density, top_inset, data_dir)))),
+            Box::new(move |cc| Ok(Box::new(Launcher::new(cc, android, density, top_inset, data_dir, names_file)))),
         );
         // The activity is gone. Its window system can only start once per
         // process, so a second activity in this process would end at once:
@@ -160,12 +163,31 @@ mod launcher {
         top_inset_px: f32,
     }
 
+    /// One line per app: its package and its name, tab-separated.
+    fn write_names(file: &std::path::Path, apps: &[App]) {
+        let mut text = String::new();
+        for app in apps {
+            text.push_str(&format!("{}\t{}\n", app.package, app.label.replace(['\t', '\n'], " ")));
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, text);
+    }
+
     fn key(app: &App) -> String {
         format!("{}/{}", app.package, app.activity)
     }
 
     impl Launcher {
-        fn new(cc: &eframe::CreationContext<'_>, android: Arc<Android>, density: f32, top_inset_px: f32, data_dir: Option<PathBuf>) -> Self {
+        fn new(
+            cc: &eframe::CreationContext<'_>,
+            android: Arc<Android>,
+            density: f32,
+            top_inset_px: f32,
+            data_dir: Option<PathBuf>,
+            names_file: Option<PathBuf>,
+        ) -> Self {
             let pixels_per_point = (density / 160.0).max(1.0);
             cc.egui_ctx.set_pixels_per_point(pixels_per_point);
             cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -197,6 +219,9 @@ mod launcher {
                             let keys: Vec<String> = apps.iter().map(key).collect();
                             if keys != last {
                                 last = keys;
+                                if let Some(file) = &names_file {
+                                    write_names(file, &apps);
+                                }
                                 if tx.send(Update::Apps(apps)).is_err() {
                                     return;
                                 }

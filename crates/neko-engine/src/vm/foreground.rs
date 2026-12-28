@@ -8,6 +8,8 @@ use std::io;
 use super::adbd::AdbdLink;
 
 const LAUNCHER: &str = "com.google.android.apps.nexuslauncher";
+/// The app names NekoLauncher writes (package and name, tab-separated).
+const NAMES_FILE: &str = "/sdcard/Android/data/com.nekoplayer.launcher/files/app-names.txt";
 
 /// What is in front.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +40,13 @@ impl ForegroundWatcher {
     pub fn check(&mut self) -> io::Result<Option<Foreground>> {
         let top = self.link.with(|a| a.shell("dumpsys activity activities | grep -m1 topResumedActivity"))?;
         let Some(package) = top_package(&top) else { return Ok(None) };
-        if package == LAUNCHER {
+        // Either home screen: NekoLauncher (the default) or Google's.
+        if package == LAUNCHER || package == crate::launcher::PACKAGE {
             return Ok(Some(Foreground::Home));
+        }
+        if !self.names.contains_key(&package) {
+            let listed = self.link.with(|a| a.shell(&format!("cat {NAMES_FILE} 2>/dev/null")))?;
+            self.names.extend(listed_names(&listed));
         }
         if !self.names.contains_key(&package) {
             let dump = self.link.with(|a| {
@@ -57,6 +64,15 @@ fn top_package(text: &str) -> Option<String> {
     let line = text.lines().find(|l| l.contains("topResumedActivity"))?;
     let component = line.split_whitespace().find(|w| w.contains('/'))?;
     Some(component.split('/').next()?.to_owned()).filter(|p| !p.is_empty())
+}
+
+/// Package → name from NekoLauncher's list ("<package>\t<name>" per line).
+fn listed_names(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(p, n)| !p.is_empty() && !n.trim().is_empty())
+        .map(|(p, n)| (p.to_owned(), n.trim().to_owned()))
+        .collect()
 }
 
 /// Package → title from the launcher's item list ("… ComponentInfo{<package>/…}
@@ -94,6 +110,13 @@ mod tests {
         let line = "    topResumedActivity=ActivityRecord{185706203 u0 com.YoStarEN.AzurLane/com.manjuu.azurlane.MainActivity t13}";
         assert_eq!(top_package(line).as_deref(), Some("com.YoStarEN.AzurLane"));
         assert_eq!(top_package("nothing"), None);
+    }
+
+    #[test]
+    fn reads_neko_launchers_names() {
+        let names = listed_names("com.YoStarEN.AzurLane\tAzur Lane\ncom.android.chrome\tChrome\nbroken line\n\tx\n");
+        assert_eq!(names.get("com.YoStarEN.AzurLane").map(String::as_str), Some("Azur Lane"));
+        assert_eq!(names.len(), 2);
     }
 
     #[test]

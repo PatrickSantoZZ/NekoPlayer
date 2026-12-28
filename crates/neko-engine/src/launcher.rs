@@ -27,8 +27,8 @@ pub const PACKAGE: &str = "com.nekoplayer.launcher";
 /// Its code, as `launcher/` builds it.
 pub const LIBRARY: &str = "libnekolauncher.so";
 /// Raised with every launcher change that should replace the installed one.
-pub const VERSION_CODE: u32 = 5;
-pub const VERSION_NAME: &str = "0.3.0";
+pub const VERSION_CODE: u32 = 6;
+pub const VERSION_NAME: &str = "0.3.1";
 
 /// The app icon: the NekoPlayer kitty.
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/branding/nekoplayer-512.png");
