@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "neko-engine"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "neko-paths",
  "num-bigint",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "neko-i18n"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "fluent-bundle",
  "sys-locale",
@@ -2106,11 +2106,11 @@ dependencies = [
 
 [[package]]
 name = "neko-paths"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "neko-player"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "eframe",
  "egui_kittest",

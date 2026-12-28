@@ -60,7 +60,7 @@ settings and controls are built once, on the engine that stays.
   runs only there.
 - Audio buffer: low · normal · high (the own engine keeps 80 ms of audio in
   the Windows buffer today, which rides out short hiccups of Android's audio)
-- Key mapping, gamepad, shortcuts (none set by default)
+- Key mapping, gamepad, shortcuts (none set by default): next, see "0.1.7"
 - Several instances: see "Multi-instance" below
 - **Storage** ✅ (2026-12-13): `/data` is a sparse disk that reserves nothing:
   new instances get a 512 GB limit but take only what Android stores (a fresh
@@ -71,8 +71,10 @@ settings and controls are built once, on the engine that stays.
   makes Windows drop its whole cache of the disk file. The limit of an existing instance cannot grow:
   Android encrypts the whole file system, so Windows cannot resize it, and
   Android has no root to do it itself.
-- **Preinstalled apps:** a settings list to switch Google's preinstalled apps
-  on and off per instance (unneeded ones are off by default on first start).
+- **Preinstalled apps** ✅: Google's apps a gaming instance does not need
+  (Gmail, YouTube, Maps, Phone, Messages, ...) are switched off once on an
+  instance's first start, not removed; Play services, keyboard, Files and
+  Chrome stay on. Android's own settings switch any of them on again.
 - **Play Store** ✅ (2026-12-12): NekoPlayer runs Google's image with Google
   Play (no root; decided: no root variant). crosvm plays the emulator's Wi-Fi
   access point, Android's language is set with `cmd locale`, so nothing needs
@@ -165,6 +167,17 @@ settings and controls are built once, on the engine that stays.
 
 Quick start through snapshots is not planned: too much work for what it saves.
 
+## 0.1.7 (next)
+
+- **Key mapping and gamepad:** keys and gamepad buttons on spots of the
+  screen (tap, hold, swipe, a stick for movement), a layout per game, none set
+  by default.
+- **Sharp portrait window:** the picture turned on the Windows side, so
+  portrait apps get a window of their own shape at full sharpness (possible
+  now that NekoPlayer builds gfxstream itself).
+- **Mirror input to all instances** ("sync", e.g. for rerolls): step 5 of
+  multi-instance.
+
 ## Open on Windows (after 0.1.5)
 
 - "System isn't responding" while booting, on PCs with many old crash reports
@@ -175,7 +188,10 @@ Quick start through snapshots is not planned: too much work for what it saves.
   read from the disk itself.
 - Nyanslator on Intel processors (only tested on AMD so far).
 
-## Multi-instance (next, 0.1.6)
+## Multi-instance ✅ (0.1.6)
+
+✅ 2026-12-27: steps 1 to 4 below (the name is changed in an instance's
+settings). Open: step 5, mirroring input.
 
 Several Androids at the same time, each in its own window, for players who
 keep many games open (BlueStacks has this too). The engine is already built

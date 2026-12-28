@@ -40,6 +40,11 @@
   OpenGL makes trouble.
 - **Android 17 with Google Play**, straight from Google. No root, nothing
   modified.
+- **NekoLauncher, its own home screen:** your apps with search, the ones you
+  played last, folders, and Android's wallpaper.
+- **Several Androids at once.** Each instance runs in its own window with its
+  own apps; new ones in a click, light ones for idle games, or a clone of one
+  you already set up.
 - **Setup on the first start.** NekoPlayer shows what it needs from Google and
   Google's license, then downloads it from Google (about 2.25 GB). Downloads are
   checked, and a cancelled download picks up where it stopped.
@@ -53,13 +58,13 @@
   a performance overlay (FPS, CPU, RAM).
 - **Settings you know from other players:** CPU cores, RAM, priority,
   resolution, DPI, refresh rate, graphics renderer and ARM translation.
+- **Updates in one click,** only when you ask: Settings → About → **Check
+  for updates** shows what is new, downloads it, checks it and restarts.
 - **Portable.** Everything lives in the NekoPlayer folder. Move it, copy it,
   or delete it to uninstall.
 - **German and English.**
 
 ## Requirements
-- **Updates in one click,** only when you ask: Settings → About → **Check
-  for updates** shows what is new, downloads it, checks it and restarts.
 
 | What | Why |
 |---|---|
