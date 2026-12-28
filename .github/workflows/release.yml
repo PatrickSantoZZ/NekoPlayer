@@ -74,6 +74,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           git config --global core.longpaths true
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          # Visual Studio's C++ library needs a recent clang; the image's LLVM can lag behind.
+          choco upgrade llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "LLVM update failed" }
           .\engine\shadertranslator\build.ps1 -Dist "$env:GITHUB_WORKSPACE\graphics-dist" -WorkDir "C:\shadertranslator"
           .\engine\gfxstream\build.ps1 -Dist "$env:GITHUB_WORKSPACE\graphics-dist" -WorkDir "C:\gfxstream"
 

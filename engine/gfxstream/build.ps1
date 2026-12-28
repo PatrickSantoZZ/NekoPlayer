@@ -38,8 +38,14 @@ $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.
 $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
 $cmake = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = (Get-Command cmake -ErrorAction Stop).Source }
-$clang = Join-Path $env:ProgramFiles "LLVM\bin\clang-cl.exe"
-if (-not (Test-Path $clang)) { throw "LLVM (clang-cl) not found" }
+# clang-cl: the newest of Visual Studio's own and LLVM's (Visual Studio's C++
+# library refuses a clang older than the one it was made with).
+$clang = @((Join-Path $vs "VC\Tools\Llvm\x64\bin\clang-cl.exe"), (Join-Path $env:ProgramFiles "LLVM\bin\clang-cl.exe")) |
+    Where-Object { Test-Path $_ } |
+    Sort-Object { [version]((((& $_ --version) | Select-Object -First 1) -replace '^.*version (\d+\.\d+\.\d+).*$', '$1')) } -Descending |
+    Select-Object -First 1
+if (-not $clang) { throw "clang-cl not found (LLVM, or Visual Studio's C++ Clang tools)" }
+Write-Host "    $(((& $clang --version) | Select-Object -First 1)) ($clang)"
 if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { throw "ninja not found in PATH" }
 
 # --- source at the pinned commit ----------------------------------------------------
