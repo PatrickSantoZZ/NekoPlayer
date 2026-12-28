@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod controls;
 mod discord;
 mod engine_host;
 #[cfg(windows)]
@@ -11,10 +12,12 @@ mod icons;
 mod import;
 mod instances;
 mod kitty;
+mod rumble;
 mod settings;
 mod setup;
 mod single;
 mod store;
+mod sync;
 mod update;
 
 use eframe::egui;

@@ -365,6 +365,12 @@ fn class_name(hwnd: HWND) -> String {
 static KEY_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// The embedded engine window that takes keyboard input, if any.
+/// The engine's display window once it is taken over (its handle), e.g. for
+/// input mirroring from other instances.
+pub fn display_window() -> Option<isize> {
+    Some(key_target()).filter(|h| *h != 0)
+}
+
 pub(crate) fn key_target() -> isize {
     KEY_TARGET.load(Ordering::Relaxed)
 }

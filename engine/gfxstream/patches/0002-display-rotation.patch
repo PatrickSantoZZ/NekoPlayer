@@ -1,0 +1,81 @@
+An export to turn the displayed picture (NekoPlayer).
+
+gfxstream_backend_set_display_rotation(degrees) turns what is shown in the
+window, as Google's emulator does when its window is rotated: Android turned
+to portrait draws its picture sideways into the landscape display, and the
+window shows it upright, portrait-shaped and with every pixel of the guest's
+display (instead of a portrait strip in the middle of a landscape picture).
+The rotation is kept for every later window setup (it used to be set to 0
+there), so resizing the window does not turn the picture back.
+
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+index d6848d4..d2a64c4 100644
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -1071,7 +1071,7 @@ void VirtioGpuFrontend::setupWindow(void* nativeWindowHandle, int32_t windowX, i
+                                                   windowX, windowY, windowWidth, windowHeight,
+                                                   framebufferWidth, framebufferHeight,
+                                                   /*dpr=*/1.0f,
+-                                                  /*rotation=*/0,
++                                                  /*rotation=*/mDisplayRotation,
+                                                   /*deleteExisting=*/false,
+                                                   /*hideWindow=*/false);
+     if (!success) {
+@@ -1079,6 +1079,17 @@ void VirtioGpuFrontend::setupWindow(void* nativeWindowHandle, int32_t windowX, i
+     }
+ }
+ 
++void VirtioGpuFrontend::setDisplayRotation(float degrees) {
++    // A later window setup (the window resized) must not turn it back.
++    mDisplayRotation = degrees;
++    if (!mRenderer) {
++        GFXSTREAM_ERROR("Failed to set the display rotation: renderer not available.");
++        return;
++    }
++
++    mRenderer->setOpenGLDisplayRotation(degrees);
++}
++
+ void VirtioGpuFrontend::setScreenMask(int width, int height, const uint8_t* rgbaData) {
+     if (!mRenderer) {
+         GFXSTREAM_ERROR("Failed to set screen mask: renderer not available.");
+diff --git a/host/virtio_gpu_frontend.h b/host/virtio_gpu_frontend.h
+index 9ff49c0..bdcaf5f 100644
+--- a/host/virtio_gpu_frontend.h
++++ b/host/virtio_gpu_frontend.h
+@@ -121,6 +121,9 @@ class VirtioGpuFrontend {
+                      int32_t framebufferHeight);
+ 
+     void setScreenMask(int width, int height, const uint8_t* rgbaData);
++
++    // Turns the picture shown in the window by |degrees| (NekoPlayer).
++    void setDisplayRotation(float degrees);
+     void setScreenBackground(int width, int height, const uint8_t* rgbaData);
+ 
+ #ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+@@ -144,6 +147,8 @@ class VirtioGpuFrontend {
+ #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+ 
+     RendererPtr mRenderer;
++    // The rotation of the shown picture (NekoPlayer): kept for every window setup.
++    float mDisplayRotation = 0.0f;
+     void* mCookie = nullptr;
+     gfxstream::host::FeatureSet mFeatures;
+     stream_renderer_fence_callback mFenceCallback;
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index d6b437c..af34c73 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -987,6 +987,12 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
+                                window_height, fb_width, fb_height);
+ }
+ 
++// NekoPlayer: turns the picture in the window, e.g. by 90 degrees for an Android turned to
++// portrait, so the window can be portrait-shaped with every pixel of the guest's display.
++VG_EXPORT void gfxstream_backend_set_display_rotation(float degrees) {
++    sFrontend()->setDisplayRotation(degrees);
++}
++
+ VG_EXPORT void stream_renderer_teardown() {
+     GFXSTREAM_INFO("Gfxstream shutting down.");
+     sFrontend()->teardown();

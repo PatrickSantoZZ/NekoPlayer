@@ -1,0 +1,175 @@
+The picture turned in the window, for a sharp portrait window (NekoPlayer).
+
+crosvm reads the rotation from the file named by CROSVM_DISPLAY_ROTATION_FILE
+(0, 90, 180 or 270 degrees, checked every 250 ms) and has gfxstream show the
+picture turned by it (NekoPlayer's gfxstream, its patch 0002). Android turned
+to portrait draws sideways into the landscape display; shown turned a
+quarter, it fills a portrait window with every pixel of the display. The
+picture is fitted with width and height swapped then, and the mouse is
+turned back the same way, so touches land where they are seen (the key
+mapping's positions are the display's own; NekoPlayer turns them).
+
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -41,7 +41,6 @@
+ use super::math_util::Size2DCheckedCast;
+ use super::mouse_input_manager::MouseInputManager;
+ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayManager;
+-#[cfg(feature = "gfxstream_display")]
+ use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window_manager::NoopWindowManager as WindowManager;
+@@ -67,6 +66,25 @@
+         fb_width: c_int,
+         fb_height: c_int,
+     );
++    // NekoPlayer's gfxstream (its patch 0002).
++    fn gfxstream_backend_set_display_rotation(degrees: f32);
++}
++
++// NekoPlayer: the picture is shown turned by the degrees in this file (0, 90, 180, 270), checked
++// on a timer; for an Android turned to portrait, the window is portrait-shaped and sharp.
++const ROTATION_TIMER_ID: usize = 0x4e4f;
++const ROTATION_CHECK_MS: u32 = 250;
++
++/// The rotation asked for in `CROSVM_DISPLAY_ROTATION_FILE` (0 if none or unreadable).
++fn wanted_rotation() -> Option<u32> {
++    let path = std::env::var_os("CROSVM_DISPLAY_ROTATION_FILE")?;
++    let text = std::fs::read_to_string(path).unwrap_or_default();
++    Some(match text.trim() {
++        "90" => 90,
++        "180" => 180,
++        "270" => 270,
++        _ => 0,
++    })
+ }
+ 
+ // Updates the rectangle in the window's client area to which gfxstream renders.
+@@ -193,6 +211,12 @@
+             virtual_display_size.checked_cast(),
+             display_event_dispatcher,
+         );
++        if wanted_rotation().is_some() {
++            // SAFETY: the window is alive; the timer ends with it.
++            if unsafe { winapi::um::winuser::SetTimer(window.handle(), ROTATION_TIMER_ID, ROTATION_CHECK_MS, None) } == 0 {
++                warn!("Display rotation: no timer to watch its file");
++            }
++        }
+ 
+         Ok(Surface {
+             surface_id,
+@@ -244,6 +268,29 @@
+         }
+     }
+ 
++    /// Turns the picture if its file asks for another rotation.
++    fn check_rotation(&mut self, window: &GuiWindow) {
++        let Some(rotation) = wanted_rotation() else { return };
++        if rotation == self.virtual_display_manager.rotation() {
++            return;
++        }
++        info!("Showing the display turned by {} degrees", rotation);
++        self.virtual_display_manager.set_rotation(rotation);
++        #[cfg(feature = "gfxstream_display")]
++        // SAFETY: a plain call into gfxstream.
++        unsafe {
++            gfxstream_backend_set_display_rotation(rotation as f32)
++        };
++        update_virtual_display_projection(
++            self.host_display.lock(),
++            window,
++            &self.virtual_display_manager.get_virtual_display_projection_box(),
++        );
++        self.mouse_input.update_host_to_guest_transform(
++            *self.virtual_display_manager.get_host_to_guest_transform(),
++        );
++    }
++
+     fn set_mouse_mode(&mut self, window: &GuiWindow, mouse_mode: MouseMode) {
+         self.mouse_input
+             .handle_change_mouse_mode_request(window, mouse_mode);
+@@ -307,6 +354,12 @@
+         window: &GuiWindow,
+         message: WindowMessage,
+     ) -> Option<LRESULT> {
++        if let WindowMessage::Other(packet) = &message {
++            if packet.msg == winapi::um::winuser::WM_TIMER && packet.w_param == ROTATION_TIMER_ID {
++                self.check_rotation(window);
++                return Some(0);
++            }
++        }
+         if let ControlFlow::Break(ret) = self.mouse_input.handle_window_message(window, &message) {
+             return ret;
+         }
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -18,6 +18,9 @@
+     virtual_display_size: VirtualDisplaySize,
+     projection_box: Box2D<i32, HostWindowSpace>,
+     host_to_guest_transform: HostToGuestTransform,
++    /// How far the picture is shown turned clockwise (0, 90, 180 or 270; NekoPlayer).
++    rotation: u32,
++    host_viewport_size: HostWindowSize,
+ }
+ 
+ impl NoopVirtualDisplayManager {
+@@ -29,6 +32,8 @@
+             virtual_display_size: *virtual_display_size,
+             projection_box: Default::default(),
+             host_to_guest_transform: Default::default(),
++            rotation: 0,
++            host_viewport_size: *host_viewport_size,
+         };
+         manager.update_host_guest_transforms(host_viewport_size);
+         manager
+@@ -42,6 +47,7 @@
+     /// Fits the virtual display into the host viewport, keeping its aspect ratio and centering
+     /// it, and updates the mapping of host window coordinates to guest coordinates.
+     pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
++        self.host_viewport_size = *host_viewport_size;
+         let (host_w, host_h) = (
+             host_viewport_size.width.max(1) as f64,
+             host_viewport_size.height.max(1) as f64,
+@@ -50,13 +56,36 @@
+             self.virtual_display_size.width.max(1) as f64,
+             self.virtual_display_size.height.max(1) as f64,
+         );
+-        let scale = (host_w / guest_w).min(host_h / guest_h);
+-        let (w, h) = ((guest_w * scale).round(), (guest_h * scale).round());
++        // Turned a quarter, the picture is shown with width and height swapped.
++        let quarter = self.rotation % 180 == 90;
++        let (shown_w, shown_h) = if quarter { (guest_h, guest_w) } else { (guest_w, guest_h) };
++        let scale = (host_w / shown_w).min(host_h / shown_h);
++        let (w, h) = ((shown_w * scale).round(), (shown_h * scale).round());
+         let (x, y) = (((host_w - w) / 2.0).floor(), ((host_h - h) / 2.0).floor());
+         self.projection_box =
+             Box2D::new(euclid::point2(x as i32, y as i32), euclid::point2((x + w) as i32, (y + h) as i32));
+-        self.host_to_guest_transform = HostToGuestTransform::translation(-x, -y)
+-            .then_scale(1.0 / scale, 1.0 / scale);
++        // From the window to the picture as shown (u, v), then turned back to the guest's
++        // display: x' = m11 x + m21 y + m31, y' = m12 x + m22 y + m32.
++        let s = 1.0 / scale;
++        self.host_to_guest_transform = match self.rotation {
++            // Shown turned clockwise: u = guest_h - gy, v = gx.
++            90 => HostToGuestTransform::new(0.0, -s, s, 0.0, -y * s, guest_h + x * s),
++            180 => HostToGuestTransform::new(-s, 0.0, 0.0, -s, guest_w + x * s, guest_h + y * s),
++            // Shown turned counterclockwise: u = gy, v = guest_w - gx.
++            270 => HostToGuestTransform::new(0.0, s, -s, 0.0, guest_w + y * s, -x * s),
++            _ => HostToGuestTransform::translation(-x, -y).then_scale(s, s),
++        };
++    }
++
++    /// Shows the picture turned clockwise by `rotation` degrees (0, 90, 180 or 270).
++    pub fn set_rotation(&mut self, rotation: u32) {
++        self.rotation = rotation;
++        let size = self.host_viewport_size;
++        self.update_host_guest_transforms(&size);
++    }
++
++    pub fn rotation(&self) -> u32 {
++        self.rotation
+     }
+ 
+     pub fn get_host_to_guest_transform(&self) -> &HostToGuestTransform {

@@ -169,6 +169,12 @@ Quick start through snapshots is not planned: too much work for what it saves.
 
 ## 0.1.7 (next)
 
+✅ 2026-12-28, all three built and tested (crosvm patches 0021–0024, gfxstream
+patch 0002): presets of freely placed buttons and joysticks in the control
+manager (sidebar), shared as JSON; Xbox controllers as Android's gamepad or on
+touch spots, with rumble for Android's vibrations; the rotate button turns
+Android and the window (sharp portrait); sync in the instance manager.
+
 - **Key mapping and gamepad:** keys and gamepad buttons on spots of the
   screen (tap, hold, swipe, a stick for movement), a layout per game, none set
   by default.

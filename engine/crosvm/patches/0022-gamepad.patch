@@ -1,0 +1,532 @@
+A gamepad for Android, from Xbox-style controllers (XInput).
+
+With CROSVM_GAMEPAD set, crosvm adds a virtio gamepad that reports like an
+Xbox One S controller on USB (vendor 045e, product 02ea), so Android uses its
+key layout for that controller: buttons, both sticks, the triggers and the
+D-pad land where games expect them. The display window reads the controller
+every 8 ms while the player's window is in front (an empty XInput slot is
+looked at only once a second, it is slow), and only changes are sent.
+
+When the key mapping's controls use the gamepad (patch 0021: pad buttons,
+`padstick`), it plays them as touches instead and Android's gamepad stays at
+rest; otherwise Android gets the gamepad. Losing the front releases
+everything.
+
+diff --git a/devices/src/virtio/input/defaults.rs b/devices/src/virtio/input/defaults.rs
+--- a/devices/src/virtio/input/defaults.rs
++++ b/devices/src/virtio/input/defaults.rs
+@@ -78,6 +78,46 @@
+     )
+ }
+ 
++/// A gamepad that reports like an Xbox controller on USB (NekoPlayer): Android then uses its key
++/// layout for that controller (right stick, triggers and buttons where games expect them).
++pub fn new_gamepad_config(idx: u32) -> VirtioInputConfig {
++    const BUS_USB: u16 = 0x03;
++    let mut events: BTreeMap<u16, virtio_input_bitmap> = BTreeMap::new();
++    events.insert(
++        EV_KEY,
++        virtio_input_bitmap::from_bits(&[
++            BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE,
++            BTN_THUMBL, BTN_THUMBR,
++        ]),
++    );
++    events.insert(
++        EV_ABS,
++        virtio_input_bitmap::from_bits(&[
++            ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y,
++        ]),
++    );
++    let stick = virtio_input_absinfo::new(-32768i32 as u32, 32767, 16, 128);
++    let trigger = virtio_input_absinfo::new(0, 1023, 0, 0);
++    let hat = virtio_input_absinfo::new(-1i32 as u32, 1, 0, 0);
++    let mut absinfo: BTreeMap<u16, virtio_input_absinfo> = BTreeMap::new();
++    for axis in [ABS_X, ABS_Y, ABS_RX, ABS_RY] {
++        absinfo.insert(axis, stick);
++    }
++    absinfo.insert(ABS_Z, trigger);
++    absinfo.insert(ABS_RZ, trigger);
++    absinfo.insert(ABS_HAT0X, hat);
++    absinfo.insert(ABS_HAT0Y, hat);
++    VirtioInputConfig::new(
++        // Microsoft's Xbox One S controller: vendor 0x045e, product 0x02ea.
++        virtio_input_device_ids::new(BUS_USB, 0x02ea, 0x045e, 0x0408),
++        "Xbox Wireless Controller".to_string(),
++        format!("virtio-gamepad-{idx}"),
++        virtio_input_bitmap::new([0u8; 128]),
++        events,
++        absinfo,
++    )
++}
++
+ /// Instantiates a VirtioInputConfig object with the default configuration for a collection of
+ /// switches.
+ pub fn new_switches_config(idx: u32) -> VirtioInputConfig {
+diff --git a/devices/src/virtio/input/mod.rs b/devices/src/virtio/input/mod.rs
+--- a/devices/src/virtio/input/mod.rs
++++ b/devices/src/virtio/input/mod.rs
+@@ -829,6 +829,22 @@
+     ))
+ }
+ 
++/// Creates a new virtio gamepad (NekoPlayer), reporting like an Xbox controller.
++pub fn new_gamepad<T>(
++    idx: u32,
++    source: T,
++    virtio_features: u64,
++) -> Result<Input<SocketEventSource<T>>>
++where
++    T: Read + Write + AsRawDescriptor + Send + 'static,
++{
++    Ok(Input::new(
++        defaults::new_gamepad_config(idx),
++        Some(SocketEventSource::new(source)),
++        virtio_features,
++    ))
++}
++
+ /// Creates a new virtio device for switches.
+ pub fn new_switches<T>(
+     idx: u32,
+diff --git a/gpu_display/src/event_device.rs b/gpu_display/src/event_device.rs
+--- a/gpu_display/src/event_device.rs
++++ b/gpu_display/src/event_device.rs
+@@ -31,6 +31,8 @@
+     Touchscreen,
+     /// Produces key events while the display window has focus.
+     Keyboard,
++    /// Produces gamepad buttons and sticks while the display window is in front (NekoPlayer).
++    Gamepad,
+ }
+ 
+ /// Encapsulates a virtual event device, such as a mouse or keyboard
+@@ -67,6 +69,11 @@
+     }
+ 
+     #[inline]
++    pub fn gamepad(event_socket: StreamChannel) -> EventDevice {
++        Self::new(EventDeviceKind::Gamepad, event_socket)
++    }
++
++    #[inline]
+     pub fn kind(&self) -> EventDeviceKind {
+         self.kind
+     }
+diff --git a/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs b/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs
+--- a/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs
++++ b/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs
+@@ -174,6 +174,9 @@
+     pub multi_touch_pipes: Vec<StreamChannel>,
+     pub mouse_pipes: Vec<StreamChannel>,
+     pub keyboard_pipes: Vec<StreamChannel>,
++    /// NekoPlayer's gamepad, if `CROSVM_GAMEPAD` asked for one.
++    #[serde(default)]
++    pub gamepad_pipes: Vec<StreamChannel>,
+ }
+ 
+ /// Backend process end for input event devices.
+diff --git a/src/crosvm/sys/windows/broker.rs b/src/crosvm/sys/windows/broker.rs
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -1763,12 +1763,23 @@
+     event_devices.push(EventDevice::keyboard(event_device_pipe));
+     keyboard_pipes.push(virtio_input_pipe);
+ 
++    // NekoPlayer: a gamepad for Android, fed from the display window (XInput).
++    let mut gamepad_pipes = vec![];
++    if std::env::var_os("CROSVM_GAMEPAD").is_some() {
++        let (event_device_pipe, virtio_input_pipe) =
++            StreamChannel::pair(BlockingMode::Nonblocking, FramingMode::Byte)
++                .exit_context(Exit::EventDeviceSetup, "failed to set up EventDevice")?;
++        event_devices.push(EventDevice::gamepad(event_device_pipe));
++        gamepad_pipes.push(virtio_input_pipe);
++    }
++
+     Ok(InputEventSplitConfig {
+         backend_config: Some(InputEventBackendConfig { event_devices }),
+         vmm_config: InputEventVmmConfig {
+             multi_touch_pipes,
+             mouse_pipes,
+             keyboard_pipes,
++            gamepad_pipes,
+         },
+     })
+ }
+diff --git a/src/sys/windows.rs b/src/sys/windows.rs
+--- a/src/sys/windows.rs
++++ b/src/sys/windows.rs
+@@ -722,6 +722,23 @@
+         },
+     ));
+ 
++    // NekoPlayer's gamepad (see `CROSVM_GAMEPAD`).
++    for (idx, pipe) in input_event_vmm_config.gamepad_pipes.drain(..).enumerate() {
++        let dev = virtio::input::new_gamepad(
++            idx as u32,
++            InputEventPipe(pipe),
++            virtio::base_features(cfg.protection_type),
++        )
++        .exit_context(Exit::InputDeviceNew, "failed to set up input device")?;
++        devs.push((
++            "gamepad",
++            VirtioDeviceStub {
++                dev: Box::new(dev),
++                jail: None,
++            },
++        ));
++    }
++
+     Ok(devs)
+ }
+ 
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++mod gamepad;
+ mod keyboard_input_manager;
+ mod keymap;
+ mod math_util;
+diff --git a/gpu_display/src/gpu_display_win/mouse_input_manager.rs b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+--- a/gpu_display/src/gpu_display_win/mouse_input_manager.rs
++++ b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+@@ -39,7 +39,10 @@
+ use winapi::um::winuser::GetRawInputData;
+ use winapi::um::winuser::GetSystemMetrics;
+ use winapi::um::winuser::IntersectRect;
++use winapi::um::winuser::GetAncestor;
++use winapi::um::winuser::GetForegroundWindow;
+ use winapi::um::winuser::KillTimer;
++use winapi::um::winuser::GA_ROOT;
+ use winapi::um::winuser::ReleaseCapture;
+ use winapi::um::winuser::SetCapture;
+ use winapi::um::winuser::SetCursor;
+@@ -78,6 +81,8 @@
+ use super::HostWindowSpace;
+ use super::MouseMode;
+ use super::VirtualDisplaySpace;
++use super::gamepad::Gamepads;
++use super::gamepad::Pad;
+ use super::keymap::FingerChange;
+ use super::keymap::Keymap;
+ use crate::EventDeviceKind;
+@@ -109,6 +114,9 @@
+ const KEYMAP_TICK_MS: u32 = 16;
+ const KEYMAP_RELOAD_TIMER_ID: usize = 0x4e4d;
+ const KEYMAP_RELOAD_MS: u32 = 250;
++// The gamepad (NekoPlayer, see `gamepad`) is read on its own timer.
++const GAMEPAD_TIMER_ID: usize = 0x4e4e;
++const GAMEPAD_TICK_MS: u32 = 8;
+ 
+ /// Linux KEY_BACK: Android's Back, sent for the right and the back mouse button.
+ const KEY_BACK: u16 = 158;
+@@ -151,6 +159,12 @@
+     /// The touch slots with a finger down (bit per slot), from the mouse, the wheel and the key
+     /// mapping: Android takes BTN_TOUCH off as every finger lifting, so it is on while any is down.
+     contacts: Cell<u16>,
++    /// The gamepad, if Android has one (`CROSVM_GAMEPAD`).
++    gamepads: Option<Gamepads>,
++    /// What Android's gamepad was last told.
++    pad_sent: Pad,
++    /// The gamepad plays the key mapping's controls (not Android's gamepad) right now.
++    pad_on_controls: bool,
+ }
+ 
+ impl MouseInputManager {
+@@ -176,7 +190,16 @@
+             left_down: false,
+             keymap: Keymap::from_env(),
+             contacts: Cell::new(0),
++            gamepads: std::env::var_os("CROSVM_GAMEPAD").map(|_| Gamepads::new()),
++            pad_sent: Pad::default(),
++            pad_on_controls: false,
+         };
++        if manager.gamepads.is_some() {
++            // SAFETY: the window is alive; the timer ends with it.
++            if unsafe { SetTimer(window.handle(), GAMEPAD_TIMER_ID, GAMEPAD_TICK_MS, None) } == 0 {
++                warn!("Gamepad: no timer to read it");
++            }
++        }
+         if manager.keymap.has_file() {
+             // SAFETY: the window is alive; the timer ends with it.
+             if unsafe { SetTimer(window.handle(), KEYMAP_RELOAD_TIMER_ID, KEYMAP_RELOAD_MS, None) } == 0 {
+@@ -750,6 +773,43 @@
+             .dispatch(window, events.as_slice(), EventDeviceKind::Touchscreen);
+     }
+ 
++    /// Reads the gamepad: while the player is in front, it goes to the key mapping's controls if
++    /// they use it, else to Android's gamepad.
++    fn gamepad_tick(&mut self, window: &GuiWindow) {
++        // SAFETY: plain calls on our own, living window.
++        let in_front = unsafe { GetForegroundWindow() == GetAncestor(window.handle(), GA_ROOT) };
++        let pad = match (&mut self.gamepads, in_front) {
++            (Some(gamepads), true) => gamepads.read().unwrap_or_default(),
++            _ => Pad::default(),
++        };
++        if self.keymap.uses_gamepad() {
++            if !self.pad_on_controls {
++                self.send_pad(window, Pad::default());
++                self.pad_on_controls = true;
++            }
++            let changes = self.keymap.pad(&pad.codes(), pad.sticks());
++            self.keymap_fingers(window, &changes);
++            self.keymap_ticks(window);
++        } else {
++            if self.pad_on_controls {
++                let changes = self.keymap.pad(&Default::default(), [(0.0, 0.0); 2]);
++                self.keymap_fingers(window, &changes);
++                self.pad_on_controls = false;
++            }
++            self.send_pad(window, pad);
++        }
++    }
++
++    /// Tells Android's gamepad what changed since it was last told.
++    fn send_pad(&mut self, window: &GuiWindow, pad: Pad) {
++        let events = pad.events_since(&self.pad_sent);
++        if !events.is_empty() {
++            self.display_event_dispatcher
++                .dispatch(window, &events, EventDeviceKind::Gamepad);
++        }
++        self.pad_sent = pad;
++    }
++
+     /// Runs the joystick timer while a finger still moves, stops it after.
+     fn keymap_ticks(&self, window: &GuiWindow) {
+         // SAFETY: the window is alive during the calls; the timer ends with it.
+@@ -806,6 +866,12 @@
+                 return ControlFlow::Break(Some(0));
+             }
+             WindowMessage::Other(packet)
++                if packet.msg == WM_TIMER && packet.w_param == GAMEPAD_TIMER_ID =>
++            {
++                self.gamepad_tick(window);
++                return ControlFlow::Break(Some(0));
++            }
++            WindowMessage::Other(packet)
+                 if packet.msg == WM_TIMER && packet.w_param == KEYMAP_RELOAD_TIMER_ID =>
+             {
+                 let changes = self.keymap.reload_if_changed();
+diff --git a/gpu_display/src/gpu_display_win/gamepad.rs b/gpu_display/src/gpu_display_win/gamepad.rs
+new file mode 100644
+--- /dev/null
++++ b/gpu_display/src/gpu_display_win/gamepad.rs
+@@ -0,0 +1,215 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Xbox-style gamepads (XInput) for Android (NekoPlayer): read while the player's window is in
++//! front, either as touches of the key mapping (`keymap`) or as Android's own gamepad (a virtio
++//! gamepad that reports like an Xbox controller, so Android's key layout for it applies).
++
++use std::collections::HashSet;
++use std::time::Duration;
++use std::time::Instant;
++
++use linux_input_sys::constants::*;
++use linux_input_sys::virtio_input_event;
++use winapi::um::libloaderapi::GetProcAddress;
++use winapi::um::libloaderapi::LoadLibraryW;
++
++use super::keymap::PAD_CODE;
++
++/// How often a missing gamepad is looked for again (looking at an empty XInput slot is slow).
++const SEARCH_EVERY: Duration = Duration::from_secs(1);
++
++/// XInput's buttons in the order of `keymap::PAD_BUTTONS`.
++const XINPUT_BUTTONS: [u16; 16] = [
++    0x1000, 0x2000, 0x4000, 0x8000, // A B X Y
++    0x0100, 0x0200, 0, 0, // LB RB (LT RT are triggers)
++    0x0020, 0x0010, 0x0040, 0x0080, // Back Start LS RS
++    0x0001, 0x0002, 0x0004, 0x0008, // Up Down Left Right
++];
++/// A trigger counts as pressed from here (of 255).
++const TRIGGER_PRESSED: u8 = 60;
++
++/// One gamepad's state as XInput reports it.
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Pad {
++    buttons: u16,
++    left_trigger: u8,
++    right_trigger: u8,
++    lx: i16,
++    ly: i16,
++    rx: i16,
++    ry: i16,
++}
++
++#[repr(C)]
++struct XInputState {
++    packet: u32,
++    pad: Pad,
++}
++
++type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
++
++pub(crate) struct Gamepads {
++    get_state: Option<GetState>,
++    /// The XInput slot of the gamepad in use.
++    slot: Option<u32>,
++    searched: Option<Instant>,
++}
++
++impl Gamepads {
++    pub fn new() -> Self {
++        Self {
++            get_state: load(),
++            slot: None,
++            searched: None,
++        }
++    }
++
++    /// The gamepad's state now; `None` without a gamepad (looked for once a second).
++    pub fn read(&mut self) -> Option<Pad> {
++        let get_state = self.get_state?;
++        let mut state = XInputState {
++            packet: 0,
++            pad: Pad::default(),
++        };
++        if let Some(slot) = self.slot {
++            // SAFETY: XInputGetState writes into the struct we pass.
++            if unsafe { get_state(slot, &mut state) } == 0 {
++                return Some(state.pad);
++            }
++            self.slot = None;
++        }
++        if self.searched.is_some_and(|at| at.elapsed() < SEARCH_EVERY) {
++            return None;
++        }
++        self.searched = Some(Instant::now());
++        for slot in 0..4 {
++            // SAFETY: as above.
++            if unsafe { get_state(slot, &mut state) } == 0 {
++                self.slot = Some(slot);
++                return Some(state.pad);
++            }
++        }
++        None
++    }
++}
++
++fn load() -> Option<GetState> {
++    for name in ["xinput1_4.dll", "xinput9_1_0.dll"] {
++        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
++        // SAFETY: a NUL-terminated name; the library stays loaded for the process.
++        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
++        if module.is_null() {
++            continue;
++        }
++        // SAFETY: as above; the function has XInputGetState's signature.
++        let function = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr()) };
++        if !function.is_null() {
++            // SAFETY: the address is XInputGetState.
++            return Some(unsafe { std::mem::transmute::<_, GetState>(function) });
++        }
++    }
++    None
++}
++
++impl Pad {
++    /// The buttons held, as key mapping codes (`PAD_CODE + index`).
++    pub fn codes(&self) -> HashSet<u32> {
++        let mut codes: HashSet<u32> = XINPUT_BUTTONS
++            .iter()
++            .enumerate()
++            .filter(|(_, bit)| **bit != 0 && self.buttons & **bit != 0)
++            .map(|(index, _)| PAD_CODE + index as u32)
++            .collect();
++        if self.left_trigger >= TRIGGER_PRESSED {
++            codes.insert(PAD_CODE + 6);
++        }
++        if self.right_trigger >= TRIGGER_PRESSED {
++            codes.insert(PAD_CODE + 7);
++        }
++        codes
++    }
++
++    /// Both sticks, x and y from -1 to 1, y pointing down (as on the screen).
++    pub fn sticks(&self) -> [(f64, f64); 2] {
++        let axis = |v: i16| (f64::from(v) / 32767.0).clamp(-1.0, 1.0);
++        [(axis(self.lx), -axis(self.ly)), (axis(self.rx), -axis(self.ry))]
++    }
++
++    /// Events for Android's gamepad that take it from `old` to this state.
++    pub fn events_since(&self, old: &Pad) -> Vec<virtio_input_event> {
++        let mut events = Vec::new();
++        let keys = [
++            (0x1000, BTN_A),
++            (0x2000, BTN_B),
++            (0x4000, BTN_X),
++            (0x8000, BTN_Y),
++            (0x0100, BTN_TL),
++            (0x0200, BTN_TR),
++            (0x0020, BTN_SELECT),
++            (0x0010, BTN_START),
++            (0x0040, BTN_THUMBL),
++            (0x0080, BTN_THUMBR),
++        ];
++        for (bit, code) in keys {
++            let (was, is) = (old.buttons & bit != 0, self.buttons & bit != 0);
++            if was != is {
++                events.push(virtio_input_event::key(code, is, false));
++            }
++        }
++        // Linux reports "up" as negative, XInput as positive.
++        let flip = |v: i16| -(i32::from(v)) - 1;
++        let axes = [
++            (ABS_X, i32::from(old.lx), i32::from(self.lx)),
++            (ABS_Y, flip(old.ly), flip(self.ly)),
++            (ABS_RX, i32::from(old.rx), i32::from(self.rx)),
++            (ABS_RY, flip(old.ry), flip(self.ry)),
++            (ABS_Z, i32::from(old.left_trigger) * 4, i32::from(self.left_trigger) * 4),
++            (ABS_RZ, i32::from(old.right_trigger) * 4, i32::from(self.right_trigger) * 4),
++            (ABS_HAT0X, hat(old.buttons, 0x0004, 0x0008), hat(self.buttons, 0x0004, 0x0008)),
++            (ABS_HAT0Y, hat(old.buttons, 0x0001, 0x0002), hat(self.buttons, 0x0001, 0x0002)),
++        ];
++        for (code, was, is) in axes {
++            if was != is {
++                events.push(virtio_input_event::absolute(code, is));
++            }
++        }
++        events
++    }
++}
++
++/// The D-pad as one axis: -1, 0 or 1.
++fn hat(buttons: u16, negative: u16, positive: u16) -> i32 {
++    i32::from(buttons & positive != 0) - i32::from(buttons & negative != 0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn buttons_and_sticks() {
++        let pad = Pad {
++            buttons: 0x1000 | 0x0008,
++            left_trigger: 200,
++            right_trigger: 10,
++            lx: 32767,
++            ly: 32767,
++            rx: 0,
++            ry: -32768,
++        };
++        let codes = pad.codes();
++        assert!(codes.contains(&PAD_CODE) && codes.contains(&(PAD_CODE + 15)) && codes.contains(&(PAD_CODE + 6)));
++        assert!(!codes.contains(&(PAD_CODE + 7)), "a trigger only pressed a little");
++        let sticks = pad.sticks();
++        assert_eq!(sticks[0], (1.0, -1.0), "left stick right and up");
++        assert!((sticks[1].1 - 1.0).abs() < 1e-3, "right stick down");
++        let events = pad.events_since(&Pad::default());
++        assert!(events.contains(&virtio_input_event::key(BTN_A, true, false)));
++        assert!(events.contains(&virtio_input_event::absolute(ABS_HAT0X, 1)));
++        assert!(events.contains(&virtio_input_event::absolute(ABS_Y, -32768)));
++        assert!(pad.events_since(&pad).is_empty());
++    }
++}

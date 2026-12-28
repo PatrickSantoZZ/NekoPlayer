@@ -4,6 +4,7 @@
 //! Android runs in Google's emulator; its window is placed over the screen area
 //! (see `engine_host`). While Android boots, the kitty rotates.
 
+mod controls_ui;
 use std::io;
 
 use eframe::egui::{
@@ -240,6 +241,14 @@ pub struct NekoApp {
     snap_to_aspect: bool,
     /// "Check for updates" (Settings → About).
     updater: crate::update::Updater,
+    /// Key mapping presets and the one for the game in front.
+    controls: crate::controls::Controls,
+    /// The control manager and its editor.
+    controls_ui: controls_ui::ControlsUi,
+    /// Android is turned to portrait and shown upright in a portrait window.
+    portrait: bool,
+    /// Input mirroring to the other instances.
+    sync: crate::sync::Sync,
     /// A checked update, version and unpacked files: put in place on closing.
     update_staged: Option<(String, std::path::PathBuf)>,
 }
@@ -275,6 +284,8 @@ impl NekoApp {
         engine.set_waker(cc.egui_ctx.clone());
         engine.set_adb_access(settings.adb_access);
         let updater = crate::update::Updater::new(layout.clone(), cc.egui_ctx.clone());
+        let sync = crate::sync::Sync::start(layout.clone(), instance_id.clone());
+        let controls = crate::controls::Controls::new(&layout, !settings.rumble_off, f64::from(instance.android.aspect_ratio()));
         // The outcome of the update this start comes from, if any.
         let now = cc.egui_ctx.input(|i| i.time);
         let i18n = I18n::new(settings.language.resolve());
@@ -308,6 +319,10 @@ impl NekoApp {
             instances: InstancesUi::default(),
             snap_to_aspect: true,
             updater,
+            controls,
+            controls_ui: Default::default(),
+            portrait: false,
+            sync,
             update_staged: None,
             i18n,
             storage_error: storage_error.map(|e| e.to_string()),
@@ -421,7 +436,12 @@ impl NekoApp {
             );
             self.show_toast(ctx, text);
         }
-        for outcome in self.engine.poll() {
+        let outcomes = self.engine.poll();
+        // A newly running Android: key mapping and rumble follow its events.
+        if let Some((keymap_file, events)) = self.engine.android_events() {
+            self.controls.attach(keymap_file, events, Some(ctx.clone()));
+        }
+        for outcome in outcomes {
             if matches!((&outcome.result, &outcome.action), (Ok(_), Action::Shake)) {
                 self.shake_started = Some(ctx.input(|i| i.time));
                 ctx.request_repaint();
@@ -457,6 +477,10 @@ impl NekoApp {
                     self.i18n.tr_args("toast-files-done", &[("files", names.clone().into())])
                 }
                 (Ok(_), Action::CopyToWindows) => self.tr("toast-copied-to-windows"),
+                (Ok(answer), Action::Rotate) => {
+                    self.set_portrait(ctx, answer == "portrait");
+                    continue;
+                }
                 (Ok(_), _) => continue,
             };
             self.show_toast(ctx, text);
@@ -536,10 +560,38 @@ impl NekoApp {
             return;
         }
         let chrome_h = inner.height() - area.height();
-        let height = area.width() / self.instance.android.aspect_ratio() + chrome_h;
+        let height = area.width() / self.shown_aspect() + chrome_h;
         if (height - inner.height()).abs() >= 1.0 {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(inner.width(), height.round())));
         }
+    }
+
+    /// Android's picture as shown: width / height (turned in portrait).
+    fn shown_aspect(&self) -> f32 {
+        let aspect = self.instance.android.aspect_ratio();
+        if self.portrait { 1.0 / aspect } else { aspect }
+    }
+
+    /// Android was turned (rotate button): the window shows its picture turned
+    /// upright, the controls turn along, and the window takes the new shape
+    /// (same height, so it stays on the screen).
+    fn set_portrait(&mut self, ctx: &egui::Context, portrait: bool) {
+        self.portrait = portrait;
+        let turn = if portrait { crate::engine_host::PORTRAIT_TURN } else { 0 };
+        self.engine.set_display_rotation(turn);
+        self.controls.set_turn(turn);
+        let (inner, maximized, fullscreen) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false))
+        });
+        if let (Some(inner), Some(area), false) =
+            (inner, self.screen_area, maximized || fullscreen || self.settings.lock_window_size)
+        {
+            let chrome_w = inner.width() - area.width();
+            let width = (area.height() * self.shown_aspect() + chrome_w).round();
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, inner.height())));
+        }
+        ctx.request_repaint();
     }
 
     /// One of our dialogs or menus is open: the Android window (always on top
@@ -552,6 +604,8 @@ impl NekoApp {
             || self.instances.open
             || self.close_confirm_open
             || self.volume_open
+            || self.controls_ui.open
+            || self.controls_ui.editor.is_some()
             || egui::Popup::is_any_open(ctx)
     }
 
@@ -585,7 +639,7 @@ impl NekoApp {
             if let (Some(follow), Some(window), Some(area)) = (&self.follow, inner, self.screen_area) {
                 let chrome_w = px(window.width()) - px(area.width());
                 let chrome_h = px(window.height()) - px(area.height());
-                follow.set_frame(chrome_w, chrome_h, self.instance.android.aspect_ratio(), true);
+                follow.set_frame(chrome_w, chrome_h, self.shown_aspect(), true);
             }
             if let Some(follow) = &self.follow {
                 // Typing goes to Android unless one of our own fields or dialogs has it.
@@ -627,9 +681,8 @@ impl NekoApp {
             }
             Tool::Rotate => self.engine_action(ctx, Action::Rotate, tool.label_key()),
             Tool::Keymapping => {
-                let action = self.tr(tool.label_key());
-                let text = self.i18n.tr_args("toast-coming-soon", &[("action", action.into())]);
-                self.show_toast(ctx, text);
+                self.controls.reload();
+                self.controls_ui.open = !self.controls_ui.open;
             }
         }
     }
@@ -650,11 +703,18 @@ impl NekoApp {
         }
 
         let button = Vec2::new(36.0, 28.0);
+        // A narrow window (e.g. turned to portrait) keeps the buttons and leaves out the texts:
+        // the buttons on the right take about 230 points, the kitty and Android's three about 150.
+        let width = ui.available_width();
         ui.with_layout(UiLayout::left_to_right(Align::Center), |ui| {
             crate::kitty::paint(ui, 22.0);
-            ui.label(RichText::new("NekoPlayer").color(ACCENT).strong());
-            ui.label(RichText::new(self.instance_name()).color(DIM));
-            ui.add_space(16.0);
+            if width >= 520.0 {
+                ui.label(RichText::new("NekoPlayer").color(ACCENT).strong());
+            }
+            if width >= 680.0 {
+                ui.label(RichText::new(self.instance_name()).color(DIM));
+            }
+            ui.add_space(if width >= 520.0 { 16.0 } else { 6.0 });
             for (icon, key) in [(Icon::Back, "nav-back"), (Icon::Home, "nav-home"), (Icon::Recents, "nav-recents")] {
                 if icon_button(ui, icon, &self.tr(key), button, BAR_HOVER).clicked() {
                     let nav = match icon {
@@ -985,9 +1045,12 @@ impl NekoApp {
             full.min + Vec2::new(SCREEN_PADDING, 0.0),
             full.max - Vec2::new(right_pad, SCREEN_PADDING),
         );
-        let rect = Rect::from_center_size(area.center(), fit(area.size(), self.instance.android.aspect_ratio()));
+        let rect = Rect::from_center_size(area.center(), fit(area.size(), self.shown_aspect()));
         self.screen_rect = Some(rect);
         self.screen_area = Some(area);
+        if self.controls_ui.editor.is_some() {
+            return self.editor_screen(ui, rect);
+        }
 
         if self.engine.needs_setup() {
             return self.setup_screen(ui, rect);
@@ -1775,6 +1838,7 @@ impl eframe::App for NekoApp {
         self.audio_dialog(&ctx);
         self.import_dialog(&ctx);
         self.instances_dialog(&ctx);
+        self.controls_dialog(&ctx);
         self.close_dialog(&ctx);
         self.toast(&ctx);
         self.place_android(&ctx);
@@ -2135,6 +2199,12 @@ impl NekoApp {
                 }
             });
             ui.weak(self.tr("instances-hint"));
+            ui.separator();
+            let mut sync = self.sync.is_on();
+            if ui.checkbox(&mut sync, self.tr("instances-sync")).changed() {
+                self.sync.set_on(sync);
+            }
+            ui.weak(self.tr("instances-sync-hint"));
             if let Some(message) = &self.instances.message {
                 ui.colored_label(Color32::from_rgb(230, 120, 120), message);
             }

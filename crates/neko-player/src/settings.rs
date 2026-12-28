@@ -43,6 +43,8 @@ pub struct Settings {
     pub discord_status: bool,
     /// Where the window was when NekoPlayer was closed (restored on start).
     pub window: Option<WindowGeometry>,
+    /// Android's vibrations do not make the gamepad rumble (rumble is on by default).
+    pub rumble_off: bool,
 }
 
 /// Window position and size in egui points. While maximized, the last normal
@@ -127,6 +129,7 @@ mod tests {
             adb_access: true,
             discord_status: true,
             window: Some(WindowGeometry { x: -1800.0, y: 40.0, width: 1300.0, height: 760.0, maximized: true }),
+            rumble_off: true,
         };
         store::save(&settings, &settings_path).unwrap();
         assert_eq!(store::load::<Settings>(&settings_path), settings);

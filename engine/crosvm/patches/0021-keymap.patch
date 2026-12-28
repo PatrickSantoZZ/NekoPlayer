@@ -1,0 +1,798 @@
+Key mapping: keys put fingers on the touchscreen.
+
+NekoPlayer writes the controls of the preset for the game in front into the
+file named by CROSVM_KEYMAP_FILE (one control per line: `tap <key> <x> <y>`,
+`stick <up> <down> <left> <right> <x> <y> <rx> <ry>`, keys as Windows
+scancodes, positions as shares of the display); crosvm reads it again
+whenever it changes (checked every 250 ms). A tap holds a finger down while
+its key is held; a joystick puts its finger down in the middle and pulls it
+towards the keys held, in steps (16 ms), diagonals at the same distance. Keys
+a control uses go to it, not to Android; all other keys reach Android as
+before. The fingers share the one touchscreen with the mouse's and the
+wheel's (slots 2 to 10), so a game sees them together (Android 14 and later
+cancel a touch when a second touch device touches at the same time); BTN_TOUCH
+now stays on while any of them is down (Android takes it off as every finger
+lifting). When the window loses the keyboard, the key mapping lifts its
+fingers.
+
+Gamepad buttons (pad:A ... pad:Right) work like keys, and `padstick <left|right>
+<x> <y> <rx> <ry>` puts a gamepad stick on a joystick (the finger follows it,
+turned with a display shown turned, patch 0023);
+the gamepad itself is read in patch 0022.
+
+diff --git a/gpu_display/src/gpu_display_win/mouse_input_manager.rs b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+--- a/gpu_display/src/gpu_display_win/mouse_input_manager.rs
++++ b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use std::cell::Cell;
+ use std::ffi::c_void;
+ use std::mem;
+ use std::ops::ControlFlow;
+@@ -77,6 +78,8 @@
+ use super::HostWindowSpace;
+ use super::MouseMode;
+ use super::VirtualDisplaySpace;
++use super::keymap::FingerChange;
++use super::keymap::Keymap;
+ use crate::EventDeviceKind;
+ 
+ // Used as the multi-touch slot & tracking IDs.
+@@ -100,6 +103,13 @@
+ const WHEEL_MIN_STEP_PX: f64 = 16.0;
+ /// How long the finger rests before it lifts; Android treats a finger as stopped after 40 ms.
+ const WHEEL_REST: Duration = Duration::from_millis(60);
++// Key mapping (NekoPlayer, see `keymap`): its joystick fingers move on a timer, and its file is
++// checked for changes on another.
++const KEYMAP_TICK_TIMER_ID: usize = 0x4e4c;
++const KEYMAP_TICK_MS: u32 = 16;
++const KEYMAP_RELOAD_TIMER_ID: usize = 0x4e4d;
++const KEYMAP_RELOAD_MS: u32 = 250;
++
+ /// Linux KEY_BACK: Android's Back, sent for the right and the back mouse button.
+ const KEY_BACK: u16 = 158;
+ 
+@@ -137,11 +147,15 @@
+     virtual_display_box: Box2D<f64, VirtualDisplaySpace>,
+     wheel: Option<WheelDrag>,
+     left_down: bool,
++    keymap: Keymap,
++    /// The touch slots with a finger down (bit per slot), from the mouse, the wheel and the key
++    /// mapping: Android takes BTN_TOUCH off as every finger lifting, so it is on while any is down.
++    contacts: Cell<u16>,
+ }
+ 
+ impl MouseInputManager {
+     pub fn new(
+-        _window: &GuiWindow,
++        window: &GuiWindow,
+         transform: Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>,
+         virtual_display_size: Size2D<u32, VirtualDisplaySpace>,
+         display_event_dispatcher: DisplayEventDispatcher,
+@@ -151,7 +165,7 @@
+             Point2D::zero().add_size(&virtual_display_size),
+         )
+         .to_f64();
+-        Self {
++        let manager = Self {
+             display_event_dispatcher,
+             mouse_pos: None,
+             accumulated_wheel_delta: 0,
+@@ -160,7 +174,16 @@
+             virtual_display_box,
+             wheel: None,
+             left_down: false,
++            keymap: Keymap::from_env(),
++            contacts: Cell::new(0),
++        };
++        if manager.keymap.has_file() {
++            // SAFETY: the window is alive; the timer ends with it.
++            if unsafe { SetTimer(window.handle(), KEYMAP_RELOAD_TIMER_ID, KEYMAP_RELOAD_MS, None) } == 0 {
++                warn!("Key mapping: no timer to watch its file");
++            }
+         }
++        manager
+     }
+ 
+     /// Processes raw input events for the mouse.
+@@ -351,7 +374,7 @@
+                     virtio_input_event::multitouch_tracking_id(finger_id),
+                     virtio_input_event::multitouch_absolute_x(pos.x),
+                     virtio_input_event::multitouch_absolute_y(pos.y),
+-                    virtio_input_event::touch(pressed),
++                    virtio_input_event::touch(self.contact(finger_id, true)),
+                 ],
+                 EventDeviceKind::Touchscreen,
+             );
+@@ -361,7 +384,7 @@
+                 &[
+                     virtio_input_event::multitouch_slot(finger_id),
+                     virtio_input_event::multitouch_tracking_id(-1),
+-                    virtio_input_event::touch(false),
++                    virtio_input_event::touch(self.contact(finger_id, false)),
+                 ],
+                 EventDeviceKind::Touchscreen,
+             );
+@@ -661,19 +684,84 @@
+                     virtio_input_event::multitouch_tracking_id(WHEEL_FINGER_ID),
+                     virtio_input_event::multitouch_absolute_x(pos.x),
+                     virtio_input_event::multitouch_absolute_y(pos.y),
+-                    virtio_input_event::touch(true),
++                    virtio_input_event::touch(self.contact(WHEEL_FINGER_ID, true)),
+                 ]
+             }
+             None => smallvec![
+                 virtio_input_event::multitouch_slot(WHEEL_FINGER_ID),
+                 virtio_input_event::multitouch_tracking_id(-1),
+-                virtio_input_event::touch(false),
++                virtio_input_event::touch(self.contact(WHEEL_FINGER_ID, false)),
+             ],
+         };
+         self.display_event_dispatcher
+             .dispatch(window, events.as_slice(), EventDeviceKind::Touchscreen);
+     }
+ 
++    /// Notes a finger of `slot` down or up; returns whether any finger is down (BTN_TOUCH).
++    fn contact(&self, slot: i32, down: bool) -> bool {
++        let bit = 1u16 << slot;
++        let contacts = if down { self.contacts.get() | bit } else { self.contacts.get() & !bit };
++        self.contacts.set(contacts);
++        contacts != 0
++    }
++
++    /// A key went down or up: true if the key mapping took it (it is not sent to Android).
++    pub fn handle_key(&mut self, window: &GuiWindow, down: bool, l_param: LPARAM) -> bool {
++        let key = win_util::scancode_from_lparam(l_param);
++        match self.keymap.key(key, down) {
++            Some(changes) => {
++                self.keymap_fingers(window, &changes);
++                self.keymap_ticks(window);
++                true
++            }
++            None => false,
++        }
++    }
++
++    /// Sends the fingers the key mapping put down, moved or lifted, as one report.
++    fn keymap_fingers(&self, window: &GuiWindow, changes: &[FingerChange]) {
++        if changes.is_empty() {
++            return;
++        }
++        let size = self.virtual_display_box.size();
++        let mut events: SmallVec<[virtio_input_event; 16]> = SmallVec::new();
++        let mut any_down = self.contacts.get() != 0;
++        for change in changes {
++            events.push(virtio_input_event::multitouch_slot(change.slot));
++            match change.pos {
++                Some((x, y)) => {
++                    let pos = self
++                        .clamp_to_display(self.virtual_display_box.min + Vector2D::new(x * size.width, y * size.height))
++                        .round()
++                        .to_i32();
++                    events.push(virtio_input_event::multitouch_tracking_id(change.slot));
++                    events.push(virtio_input_event::multitouch_absolute_x(pos.x));
++                    events.push(virtio_input_event::multitouch_absolute_y(pos.y));
++                    any_down = self.contact(change.slot, true);
++                }
++                None => {
++                    events.push(virtio_input_event::multitouch_tracking_id(-1));
++                    any_down = self.contact(change.slot, false);
++                }
++            }
++        }
++        events.push(virtio_input_event::touch(any_down));
++        self.display_event_dispatcher
++            .dispatch(window, events.as_slice(), EventDeviceKind::Touchscreen);
++    }
++
++    /// Runs the joystick timer while a finger still moves, stops it after.
++    fn keymap_ticks(&self, window: &GuiWindow) {
++        // SAFETY: the window is alive during the calls; the timer ends with it.
++        unsafe {
++            if self.keymap.moving() {
++                SetTimer(window.handle(), KEYMAP_TICK_TIMER_ID, KEYMAP_TICK_MS, None);
++            } else {
++                KillTimer(window.handle(), KEYMAP_TICK_TIMER_ID);
++            }
++        }
++    }
++
+     /// Keeps a point inside the guest display (one pixel off the far edges).
+     fn clamp_to_display(
+         &self,
+@@ -709,9 +797,28 @@
+                 self.wheel_tick(window);
+                 return ControlFlow::Break(Some(0));
+             }
++            WindowMessage::Other(packet)
++                if packet.msg == WM_TIMER && packet.w_param == KEYMAP_TICK_TIMER_ID =>
++            {
++                let changes = self.keymap.tick();
++                self.keymap_fingers(window, &changes);
++                self.keymap_ticks(window);
++                return ControlFlow::Break(Some(0));
++            }
++            WindowMessage::Other(packet)
++                if packet.msg == WM_TIMER && packet.w_param == KEYMAP_RELOAD_TIMER_ID =>
++            {
++                let changes = self.keymap.reload_if_changed();
++                self.keymap_fingers(window, &changes);
++                self.keymap_ticks(window);
++                return ControlFlow::Break(Some(0));
++            }
+             WindowMessage::WindowActivate { is_activated } if !*is_activated => {
+                 // No finger may stay down while another window has the mouse.
+                 self.cancel_wheel(window);
++                let changes = self.keymap.release_all();
++                self.keymap_fingers(window, &changes);
++                self.keymap_ticks(window);
+                 if let Err(e) = self.adjust_cursor_capture(window) {
+                     error!("Failed to adjust cursor capture on {:?}: {:?}", message, e)
+                 }
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -234,6 +234,16 @@
+         }
+     }
+ 
++    /// NekoPlayer's key mapping: true if it took the key (then it is not sent to Android).
++    pub fn handle_keymap_key(&mut self, window: &GuiWindow, message: &WindowMessage) -> bool {
++        match message {
++            WindowMessage::Key {
++                is_down, l_param, ..
++            } => self.mouse_input.handle_key(window, *is_down, *l_param),
++            _ => false,
++        }
++    }
++
+     fn set_mouse_mode(&mut self, window: &GuiWindow, mouse_mode: MouseMode) {
+         self.mouse_input
+             .handle_change_mouse_mode_request(window, mouse_mode);
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -201,6 +201,10 @@
+         let _trace_event = Self::new_trace_event(packet.msg);
+ 
+         let window_message: WindowMessage = packet.into();
++        // NekoPlayer: keys of the key mapping put fingers down instead of reaching Android.
++        if self.surface.handle_keymap_key(window, &window_message) {
++            return 0;
++        }
+         keyboard_input_manager.handle_window_message(window, &window_message);
+         self.surface
+             .handle_window_message(window, window_message)
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ mod keyboard_input_manager;
++mod keymap;
+ mod math_util;
+ mod mouse_input_manager;
+ pub mod surface;
+diff --git a/gpu_display/src/gpu_display_win/keymap.rs b/gpu_display/src/gpu_display_win/keymap.rs
+new file mode 100644
+--- /dev/null
++++ b/gpu_display/src/gpu_display_win/keymap.rs
+@@ -0,0 +1,515 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Key mapping (NekoPlayer): keys put fingers on the touchscreen, so games made for touch play
++//! with a keyboard. NekoPlayer writes the controls of the preset for the game in front into the
++//! file named by `CROSVM_KEYMAP_FILE`; it is read again whenever it changes. Keys a control uses
++//! go to it and not to Android; all others reach Android as before.
++//!
++//! The file has one control per line (`#` starts a comment), positions as shares of the
++//! display's width and height (0 to 1), keys as Windows scancodes (extended keys 0xe0..):
++//!
++//! ```text
++//! tap <key> <x> <y>                                  finger down while the key is held
++//! stick <up> <down> <left> <right> <x> <y> <rx> <ry> a joystick: the finger goes down in the
++//!                                                    middle and is pulled towards the keys held,
++//!                                                    as far as its radius (shares of the width
++//!                                                    and the height, so it can be round)
++//! padstick <left|right> <x> <y> <rx> <ry> [<turn>]  a gamepad stick on a joystick: the finger
++//!                                                    follows the stick (turned by 90, 180 or
++//!                                                    270 degrees for a display shown turned)
++//! ```
++//!
++//! A key may be `-` (none), or a gamepad button (`pad:A`, `pad:B`, `pad:X`, `pad:Y`, `pad:LB`,
++//! `pad:RB`, `pad:LT`, `pad:RT`, `pad:Back`, `pad:Start`, `pad:LS`, `pad:RS`, `pad:Up`,
++//! `pad:Down`, `pad:Left`, `pad:Right`). While a preset has gamepad controls, the gamepad plays
++//! them; otherwise Android gets it as a gamepad of its own. An empty file (or `off`) means no
++//! key mapping.
++
++use std::collections::HashSet;
++use std::path::PathBuf;
++use std::time::SystemTime;
++
++/// Touch slots the key mapping may use (0 is the mouse's finger, 1 the wheel's).
++const FIRST_SLOT: i32 = 2;
++const LAST_SLOT: i32 = 10;
++/// Share of the remaining way a joystick finger moves per tick; a finger that jumps the whole
++/// way at once looks to some games like a tap rather than a drag.
++const STICK_EASE: f64 = 0.5;
++/// Below this distance (share of the display) a joystick finger has arrived.
++const STICK_ARRIVED: f64 = 0.002;
++/// Gamepad buttons, in the order of their codes (`PAD_CODE + index`).
++pub(crate) const PAD_BUTTONS: [&str; 16] = [
++    "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Back", "Start", "LS", "RS", "Up", "Down", "Left",
++    "Right",
++];
++/// Gamepad buttons take codes above every scancode.
++pub(crate) const PAD_CODE: u32 = 0x10000;
++/// A gamepad stick counts once it is pushed this far (of 1).
++const PAD_DEADZONE: f64 = 0.24;
++
++/// A finger the key mapping puts down (`Some`, a position as shares of the display) or lifts.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub(crate) struct FingerChange {
++    pub slot: i32,
++    pub pos: Option<(f64, f64)>,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++enum Control {
++    Tap {
++        key: u32,
++        x: f64,
++        y: f64,
++    },
++    Stick {
++        /// Up, down, left, right.
++        keys: [Option<u32>; 4],
++        x: f64,
++        y: f64,
++        /// Radius as shares of the width and the height.
++        radius: (f64, f64),
++    },
++    PadStick {
++        /// 0: the left stick, 1: the right one.
++        stick: usize,
++        x: f64,
++        y: f64,
++        radius: (f64, f64),
++        /// The display is shown turned clockwise by this much: the stick turns back with it.
++        turn: u32,
++    },
++}
++
++impl Control {
++    fn uses(&self, key: u32) -> bool {
++        match self {
++            Control::Tap { key: k, .. } => *k == key,
++            Control::Stick { keys, .. } => keys.contains(&Some(key)),
++            Control::PadStick { .. } => false,
++        }
++    }
++
++    fn for_gamepad(&self) -> bool {
++        match self {
++            Control::Tap { key, .. } => *key >= PAD_CODE,
++            Control::Stick { keys, .. } => keys.iter().flatten().any(|k| *k >= PAD_CODE),
++            Control::PadStick { .. } => true,
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++struct Finger {
++    slot: i32,
++    pos: (f64, f64),
++    target: (f64, f64),
++}
++
++pub(crate) struct Keymap {
++    path: Option<PathBuf>,
++    /// Modification time and size of the file as last read.
++    stamp: Option<(SystemTime, u64)>,
++    controls: Vec<Control>,
++    keys_down: HashSet<u32>,
++    /// The finger of each control, if it is down.
++    fingers: Vec<Option<Finger>>,
++    /// Gamepad buttons held (codes) and the sticks (x, y from -1 to 1, y down), as last read.
++    pad_buttons: HashSet<u32>,
++    pad_sticks: [(f64, f64); 2],
++}
++
++impl Keymap {
++    pub fn from_env() -> Self {
++        let mut keymap = Self::new(std::env::var_os("CROSVM_KEYMAP_FILE").map(PathBuf::from));
++        keymap.reload_if_changed();
++        keymap
++    }
++
++    fn new(path: Option<PathBuf>) -> Self {
++        Self {
++            path,
++            stamp: None,
++            controls: Vec::new(),
++            keys_down: HashSet::new(),
++            fingers: Vec::new(),
++            pad_buttons: HashSet::new(),
++            pad_sticks: [(0.0, 0.0); 2],
++        }
++    }
++
++    /// Whether the controls take the gamepad (else Android gets it as a gamepad).
++    pub fn uses_gamepad(&self) -> bool {
++        self.controls.iter().any(Control::for_gamepad)
++    }
++
++    /// The gamepad's state: buttons held (`PAD_CODE + index` into `PAD_BUTTONS`) and the two
++    /// sticks (x, y from -1 to 1, y down). Returns the fingers that changed.
++    pub fn pad(&mut self, buttons: &HashSet<u32>, sticks: [(f64, f64); 2]) -> Vec<FingerChange> {
++        let mut changes = Vec::new();
++        let pressed: Vec<u32> = buttons.difference(&self.pad_buttons).copied().collect();
++        let released: Vec<u32> = self.pad_buttons.difference(buttons).copied().collect();
++        self.pad_buttons = buttons.clone();
++        for code in released {
++            changes.extend(self.key(code, false).unwrap_or_default());
++        }
++        for code in pressed {
++            changes.extend(self.key(code, true).unwrap_or_default());
++        }
++        self.pad_sticks = sticks;
++        for index in 0..self.controls.len() {
++            if matches!(self.controls[index], Control::PadStick { .. }) {
++                self.update(index, &mut changes);
++            }
++        }
++        changes
++    }
++
++    /// Whether key mapping is set up for this crosvm at all (it then checks its file).
++    pub fn has_file(&self) -> bool {
++        self.path.is_some()
++    }
++
++    /// Reads the file again if it changed; lifts the fingers of the old controls.
++    pub fn reload_if_changed(&mut self) -> Vec<FingerChange> {
++        let Some(path) = &self.path else {
++            return Vec::new();
++        };
++        let stamp = std::fs::metadata(path)
++            .ok()
++            .and_then(|m| Some((m.modified().ok()?, m.len())));
++        if stamp == self.stamp {
++            return Vec::new();
++        }
++        self.stamp = stamp;
++        let text = std::fs::read_to_string(path).unwrap_or_default();
++        let lifted = self.release_all();
++        self.set_controls(parse(&text));
++        lifted
++    }
++
++    fn set_controls(&mut self, controls: Vec<Control>) {
++        self.fingers = vec![None; controls.len()];
++        self.controls = controls;
++    }
++
++    /// A key went down or up. `None` if no control uses it (it goes to Android then).
++    pub fn key(&mut self, key: u32, down: bool) -> Option<Vec<FingerChange>> {
++        if !self.controls.iter().any(|c| c.uses(key)) {
++            return None;
++        }
++        let changed = if down {
++            self.keys_down.insert(key)
++        } else {
++            self.keys_down.remove(&key)
++        };
++        let mut changes = Vec::new();
++        if !changed {
++            return Some(changes); // a key repeat
++        }
++        for index in 0..self.controls.len() {
++            if self.controls[index].uses(key) {
++                self.update(index, &mut changes);
++            }
++        }
++        Some(changes)
++    }
++
++    /// Puts down, moves or lifts the finger of one control after its keys changed.
++    fn update(&mut self, index: usize, changes: &mut Vec<FingerChange>) {
++        let target = match &self.controls[index] {
++            Control::Tap { key, x, y } => self.keys_down.contains(key).then_some((*x, *y)),
++            Control::Stick {
++                keys,
++                x,
++                y,
++                radius,
++            } => {
++                let held = |k: Option<u32>| k.is_some_and(|k| self.keys_down.contains(&k));
++                let dx = held(keys[3]) as i32 - held(keys[2]) as i32;
++                let dy = held(keys[1]) as i32 - held(keys[0]) as i32;
++                if dx == 0 && dy == 0 {
++                    // No direction (also two opposite keys): the finger stays down only while
++                    // a key is held.
++                    if keys.iter().any(|k| held(*k)) {
++                        Some((*x, *y))
++                    } else {
++                        None
++                    }
++                } else {
++                    let length = ((dx * dx + dy * dy) as f64).sqrt();
++                    Some((
++                        x + radius.0 * dx as f64 / length,
++                        y + radius.1 * dy as f64 / length,
++                    ))
++                }
++            }
++            Control::PadStick {
++                stick,
++                x,
++                y,
++                radius,
++                turn,
++            } => {
++                let (vx, vy) = self.pad_sticks[*stick];
++                // Up on the stick is up on the display as shown.
++                let (vx, vy) = match turn {
++                    90 => (vy, -vx),
++                    180 => (-vx, -vy),
++                    270 => (-vy, vx),
++                    _ => (vx, vy),
++                };
++                let length = (vx * vx + vy * vy).sqrt();
++                (length > PAD_DEADZONE).then(|| {
++                    let scale = 1.0 / length.max(1.0);
++                    (x + radius.0 * vx * scale, y + radius.1 * vy * scale)
++                })
++            }
++        };
++        match (self.fingers[index], target) {
++            (None, Some(target)) => {
++                let Some(slot) = self.free_slot() else {
++                    return; // all fingers in use
++                };
++                // A joystick finger goes down in its middle and is then pulled.
++                let start = match &self.controls[index] {
++                    Control::Stick { x, y, .. } | Control::PadStick { x, y, .. } => (*x, *y),
++                    Control::Tap { .. } => target,
++                };
++                self.fingers[index] = Some(Finger {
++                    slot,
++                    pos: start,
++                    target,
++                });
++                changes.push(FingerChange {
++                    slot,
++                    pos: Some(start),
++                });
++            }
++            (Some(mut finger), Some(target)) => {
++                finger.target = target;
++                // A gamepad stick is already smooth: its finger follows it right away.
++                if matches!(self.controls[index], Control::PadStick { .. }) && finger.pos != target {
++                    finger.pos = target;
++                    changes.push(FingerChange {
++                        slot: finger.slot,
++                        pos: Some(target),
++                    });
++                }
++                self.fingers[index] = Some(finger);
++            }
++            (Some(finger), None) => {
++                self.fingers[index] = None;
++                changes.push(FingerChange {
++                    slot: finger.slot,
++                    pos: None,
++                });
++            }
++            (None, None) => (),
++        }
++    }
++
++    fn free_slot(&self) -> Option<i32> {
++        (FIRST_SLOT..=LAST_SLOT).find(|slot| !self.fingers.iter().flatten().any(|f| f.slot == *slot))
++    }
++
++    /// Whether a finger still moves towards its target (then [`Keymap::tick`] is due).
++    pub fn moving(&self) -> bool {
++        self.fingers.iter().flatten().any(|f| distance(f.pos, f.target) > STICK_ARRIVED)
++    }
++
++    /// Moves the joystick fingers a step towards their targets.
++    pub fn tick(&mut self) -> Vec<FingerChange> {
++        let mut changes = Vec::new();
++        for finger in self.fingers.iter_mut().flatten() {
++            if distance(finger.pos, finger.target) <= STICK_ARRIVED {
++                continue;
++            }
++            let step = |from: f64, to: f64| from + (to - from) * STICK_EASE;
++            finger.pos = if distance(finger.pos, finger.target) < STICK_ARRIVED * 4.0 {
++                finger.target
++            } else {
++                (step(finger.pos.0, finger.target.0), step(finger.pos.1, finger.target.1))
++            };
++            changes.push(FingerChange {
++                slot: finger.slot,
++                pos: Some(finger.pos),
++            });
++        }
++        changes
++    }
++
++    /// Lifts every finger (the window lost the keyboard, or the controls change).
++    pub fn release_all(&mut self) -> Vec<FingerChange> {
++        self.keys_down.clear();
++        self.pad_buttons.clear();
++        self.pad_sticks = [(0.0, 0.0); 2];
++        self.fingers
++            .iter_mut()
++            .filter_map(Option::take)
++            .map(|f| FingerChange {
++                slot: f.slot,
++                pos: None,
++            })
++            .collect()
++    }
++}
++
++fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
++    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
++}
++
++fn parse(text: &str) -> Vec<Control> {
++    text.lines().filter_map(parse_line).collect()
++}
++
++fn parse_line(line: &str) -> Option<Control> {
++    let line = line.split('#').next()?.trim();
++    let mut words = line.split_whitespace();
++    let kind = words.next()?;
++    let words: Vec<&str> = words.collect();
++    let key = |w: &str| -> Option<Option<u32>> {
++        if w == "-" {
++            return Some(None);
++        }
++        if let Some(button) = w.strip_prefix("pad:") {
++            let index = PAD_BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(button))?;
++            return Some(Some(PAD_CODE + index as u32));
++        }
++        let hex = w.trim_start_matches("0x");
++        u32::from_str_radix(hex, 16).ok().map(Some)
++    };
++    let share = |w: &str| w.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v));
++    match (kind, words.as_slice()) {
++        ("tap", [k, x, y]) => Some(Control::Tap {
++            key: key(k)??,
++            x: share(x)?,
++            y: share(y)?,
++        }),
++        ("stick", [up, down, left, right, x, y, rx, ry]) => Some(Control::Stick {
++            keys: [key(up)?, key(down)?, key(left)?, key(right)?],
++            x: share(x)?,
++            y: share(y)?,
++            radius: (share(rx)?, share(ry)?),
++        }),
++        ("padstick", [side, x, y, rx, ry, rest @ ..]) if rest.len() <= 1 => Some(Control::PadStick {
++            stick: match *side {
++                "left" => 0,
++                "right" => 1,
++                _ => return None,
++            },
++            x: share(x)?,
++            y: share(y)?,
++            radius: (share(rx)?, share(ry)?),
++            turn: match rest.first() {
++                Some(turn) => turn.parse().ok().filter(|t| [0, 90, 180, 270].contains(t))?,
++                None => 0,
++            },
++        }),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const W: u32 = 0x11;
++    const A: u32 = 0x1e;
++    const S: u32 = 0x1f;
++    const D: u32 = 0x20;
++    const Q: u32 = 0x10;
++
++    fn keymap(text: &str) -> Keymap {
++        let mut k = Keymap::new(None);
++        k.set_controls(parse(text));
++        k
++    }
++
++    #[test]
++    fn reads_the_file_format() {
++        let controls = parse("# test\ntap 0x10 0.8 0.7\nstick 0x11 0x1f 0x1e 0x20 0.15 0.75 0.1 0.1\n\
++                              tap 0xe048 0.5 0.5 # arrow up\nnonsense\ntap 0x10 2.0 0.5\noff\n");
++        assert_eq!(controls.len(), 3);
++        assert_eq!(controls[2], Control::Tap { key: 0xe048, x: 0.5, y: 0.5 });
++        assert!(matches!(controls[1], Control::Stick { keys: [Some(0x11), Some(0x1f), Some(0x1e), Some(0x20)], .. }));
++    }
++
++    #[test]
++    fn tap_holds_a_finger_while_the_key_is_down() {
++        let mut k = keymap("tap 0x10 0.8 0.7");
++        assert_eq!(k.key(0x30, true), None, "unmapped keys go to Android");
++        let down = k.key(Q, true).unwrap();
++        assert_eq!(down, vec![FingerChange { slot: 2, pos: Some((0.8, 0.7)) }]);
++        assert_eq!(k.key(Q, true).unwrap(), vec![], "repeats change nothing");
++        assert_eq!(k.key(Q, false).unwrap(), vec![FingerChange { slot: 2, pos: None }]);
++    }
++
++    #[test]
++    fn stick_goes_down_in_the_middle_and_is_pulled() {
++        let mut k = keymap("stick 0x11 0x1f 0x1e 0x20 0.2 0.7 0.1 0.1");
++        assert_eq!(k.key(D, true).unwrap(), vec![FingerChange { slot: 2, pos: Some((0.2, 0.7)) }]);
++        assert!(k.moving());
++        let mut last = (0.2, 0.7);
++        for _ in 0..20 {
++            for change in k.tick() {
++                last = change.pos.unwrap();
++            }
++        }
++        assert!(!k.moving());
++        assert!((last.0 - 0.3).abs() < 1e-9 && (last.1 - 0.7).abs() < 1e-9);
++        // Diagonal: the same distance from the middle.
++        assert_eq!(k.key(W, true).unwrap(), vec![]);
++        while k.moving() {
++            k.tick();
++        }
++        let finger = k.fingers[0].unwrap();
++        assert!((distance(finger.pos, (0.2, 0.7)) - 0.1).abs() < 1e-9);
++        k.key(D, false);
++        k.key(W, false).unwrap();
++        assert!(k.fingers[0].is_none(), "no key held: lifted");
++        let _ = (A, S);
++    }
++
++    #[test]
++    fn gamepad_buttons_and_sticks() {
++        let mut k = keymap("tap pad:A 0.8 0.7\npadstick left 0.2 0.7 0.1 0.2\ntap 0x10 0.5 0.5");
++        assert!(k.uses_gamepad());
++        assert!(!keymap("tap 0x10 0.5 0.5").uses_gamepad());
++        let a = HashSet::from([PAD_CODE]);
++        let down = k.pad(&a, [(0.0, 0.0); 2]);
++        assert_eq!(down, vec![FingerChange { slot: 2, pos: Some((0.8, 0.7)) }]);
++        // Inside the dead zone: nothing; pushed right: down in the middle, then follows.
++        assert!(k.pad(&a, [(0.1, 0.0), (0.0, 0.0)]).is_empty());
++        let pushed = k.pad(&a, [(1.0, 0.0), (0.0, 0.0)]);
++        assert_eq!(pushed, vec![FingerChange { slot: 3, pos: Some((0.2, 0.7)) }]);
++        let follows = k.pad(&a, [(0.0, -1.0), (0.0, 0.0)]);
++        let (x, y) = follows[0].pos.unwrap();
++        assert!(follows.len() == 1 && follows[0].slot == 3 && (x - 0.2).abs() < 1e-9 && (y - 0.5).abs() < 1e-9);
++        let up = k.pad(&HashSet::new(), [(0.0, 0.0); 2]);
++        assert_eq!(up.len(), 2);
++        assert!(up.iter().all(|c| c.pos.is_none()));
++        assert_eq!(parse("tap pad:rb 0.1 0.1")[0], Control::Tap { key: PAD_CODE + 5, x: 0.1, y: 0.1 });
++        // Shown turned by 270 degrees: up on the stick moves the finger right on the display.
++        let mut turned = keymap("padstick left 0.5 0.5 0.1 0.1 270");
++        turned.pad(&HashSet::new(), [(0.0, -1.0), (0.0, 0.0)]);
++        let moved = turned.pad(&HashSet::new(), [(0.0, -1.0), (0.0, 0.0)]);
++        let _ = moved;
++        let finger = turned.fingers[0].unwrap();
++        assert!((finger.target.0 - 0.6).abs() < 1e-9 && (finger.target.1 - 0.5).abs() < 1e-9);
++    }
++
++    #[test]
++    fn controls_get_their_own_fingers_and_let_go_together() {
++        let mut k = keymap("tap 0x10 0.8 0.7\nstick 0x11 0x1f 0x1e 0x20 0.2 0.7 0.1 0.1");
++        k.key(Q, true);
++        k.key(W, true);
++        let slots: Vec<i32> = k.fingers.iter().flatten().map(|f| f.slot).collect();
++        assert_eq!(slots, vec![2, 3]);
++        let lifted = k.release_all();
++        assert_eq!(lifted.len(), 2);
++        assert!(lifted.iter().all(|c| c.pos.is_none()));
++        assert!(k.key(Q, false).unwrap().is_empty(), "already lifted");
++    }
++}

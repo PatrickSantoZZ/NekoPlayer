@@ -3,6 +3,7 @@
 ; library from it, so building needs no file from the Android Emulator.
 LIBRARY libgfxstream_backend.dll
 EXPORTS
+  gfxstream_backend_set_display_rotation
   gfxstream_backend_set_screen_background
   gfxstream_backend_set_screen_mask
   gfxstream_backend_setup_window

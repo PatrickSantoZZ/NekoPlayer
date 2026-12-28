@@ -1,0 +1,377 @@
+Input mirroring to other instances (NekoPlayer).
+
+While NekoPlayer's sync is on, it writes the other instances' display windows
+(one handle per line) into the file named by CROSVM_MIRROR_FILE (checked every
+250 ms; empty means off). This window then passes every key, mouse button,
+mouse move and wheel turn on to them, the positions scaled from its size to
+theirs (the wheel's screen positions through both windows), so a tap lands on
+the same spot of every Android; e.g. to reroll in several accounts at once.
+The gamepad's state goes along in a message of its own (WM_APP + 0x4e4b, all
+of it in the two parameters) on changes and every 100 ms; a window that gets
+it plays it instead of reading a gamepad itself (for 200 ms after the last).
+Each receiving instance handles the input as its own, its key mapping too,
+and never passes it on.
+
+diff --git a/gpu_display/src/gpu_display_win/mouse_input_manager.rs b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+--- a/gpu_display/src/gpu_display_win/mouse_input_manager.rs
++++ b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
+@@ -84,6 +84,9 @@
+ use super::gamepad::Gamepads;
+ use super::gamepad::Pad;
+ use super::keymap::FingerChange;
++use super::mirror::Mirror;
++use super::mirror::WM_MIRRORED_PAD;
++use super::window::MessagePacket;
+ use super::keymap::Keymap;
+ use crate::EventDeviceKind;
+ 
+@@ -117,6 +120,8 @@
+ // The gamepad (NekoPlayer, see `gamepad`) is read on its own timer.
+ const GAMEPAD_TIMER_ID: usize = 0x4e4e;
+ const GAMEPAD_TICK_MS: u32 = 8;
++/// A mirrored gamepad state counts this long (the sender repeats it at half the time).
++const MIRRORED_PAD_TIMEOUT: Duration = Duration::from_millis(200);
+ 
+ /// Linux KEY_BACK: Android's Back, sent for the right and the back mouse button.
+ const KEY_BACK: u16 = 158;
+@@ -165,6 +170,12 @@
+     pad_sent: Pad,
+     /// The gamepad plays the key mapping's controls (not Android's gamepad) right now.
+     pad_on_controls: bool,
++    /// Input mirroring to the other instances (`mirror`).
++    mirror: Mirror,
++    /// A gamepad state another instance mirrored here, and when.
++    mirrored_pad: Option<(Pad, Instant)>,
++    /// The gamepad state last mirrored to the others, and when.
++    pad_forwarded: Option<(Pad, Instant)>,
+ }
+ 
+ impl MouseInputManager {
+@@ -193,6 +204,9 @@
+             gamepads: std::env::var_os("CROSVM_GAMEPAD").map(|_| Gamepads::new()),
+             pad_sent: Pad::default(),
+             pad_on_controls: false,
++            mirror: Mirror::from_env(),
++            mirrored_pad: None,
++            pad_forwarded: None,
+         };
+         if manager.gamepads.is_some() {
+             // SAFETY: the window is alive; the timer ends with it.
+@@ -778,10 +792,23 @@
+     fn gamepad_tick(&mut self, window: &GuiWindow) {
+         // SAFETY: plain calls on our own, living window.
+         let in_front = unsafe { GetForegroundWindow() == GetAncestor(window.handle(), GA_ROOT) };
+-        let pad = match (&mut self.gamepads, in_front) {
+-            (Some(gamepads), true) => gamepads.read().unwrap_or_default(),
++        let mirrored = self.mirrored_pad.filter(|(_, at)| at.elapsed() < MIRRORED_PAD_TIMEOUT);
++        let pad = match (mirrored, &mut self.gamepads, in_front) {
++            // Another instance plays this one (input mirroring).
++            (Some((pad, _)), _, _) => pad,
++            (None, Some(gamepads), true) => gamepads.read().unwrap_or_default(),
+             _ => Pad::default(),
+         };
++        // Mirrored on: the others get the gamepad too (on changes, and now and then).
++        if in_front && mirrored.is_none() && self.mirror.is_on() {
++            let due = self
++                .pad_forwarded
++                .is_none_or(|(sent, at)| sent != pad || at.elapsed() > MIRRORED_PAD_TIMEOUT / 2);
++            if due {
++                self.mirror.forward_pad(&pad);
++                self.pad_forwarded = Some((pad, Instant::now()));
++            }
++        }
+         if self.keymap.uses_gamepad() {
+             if !self.pad_on_controls {
+                 self.send_pad(window, Pad::default());
+@@ -800,6 +827,14 @@
+         }
+     }
+ 
++    /// Input mirroring: passes an input message of this window on to the other instances.
++    pub fn mirror_input(&self, window: &GuiWindow, packet: &MessagePacket) {
++        if self.mirror.is_on() {
++            // SAFETY: our own, living window.
++            self.mirror.forward(unsafe { window.handle() }, packet);
++        }
++    }
++
+     /// Tells Android's gamepad what changed since it was last told.
+     fn send_pad(&mut self, window: &GuiWindow, pad: Pad) {
+         let events = pad.events_since(&self.pad_sent);
+@@ -871,9 +906,14 @@
+                 self.gamepad_tick(window);
+                 return ControlFlow::Break(Some(0));
+             }
++            WindowMessage::Other(packet) if packet.msg == WM_MIRRORED_PAD => {
++                self.mirrored_pad = Some((Pad::from_params(packet.w_param, packet.l_param), Instant::now()));
++                return ControlFlow::Break(Some(0));
++            }
+             WindowMessage::Other(packet)
+                 if packet.msg == WM_TIMER && packet.w_param == KEYMAP_RELOAD_TIMER_ID =>
+             {
++                self.mirror.reload_if_changed();
+                 let changes = self.keymap.reload_if_changed();
+                 self.keymap_fingers(window, &changes);
+                 self.keymap_ticks(window);
+diff --git a/gpu_display/src/gpu_display_win/gamepad.rs b/gpu_display/src/gpu_display_win/gamepad.rs
+--- a/gpu_display/src/gpu_display_win/gamepad.rs
++++ b/gpu_display/src/gpu_display_win/gamepad.rs
+@@ -115,6 +115,30 @@
+ }
+ 
+ impl Pad {
++    /// The state packed into a window message's parameters (input mirroring, `mirror`).
++    pub fn to_params(&self) -> (usize, isize) {
++        let w = u64::from(self.buttons)
++            | u64::from(self.left_trigger) << 16
++            | u64::from(self.right_trigger) << 24
++            | u64::from(self.lx as u16) << 32
++            | u64::from(self.ly as u16) << 48;
++        let l = u64::from(self.rx as u16) | u64::from(self.ry as u16) << 16;
++        (w as usize, l as isize)
++    }
++
++    pub fn from_params(w_param: usize, l_param: isize) -> Self {
++        let (w, l) = (w_param as u64, l_param as u64);
++        Self {
++            buttons: w as u16,
++            left_trigger: (w >> 16) as u8,
++            right_trigger: (w >> 24) as u8,
++            lx: (w >> 32) as u16 as i16,
++            ly: (w >> 48) as u16 as i16,
++            rx: l as u16 as i16,
++            ry: (l >> 16) as u16 as i16,
++        }
++    }
++
+     /// The buttons held, as key mapping codes (`PAD_CODE + index`).
+     pub fn codes(&self) -> HashSet<u32> {
+         let mut codes: HashSet<u32> = XINPUT_BUTTONS
+@@ -211,5 +235,7 @@
+         assert!(events.contains(&virtio_input_event::absolute(ABS_HAT0X, 1)));
+         assert!(events.contains(&virtio_input_event::absolute(ABS_Y, -32768)));
+         assert!(pad.events_since(&pad).is_empty());
++        let (w, l) = pad.to_params();
++        assert_eq!(Pad::from_params(w, l), pad, "survives a window message");
+     }
+ }
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -5,6 +5,7 @@
+ mod gamepad;
+ mod keyboard_input_manager;
+ mod keymap;
++mod mirror;
+ mod math_util;
+ mod mouse_input_manager;
+ pub mod surface;
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -200,6 +200,8 @@
+ 
+         let _trace_event = Self::new_trace_event(packet.msg);
+ 
++        // NekoPlayer: input mirroring passes taps, keys and the wheel on to the other instances.
++        self.surface.mirror_input(window, packet);
+         let window_message: WindowMessage = packet.into();
+         // NekoPlayer: keys of the key mapping put fingers down instead of reaching Android.
+         if self.surface.handle_keymap_key(window, &window_message) {
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -43,6 +43,7 @@
+ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayManager;
+ use super::window::BasicWindow;
+ use super::window::GuiWindow;
++use super::window::MessagePacket;
+ use super::window_manager::NoopWindowManager as WindowManager;
+ use super::window_message_processor::GeneralMessage;
+ use super::window_message_processor::SurfaceResources;
+@@ -258,6 +259,11 @@
+         }
+     }
+ 
++    /// NekoPlayer's input mirroring: passes input on to the other instances.
++    pub fn mirror_input(&self, window: &GuiWindow, packet: &MessagePacket) {
++        self.mouse_input.mirror_input(window, packet);
++    }
++
+     /// NekoPlayer's key mapping: true if it took the key (then it is not sent to Android).
+     pub fn handle_keymap_key(&mut self, window: &GuiWindow, message: &WindowMessage) -> bool {
+         match message {
+diff --git a/gpu_display/src/gpu_display_win/mirror.rs b/gpu_display/src/gpu_display_win/mirror.rs
+new file mode 100644
+--- /dev/null
++++ b/gpu_display/src/gpu_display_win/mirror.rs
+@@ -0,0 +1,169 @@
++// Copyright 2026 NekoPlayer
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! Input mirroring (NekoPlayer): what is done in this instance's window (taps, swipes, keys, the
++//! wheel, the gamepad) also goes to the windows of the other instances, scaled to their size,
++//! e.g. to reroll in several accounts at once. NekoPlayer writes the other instances' display
++//! windows (one handle per line) into the file named by `CROSVM_MIRROR_FILE` while sync is on;
++//! an empty file means off. Each receiving instance handles the input as its own (its own key
++//! mapping too); it never passes it on.
++
++use std::path::PathBuf;
++use std::time::SystemTime;
++
++use winapi::shared::minwindef::LPARAM;
++use winapi::shared::minwindef::UINT;
++use winapi::shared::windef::HWND;
++use winapi::shared::windef::POINT;
++use winapi::shared::windef::RECT;
++use winapi::um::winuser::*;
++
++use super::gamepad::Pad;
++use super::window::MessagePacket;
++
++/// A mirrored gamepad state (the receiving window reads no gamepad of its own then).
++pub(crate) const WM_MIRRORED_PAD: UINT = WM_APP + 0x4e4b;
++
++pub(crate) struct Mirror {
++    path: Option<PathBuf>,
++    stamp: Option<(SystemTime, u64)>,
++    targets: Vec<HWND>,
++}
++
++impl Mirror {
++    pub fn from_env() -> Self {
++        let mut mirror = Self {
++            path: std::env::var_os("CROSVM_MIRROR_FILE").map(PathBuf::from),
++            stamp: None,
++            targets: Vec::new(),
++        };
++        mirror.reload_if_changed();
++        mirror
++    }
++
++    /// Reads the file again if it changed.
++    pub fn reload_if_changed(&mut self) {
++        let Some(path) = &self.path else { return };
++        let stamp = std::fs::metadata(path)
++            .ok()
++            .and_then(|m| Some((m.modified().ok()?, m.len())));
++        if stamp == self.stamp {
++            return;
++        }
++        self.stamp = stamp;
++        let text = std::fs::read_to_string(path).unwrap_or_default();
++        self.targets = parse(&text);
++    }
++
++    pub fn is_on(&self) -> bool {
++        !self.targets.is_empty()
++    }
++
++    /// Passes an input message of `window` on to the other windows.
++    pub fn forward(&self, window: HWND, packet: &MessagePacket) {
++        if self.targets.is_empty() {
++            return;
++        }
++        let kind = match packet.msg {
++            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => Kind::Plain,
++            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
++            | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_MOUSEMOVE => Kind::ClientPoint,
++            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Kind::ScreenPoint,
++            _ => return,
++        };
++        let from = client_size(window);
++        for &target in &self.targets {
++            if target == window {
++                continue;
++            }
++            let l_param = match kind {
++                Kind::Plain => packet.l_param,
++                Kind::ClientPoint => {
++                    let (x, y) = point(packet.l_param);
++                    let (x, y) = scale((x, y), from, client_size(target));
++                    make_point(x, y)
++                }
++                Kind::ScreenPoint => {
++                    // Screen → this window → scaled → the other window → screen.
++                    let mut p = POINT { x: point(packet.l_param).0, y: point(packet.l_param).1 };
++                    // SAFETY: plain calls with a valid point; a gone window just fails.
++                    unsafe { ScreenToClient(window, &mut p) };
++                    let (x, y) = scale((p.x, p.y), from, client_size(target));
++                    let mut q = POINT { x, y };
++                    unsafe { ClientToScreen(target, &mut q) };
++                    make_point(q.x, q.y)
++                }
++            };
++            // SAFETY: posting carries no pointers; a gone window just fails.
++            unsafe { PostMessageW(target, packet.msg, packet.w_param, l_param) };
++        }
++    }
++
++    /// Passes the gamepad's state on to the other windows.
++    pub fn forward_pad(&self, pad: &Pad) {
++        let (w_param, l_param) = pad.to_params();
++        for &target in &self.targets {
++            // SAFETY: as above.
++            unsafe { PostMessageW(target, WM_MIRRORED_PAD, w_param, l_param) };
++        }
++    }
++}
++
++enum Kind {
++    Plain,
++    ClientPoint,
++    ScreenPoint,
++}
++
++fn parse(text: &str) -> Vec<HWND> {
++    text.lines()
++        .filter_map(|line| {
++            let line = line.trim();
++            let value = match line.strip_prefix("0x") {
++                Some(hex) => usize::from_str_radix(hex, 16).ok(),
++                None => line.parse().ok(),
++            }?;
++            (value != 0).then_some(value as HWND)
++        })
++        .collect()
++}
++
++fn client_size(window: HWND) -> (i32, i32) {
++    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
++    // SAFETY: GetClientRect writes into the rect; a gone window just fails.
++    unsafe { GetClientRect(window, &mut rect) };
++    ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1))
++}
++
++fn scale((x, y): (i32, i32), from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
++    (
++        (i64::from(x) * i64::from(to.0) / i64::from(from.0)) as i32,
++        (i64::from(y) * i64::from(to.1) / i64::from(from.1)) as i32,
++    )
++}
++
++fn point(l_param: LPARAM) -> (i32, i32) {
++    (
++        (l_param & 0xffff) as u16 as i16 as i32,
++        ((l_param >> 16) & 0xffff) as u16 as i16 as i32,
++    )
++}
++
++fn make_point(x: i32, y: i32) -> LPARAM {
++    ((x as u16 as u32) | ((y as u16 as u32) << 16)) as LPARAM
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reads_targets_and_scales() {
++        let targets = parse("0x1a2b\n42\n\n0\nnonsense\n");
++        assert_eq!(targets, vec![0x1a2b as HWND, 42 as HWND]);
++        assert_eq!(scale((640, 360), (1280, 720), (640, 360)), (320, 180));
++        let l = make_point(-5, 700);
++        assert_eq!(point(l), (-5, 700));
++    }
++}

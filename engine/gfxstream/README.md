@@ -34,6 +34,7 @@ Needs Git, Python 3, LLVM (clang-cl), Ninja and Visual Studio 2022 with
 | Patch | Fixes |
 |---|---|
 | `0001-export-is-not-cross-process-sharing` | The DirectX renderer at full speed again (14-4 in Azur Lane: 49.4 → 55.1 fps). Since upstream 8271ce4 an exported ColorBuffer counted as shared with another process, and gfxstream exports every blob ColorBuffer when it creates it; where OpenGL and Vulkan share no memory (Mesa's OpenGL on Direct3D 12) every GL use then copied the Vulkan contents back through the CPU, one host thread at 30-40 % |
+| `0002-display-rotation` | An export to turn the shown picture (`gfxstream_backend_set_display_rotation`), kept across later window setups: crosvm shows Android turned to portrait upright in a portrait window, sharp (crosvm patch 0023) |
 
 ## Updating gfxstream
 

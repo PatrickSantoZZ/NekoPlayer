@@ -220,6 +220,8 @@ pub struct EngineHost {
     stats: Option<StatsRun>,
     /// Watching the app in front, only while the Discord status is on.
     foreground: Option<ForegroundRun>,
+    /// Android's event stream was handed out for this engine (see `android_events`).
+    events_taken: bool,
 }
 
 /// A running foreground watch: one look every 15 s on its own thread.
@@ -279,6 +281,7 @@ impl EngineHost {
             adb_access_error: None,
             stats: None,
             foreground: None,
+            events_taken: false,
         };
         if owner.is_none() {
             host.launch_now(None);
@@ -308,6 +311,7 @@ impl EngineHost {
                     engine.when_exited(move || ctx.request_repaint());
                 }
                 self.engine = Some(engine);
+                self.events_taken = false;
                 self.apply_adb_access();
                 EngineState::Booting
             }
@@ -437,6 +441,25 @@ impl EngineHost {
             }
         });
         self.foreground = Some(run);
+    }
+
+    /// Once per started Android, when it runs: crosvm's key mapping file and
+    /// what Android reports as it happens (app in front, text fields, vibrations).
+    pub fn android_events(&mut self) -> Option<(PathBuf, std::sync::mpsc::Receiver<neko_engine::vm::AndroidEvent>)> {
+        if self.events_taken || !self.is_running() {
+            return None;
+        }
+        let Some(Backend::Vm(vm)) = self.engine.as_ref() else { return None };
+        let events = vm.android_events()?;
+        self.events_taken = true;
+        Some((vm.keymap_path(), events))
+    }
+
+    /// Shows Android's picture turned clockwise by `degrees` in the window (own engine).
+    pub fn set_display_rotation(&self, degrees: u32) {
+        if let Some(Backend::Vm(vm)) = self.engine.as_ref() {
+            let _ = vm.set_display_rotation(degrees);
+        }
     }
 
     /// The app in front, once known (only while watching).
@@ -781,9 +804,8 @@ fn perform_adbd(action: &Action, link: &AdbdLink) -> Result<String, Option<Strin
         Action::PasteFromWindows => link.with(|a| a.shell("input keyevent KEYCODE_PASTE")).map(|_| String::new()).map_err(fail),
         Action::Rotate => link
             .with(|a| {
-                let (command, portrait) = rotate_command(&a.shell("wm size")?)
-                    .ok_or_else(|| io::Error::other("Android did not report its screen size"))?;
-                a.shell(&command)?;
+                let portrait = rotation_after(&a.shell("settings get system user_rotation")?);
+                a.shell(&rotate_command(portrait))?;
                 Ok(if portrait { "portrait" } else { "landscape" }.to_string())
             })
             .map_err(fail),
@@ -794,15 +816,23 @@ fn perform_adbd(action: &Action, link: &AdbdLink) -> Result<String, Option<Strin
 /// The `wm` command that turns the screen, from the answer of `wm size`, and
 /// whether the screen is portrait afterwards. Android then draws itself upright
 /// in the middle of the unchanged landscape picture, with bars at the sides.
-fn rotate_command(wm_size: &str) -> Option<(String, bool)> {
-    if wm_size.contains("Override size:") {
-        return Some(("wm size reset".into(), false));
-    }
-    let size = wm_size.lines().find_map(|l| l.trim().strip_prefix("Physical size:"))?;
-    let (width, height) = size.trim().split_once('x')?;
-    let (width, height): (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
-    Some((format!("wm size {height}x{width}"), width > height))
+/// Whether the rotate button turns Android to portrait (from its user_rotation now).
+fn rotation_after(user_rotation: &str) -> bool {
+    !matches!(user_rotation.trim(), "1" | "3")
 }
+
+/// Turns Android itself (it then draws its picture sideways into the landscape
+/// display, which the window shows turned upright, see `EngineHost::set_display_rotation`).
+/// Also undoes an older screen size change from the rotate button.
+fn rotate_command(portrait: bool) -> String {
+    let rotation = if portrait { ANDROID_PORTRAIT } else { 0 };
+    format!("wm size reset; settings put system accelerometer_rotation 0; settings put system user_rotation {rotation}")
+}
+
+/// Android's rotation for portrait; the window shows it turned by [`PORTRAIT_TURN`].
+const ANDROID_PORTRAIT: u32 = 1;
+/// How far the window turns Android's picture in portrait (clockwise degrees).
+pub const PORTRAIT_TURN: u32 = 270;
 
 fn pick_apks() -> Result<Vec<PathBuf>, Option<String>> {
     rfd::FileDialog::new().add_filter("Android app", &["apk", "apkm", "xapk", "apks"]).pick_files().ok_or(None)
@@ -834,15 +864,14 @@ fn install_or_push(
 
 #[cfg(test)]
 mod tests {
-    use super::rotate_command;
+    use super::{rotate_command, rotation_after};
 
     #[test]
-    fn rotation_swaps_and_resets() {
-        let landscape = "Physical size: 1280x720\n";
-        assert_eq!(rotate_command(landscape), Some(("wm size 720x1280".into(), true)));
-        let portrait = "Physical size: 1280x720\nOverride size: 720x1280\n";
-        assert_eq!(rotate_command(portrait), Some(("wm size reset".into(), false)));
-        assert_eq!(rotate_command("error"), None);
+    fn rotation_turns_android_both_ways() {
+        assert!(rotation_after("0\n"));
+        assert!(!rotation_after("1"));
+        assert!(rotate_command(true).ends_with("user_rotation 1"));
+        assert!(rotate_command(false).starts_with("wm size reset") && rotate_command(false).ends_with("user_rotation 0"));
     }
 }
 

@@ -15,6 +15,7 @@ pub mod adb;
 pub mod bluestacks;
 pub mod config;
 pub mod console;
+pub mod keymap;
 pub mod launcher;
 pub mod process;
 pub mod setup;

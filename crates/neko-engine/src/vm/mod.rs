@@ -15,6 +15,7 @@ mod agent;
 mod bootconfig;
 mod boost;
 pub mod disks;
+mod events;
 mod foreground;
 mod modem;
 pub mod nyandisk;
@@ -41,6 +42,7 @@ pub(crate) use adbd::safe_path as safe_shell_path;
 pub use agent::Agent;
 pub use boost::unthrottle_self;
 use modem::Modem;
+pub use events::AndroidEvent;
 pub use foreground::{Foreground, ForegroundWatcher};
 pub use stats::{GuestStats, StatsSampler};
 
@@ -63,7 +65,8 @@ const BOOT_FINISHED: &str = "SurfaceFlinger: Boot is finished";
 
 /// Portrait-only apps are shown upright in the middle of the landscape screen
 /// (with bars at the sides) instead of turning the whole screen. Needs no root.
-const KEEP_LANDSCAPE: &str = "wm set-ignore-orientation-request true";
+const KEEP_LANDSCAPE: &str = "wm set-ignore-orientation-request true; settings put system accelerometer_rotation 0; \
+    settings put system user_rotation 0; wm size reset";
 
 /// Connects Android to its Wi-Fi. crosvm (`--wifi`) plays the open access
 /// point "AndroidWifi" of Google's emulator for the image's simulated Wi-Fi
@@ -393,6 +396,20 @@ impl Vm {
         command.envs(readahead::recording_env(&trace)).env("CROSVM_DISK_CONTROL", &control);
         // Emulator-wide mute: while this file exists crosvm plays silence (patch 0018).
         command.env("CROSVM_AUDIO_MUTE_FILE", dir.join(AUDIO_MUTE_FILE));
+        // Key mapping: crosvm reads the controls of the game in front from this file
+        // (crosvm patch 0021); none until the player sets them.
+        let _ = fs::write(dir.join(KEYMAP_FILE), b"");
+        command.env("CROSVM_KEYMAP_FILE", dir.join(KEYMAP_FILE));
+        // A gamepad for Android, fed from Xbox-style controllers (crosvm patch 0022).
+        command.env("CROSVM_GAMEPAD", "1");
+        // Input mirroring to other instances (crosvm patch 0024): off at the start; this
+        // instance's display window is noted again once the player has it.
+        let _ = fs::write(dir.join(MIRROR_FILE), b"");
+        let _ = fs::remove_file(dir.join(DISPLAY_WINDOW_FILE));
+        command.env("CROSVM_MIRROR_FILE", dir.join(MIRROR_FILE));
+        // How the picture is turned in the window (crosvm patch 0023): landscape at the start.
+        let _ = fs::write(dir.join(DISPLAY_ROTATION_FILE), b"0");
+        command.env("CROSVM_DISPLAY_ROTATION_FILE", dir.join(DISPLAY_ROTATION_FILE));
         if directx.is_some() {
             // Mesa's Gallium driver: OpenGL on Direct3D 12.
             command.env("GALLIUM_DRIVER", "d3d12");
@@ -539,6 +556,24 @@ impl Vm {
         }
     }
 
+    /// Sets the key mapping crosvm uses (see `crate::keymap::to_crosvm`); empty
+    /// for none. Written only when it changed, and whole: crosvm reads the file
+    /// whenever it changes.
+    pub fn set_keymap(&self, controls: &str) -> io::Result<()> {
+        write_keymap(&self.keymap_path(), controls)
+    }
+
+    /// Shows the picture turned clockwise by `degrees` (0, 90, 180, 270) in the
+    /// window: Android turned to portrait fills a portrait window sharply.
+    pub fn set_display_rotation(&self, degrees: u32) -> io::Result<()> {
+        fs::write(self.dir.join(DISPLAY_ROTATION_FILE), degrees.to_string())
+    }
+
+    /// The file crosvm reads the key mapping from (see [`write_keymap`]).
+    pub fn keymap_path(&self) -> PathBuf {
+        self.dir.join(KEYMAP_FILE)
+    }
+
     /// Whether the emulator-wide mute is on.
     pub fn audio_muted(&self) -> bool {
         self.dir.join(AUDIO_MUTE_FILE).exists()
@@ -598,10 +633,10 @@ impl Vm {
                     text.push_str(&format!("clock format failed: {e}\n"));
                 }
             }
-            // Apps that insist on portrait would turn the whole screen, and the
-            // window shows them on their side (the picture cannot be turned on
-            // the Windows side yet). Instead Android shows them upright in the
-            // middle of the landscape screen, like on tablets.
+            // Apps that insist on portrait would turn the whole screen; instead
+            // Android shows them upright in the middle of the landscape screen,
+            // like on tablets. Android starts in landscape, as the window does
+            // (the rotate button turns both, see `set_display_rotation`).
             if let Err(e) = setup_shell(&link, KEEP_LANDSCAPE) {
                 text.push_str(&format!("keeping landscape failed: {e}\n"));
             }
@@ -677,6 +712,13 @@ impl Vm {
     /// of its own. `None` without the private adbd line.
     pub fn foreground_watcher(&self) -> Option<ForegroundWatcher> {
         self.adbd.as_ref().map(|link| ForegroundWatcher::new(link.another()))
+    }
+
+    /// What happens in Android as it happens (app in front, text fields,
+    /// vibrations; see `events`), on a connection of its own. `None` without
+    /// the private adbd line.
+    pub fn android_events(&self) -> Option<std::sync::mpsc::Receiver<AndroidEvent>> {
+        self.adbd.as_ref().map(|link| events::watch(link))
     }
 
     /// A sampler for the performance panel, on a connection of its own (so it
@@ -767,6 +809,36 @@ impl Vm {
 
 /// Marker file in the instance's `vm` folder: crosvm plays silence while it exists.
 const AUDIO_MUTE_FILE: &str = "audio-muted";
+/// The key mapping crosvm uses, in the instance's `vm` folder (crosvm patch 0021).
+const KEYMAP_FILE: &str = "keymap.txt";
+/// How far crosvm shows the picture turned, in degrees (crosvm patch 0023).
+const DISPLAY_ROTATION_FILE: &str = "display-rotation";
+/// The other instances' display windows crosvm passes input on to (crosvm patch 0024).
+const MIRROR_FILE: &str = "mirror";
+/// This instance's display window, for the others' input mirroring.
+const DISPLAY_WINDOW_FILE: &str = "display-window";
+
+/// The file in which instance `instance_id` notes its display window (while it runs).
+pub fn display_window_file(layout: &Layout, instance_id: &str) -> PathBuf {
+    layout.instance(instance_id).join("vm").join(DISPLAY_WINDOW_FILE)
+}
+
+/// The file in which instance `instance_id` lists the windows it mirrors its input to.
+pub fn mirror_file(layout: &Layout, instance_id: &str) -> PathBuf {
+    layout.instance(instance_id).join("vm").join(MIRROR_FILE)
+}
+
+/// Writes the key mapping crosvm reads (`crate::keymap::to_crosvm`, empty for
+/// none) to `path`: only when it changed, and whole, since crosvm reads the
+/// file again whenever it changes.
+pub fn write_keymap(path: &Path, controls: &str) -> io::Result<()> {
+    if fs::read_to_string(path).is_ok_and(|old| old == controls) {
+        return Ok(());
+    }
+    let part = path.with_extension("part");
+    fs::write(&part, controls)?;
+    fs::rename(part, path)
+}
 
 impl Drop for Vm {
     /// crosvm never outlives its Vm: a shut-down Android gets [`SHUTDOWN_WAIT`]
@@ -811,6 +883,27 @@ pub fn host_memory_mb() -> Option<u64> {
 #[cfg(not(windows))]
 pub fn host_memory_mb() -> Option<u64> {
     None
+}
+
+/// A picture of Android's screen (for the key mapping editor), as RGBA rows:
+/// width, height and pixels. Takes a moment; call from a background thread.
+pub fn screenshot_rgba(link: &AdbdLink) -> io::Result<(u32, u32, Vec<u8>)> {
+    use std::io::Read;
+    let mut adbd = link.connect_new()?;
+    let mut bytes = Vec::new();
+    adbd.open_reader("exec:screencap -p")?.read_to_end(&mut bytes)?;
+    let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(io::Error::other)?;
+    let mut pixels = vec![0; reader.output_buffer_size().ok_or_else(|| io::Error::other("picture too large"))?];
+    let info = reader.next_frame(&mut pixels).map_err(io::Error::other)?;
+    pixels.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::Rgb => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        other => return Err(io::Error::other(format!("unexpected picture format {other:?}"))),
+    };
+    Ok((info.width, info.height, rgba))
 }
 
 /// Follows Android's event log for app starts and hands them to the app
