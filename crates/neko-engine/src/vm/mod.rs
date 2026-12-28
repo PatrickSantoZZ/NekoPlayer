@@ -140,6 +140,11 @@ pub fn crosvm_exe(layout: &Layout) -> PathBuf {
     layout.engine().join("crosvm").join("crosvm.exe")
 }
 
+/// NekoPlayer's own build of gfxstream (the Android graphics bridge), shipped
+/// next to crosvm.exe, where Windows finds it before the Android Emulator's
+/// copy in the setup assistant's download (engine/gfxstream/build.ps1).
+const GFXSTREAM: &str = "libgfxstream_backend.dll";
+
 /// Mesa's OpenGL on Direct3D 12 (GLOn12) for the DirectX renderer: the
 /// files NekoPlayer ships in `engine\directx\` (MIT, see the license there).
 const DIRECTX_FILES: [&str; 2] = ["opengl32.dll", "libgallium_wgl.dll"];
@@ -163,7 +168,12 @@ fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
         (Ok(x), Ok(y)) => x.len() == y.len() && x.modified().ok() == y.modified().ok(),
         _ => false,
     };
-    let crosvm_files = ["crosvm.exe", "r8Brain.dll", "libslirp-0.dll"].map(|f| (src.join(f), dir.join(f)));
+    // NekoPlayer's own gfxstream build too, if it is there (see `GFXSTREAM`).
+    let crosvm_files: Vec<(PathBuf, PathBuf)> = ["crosvm.exe", "r8Brain.dll", "libslirp-0.dll", GFXSTREAM]
+        .into_iter()
+        .filter(|f| src.join(f).is_file())
+        .map(|f| (src.join(f), dir.join(f)))
+        .collect();
     let mesa_files = DIRECTX_FILES.map(|f| (mesa.join(f), dir.join(f)));
     let dxil_file = [(dxil, dir.join("dxil.dll"))];
     for (from, to) in crosvm_files.iter().chain(mesa_files.iter()).chain(dxil_file.iter()) {

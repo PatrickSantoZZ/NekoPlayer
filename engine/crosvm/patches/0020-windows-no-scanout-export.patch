@@ -1,0 +1,28 @@
+Windows: no resource export for each displayed frame.
+
+On every scanout flush crosvm exported the resource to import it into the
+display, but the Windows display imports neither AHardwareBuffers nor
+dma-bufs, so the export was always thrown away. It is not free either:
+newer gfxstream marks an exported ColorBuffer as shared with another
+process. The per-frame copy that marking caused under Mesa's OpenGL on
+Direct3D 12 (NekoPlayer's DirectX renderer) is fixed in gfxstream itself
+(engine/gfxstream/patches/0001), since gfxstream also exports every blob
+ColorBuffer when it creates it; this patch only drops the useless export.
+
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+index 8cde493..0e35d92 100644
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -458,6 +458,12 @@ impl VirtioGpuScanout {
+         if let Some(&import_id) = resource.display_import.get(&surface_id) {
+             return Some(import_id);
+         }
++        // The Windows display imports no resources (neither an AHardwareBuffer
++        // nor a dma-buf), so an export here is always thrown away, once for
++        // every displayed frame.
++        if cfg!(windows) {
++            return None;
++        }
+         let blob = rutabaga.export_blob(resource.resource_id).ok()?;
+ 
+         let handle = match blob {

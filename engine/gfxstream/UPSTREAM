@@ -1,0 +1,3 @@
+gfxstream (Android graphics bridge, Apache-2.0), host backend for crosvm.
+repository=https://github.com/google/gfxstream
+commit=f2a035a1d2cbc05f77c235b4ea6654f0c2610ae5

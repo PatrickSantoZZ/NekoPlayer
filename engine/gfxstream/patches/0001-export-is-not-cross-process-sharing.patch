@@ -1,0 +1,36 @@
+An export alone does not make a ColorBuffer shared with another process.
+
+Upstream 8271ce4 ("Allow GL backing on imported buffers") marks a
+ColorBuffer as shared across processes as soon as it is exported. From
+then on every GL use of it (composition, posting a frame) copies its
+Vulkan contents back to GL through the CPU wherever GL and Vulkan share
+no memory. gfxstream itself exports every blob ColorBuffer when it is
+created, so with Mesa's OpenGL on Direct3D 12 (NekoPlayer's DirectX
+renderer) every frame went Vulkan -> CPU -> GL: one host thread at
+30-40 % and about 6 fps less in a game. Buffers imported from Vulkan are
+still synced as upstream does.
+
+diff --git a/host/color_buffer.cpp b/host/color_buffer.cpp
+index 47b3e17..5e3cdca 100644
+--- a/host/color_buffer.cpp
++++ b/host/color_buffer.cpp
+@@ -1265,13 +1265,12 @@ std::optional<BlobDescriptorInfo> ColorBuffer::Impl::exportBlob() {
+     }
+ #endif
+ 
+-    auto blob = mColorBufferVk->exportBlob();
+-#if GFXSTREAM_ENABLE_HOST_GLES
+-    if (blob && mColorBufferGl && mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory) {
+-        mExportedCrossProcess = true;
+-    }
+-#endif
+-    return blob;
++    // NekoPlayer: an export alone does not make the ColorBuffer shared with
++    // another process. gfxstream exports every blob ColorBuffer when it is
++    // created (and crosvm again to map it), so marking it here made every GL use
++    // of every such buffer copy its Vulkan contents back through the CPU
++    // wherever GL and Vulkan share no memory (Mesa's OpenGL on Direct3D 12).
++    return mColorBufferVk->exportBlob();
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////
