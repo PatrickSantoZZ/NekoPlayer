@@ -5,12 +5,12 @@
 <h1 align="center">NekoPlayer</h1>
 
 <p align="center">
-  An open-source Android player for Windows, made for gacha games and other mobile games.<br>
+  An open-source Android player for Windows and Linux, made for gacha games and other mobile games.<br>
   No ads, no telemetry, everything in one folder.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20%7C%20Linux-blue" alt="Windows 10 and 11, Linux">
   <img src="https://img.shields.io/badge/Android-17%20with%20Google%20Play-3ddc84" alt="Android 17 with Google Play">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-ff7abe" alt="PolyForm Noncommercial license"></a>
 </p>
@@ -19,15 +19,16 @@
   <img src="assets/screenshots/player.png" alt="NekoPlayer running Android 17 with Google Play" width="860">
 </p>
 
-> **Status: early, but it runs.** NekoPlayer boots Android 17 with Google Play
-> on its own engine and plays real games (the reference game is Azur Lane).
-> Expect rough edges; key mapping and some settings are still in the works.
+> **Status:** NekoPlayer runs Android 17 with Google Play on its own engine and
+> is used for real games every day (the reference game is Azur Lane), with key
+> mapping, gamepads, several instances and sync. Linux is new in 0.1.7 and is
+> still being tested on real desktops.
 
 ## What it does
 
 - **Its own Android engine.** Android runs in a light virtual machine
   ([crosvm](https://chromium.googlesource.com/crosvm/crosvm) on the Windows
-  Hypervisor Platform) with GPU graphics through gfxstream, built by
+  Hypervisor Platform, or KVM on Linux) with GPU graphics through gfxstream, built by
   NekoPlayer from Google's source. No QEMU, no Qt window, no background
   services.
 - **Its own ARM translator, Nyanslator.** Most games ship code for ARM phones
@@ -42,9 +43,13 @@
   modified.
 - **NekoLauncher, its own home screen:** your apps with search, the ones you
   played last, folders, and Android's wallpaper.
+- **Key mapping and gamepads.** Place taps and joysticks for keys and gamepad
+  buttons anywhere on the screen, a preset per game, shared as JSON files. An
+  Xbox-style controller also works as Android's own gamepad, with rumble.
 - **Several Androids at once.** Each instance runs in its own window with its
   own apps; new ones in a click, light ones for idle games, or a clone of one
-  you already set up.
+  you already set up. **Sync** mirrors your input to all of them, e.g. for
+  rerolls.
 - **Setup on the first start.** NekoPlayer shows what it needs from Google and
   Google's license, then downloads it from Google (about 2.25 GB). Downloads are
   checked, and a cancelled download picks up where it stopped.
@@ -54,7 +59,7 @@
   and mute switch per Android sound stream;
   screenshots; install apps (`.apk`, and app bundles `.apkm`, `.xapk`,
   `.apks`) and copy files, also by drag and drop;
-  clipboard in both directions; rotate to portrait; shake; GPS location;
+  clipboard in both directions; rotate to a sharp portrait window; shake; GPS location;
   a performance overlay (FPS, CPU, RAM).
 - **Settings you know from other players:** CPU cores, RAM, priority,
   resolution, DPI, refresh rate, graphics renderer and ARM translation.
