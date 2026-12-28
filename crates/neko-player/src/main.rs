@@ -15,6 +15,7 @@ mod settings;
 mod setup;
 mod single;
 mod store;
+mod update;
 
 use eframe::egui;
 
@@ -26,6 +27,10 @@ fn main() -> eframe::Result {
     let instance_id = instances::from_args(std::env::args())
         .filter(|id| instances::exists(&layout, id))
         .unwrap_or_else(|| DEFAULT_INSTANCE.to_owned());
+    // Started by the NekoPlayer it replaced (see `update`): that one has to end first.
+    if let Some(pid) = update::wait_for_from_args(std::env::args()) {
+        update::wait_for_exit(pid);
+    }
     let instance: InstanceConfig = store::load(&layout.instance(&instance_id).join(INSTANCE_FILE));
     if !single::acquire(layout.root(), &instance_id, instance.display_name()) {
         return Ok(()); // already running: its window was brought to the front
@@ -33,6 +38,11 @@ fn main() -> eframe::Result {
     // A read-only folder (e.g. inside Program Files) is reported in the UI instead of crashing.
     let storage_error = layout.ensure().err();
     keep_crash_logs(layout.logs());
+    // What the last update had to leave behind (files Windows kept open then).
+    if storage_error.is_none() {
+        let layout = layout.clone();
+        std::thread::spawn(move || neko_engine::update::remove_leftovers(&layout));
+    }
     // Windows must not slow the player down while a game is in front.
     neko_engine::vm::unthrottle_self();
     let settings: Settings = if storage_error.is_none() { store::load(&layout.settings_file()) } else { Settings::default() };

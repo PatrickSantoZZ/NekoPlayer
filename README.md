@@ -58,6 +58,8 @@
 - **German and English.**
 
 ## Requirements
+- **Updates in one click,** only when you ask: Settings → About → **Check
+  for updates** shows what is new, downloads it, checks it and restarts.
 
 | What | Why |
 |---|---|

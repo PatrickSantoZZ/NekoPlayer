@@ -54,6 +54,16 @@ pub fn list(layout: &Layout) -> Vec<Entry> {
     entries
 }
 
+/// Whether an instance other than `own` is open (in another NekoPlayer window).
+pub fn others_running(layout: &Layout, own: &str) -> bool {
+    fs::read_dir(layout.instances())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .any(|id| id != own && valid_id(&id) && crate::single::running(layout.root(), &id))
+}
+
 /// The next free instance number (0 is the first instance).
 fn next_number(layout: &Layout) -> u32 {
     list(layout).iter().map(|e| e.config.number).max().map_or(0, |n| n + 1)

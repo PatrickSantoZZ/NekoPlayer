@@ -18,6 +18,7 @@ pub mod console;
 pub mod launcher;
 pub mod process;
 pub mod setup;
+pub mod update;
 pub mod vm;
 
 #[cfg(windows)]

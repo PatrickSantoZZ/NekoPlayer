@@ -238,6 +238,10 @@ pub struct NekoApp {
     /// Resize the window once so the screen area has the Android aspect ratio
     /// (after start and after the sidebar was toggled).
     snap_to_aspect: bool,
+    /// "Check for updates" (Settings → About).
+    updater: crate::update::Updater,
+    /// A checked update, version and unpacked files: put in place on closing.
+    update_staged: Option<(String, std::path::PathBuf)>,
 }
 
 impl NekoApp {
@@ -270,6 +274,17 @@ impl NekoApp {
         engine.set_adb_port(neko_engine::vm::adb_port(instance.number));
         engine.set_waker(cc.egui_ctx.clone());
         engine.set_adb_access(settings.adb_access);
+        let updater = crate::update::Updater::new(layout.clone(), cc.egui_ctx.clone());
+        // The outcome of the update this start comes from, if any.
+        let now = cc.egui_ctx.input(|i| i.time);
+        let i18n = I18n::new(settings.language.resolve());
+        let toast = crate::update::take_result(&layout).map(|result| Toast {
+            text: match result {
+                Ok(version) => i18n.tr_args("update-done", &[("version", version.into())]),
+                Err(error) => i18n.tr_args("update-install-failed", &[("error", error.into())]),
+            },
+            until: now + TOAST_SECONDS,
+        });
         let icon = crate::kitty::icon(256);
         let kitty = cc.egui_ctx.load_texture(
             "kitty",
@@ -292,7 +307,9 @@ impl NekoApp {
             instance_id,
             instances: InstancesUi::default(),
             snap_to_aspect: true,
-            i18n: I18n::new(settings.language.resolve()),
+            updater,
+            update_staged: None,
+            i18n,
             storage_error: storage_error.map(|e| e.to_string()),
             layout,
             settings,
@@ -321,7 +338,7 @@ impl NekoApp {
             shake_started: None,
             latitude: 52.520_008,
             longitude: 13.404_954,
-            toast: None,
+            toast,
         }
     }
 
@@ -1393,6 +1410,8 @@ impl NekoApp {
             SettingsPage::About => {
                 ui.label(RichText::new("NekoPlayer").color(ACCENT).heading());
                 ui.label(self.i18n.tr_args("about-version", &[("version", env!("CARGO_PKG_VERSION").into())]));
+                ui.add_space(6.0);
+                self.update_section(ui);
                 ui.add_space(8.0);
                 ui.label(RichText::new(self.tr("about-root")).strong());
                 ui.monospace(self.layout.root().display().to_string());
@@ -1450,6 +1469,90 @@ impl NekoApp {
         }
         if apply || response.should_close() {
             self.location_open = false;
+        }
+    }
+
+    // ------------------------------------------------------------------- update
+
+    /// Settings → About: "Check for updates". Only this contacts GitHub.
+    fn update_section(&mut self, ui: &mut egui::Ui) {
+        use crate::update::Step;
+        use neko_engine::setup::Phase;
+        let step = self.updater.step();
+        let busy = matches!(step, Step::Checking | Step::Downloading(_) | Step::Ready(..));
+        if ui.add_enabled(!busy, egui::Button::new(self.tr("update-check"))).clicked() {
+            self.updater.check();
+        }
+        match step {
+            Step::Idle => {
+                ui.weak(self.tr("update-hint"));
+            }
+            Step::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(self.tr("update-checking"));
+                });
+            }
+            Step::UpToDate => {
+                ui.label(self.tr("update-up-to-date"));
+            }
+            Step::Available(release) | Step::Cancelled(release) => {
+                let cancelled = matches!(self.updater.step(), Step::Cancelled(_));
+                ui.label(
+                    RichText::new(self.i18n.tr_args(
+                        "update-available",
+                        &[("version", release.version.clone().into()), ("size", size_text(release.size).into())],
+                    ))
+                    .strong(),
+                );
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    ui.label(crate::update::plain_notes(&release.notes));
+                });
+                ui.add_space(4.0);
+                if crate::instances::others_running(&self.layout, &self.instance_id) {
+                    ui.weak(self.tr("update-close-others"));
+                } else {
+                    if cancelled {
+                        ui.weak(self.tr("update-cancelled"));
+                    }
+                    ui.weak(self.tr("update-restart-hint"));
+                    if ui.button(self.tr("update-install")).clicked() {
+                        self.updater.download();
+                    }
+                }
+            }
+            Step::Downloading(release) => {
+                ui.label(
+                    RichText::new(self.i18n.tr_args(
+                        "update-available",
+                        &[("version", release.version.clone().into()), ("size", size_text(release.size).into())],
+                    ))
+                    .strong(),
+                );
+                let (phase, done, total) = self.updater.progress();
+                let phase = self.tr(match phase {
+                    Phase::Download => "setup-downloading",
+                    Phase::Check => "setup-checking",
+                    Phase::Unpack => "setup-unpacking",
+                });
+                let fraction = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
+                ui.add(egui::ProgressBar::new(fraction).text(format!("{phase}  {} / {}", size_text(done), size_text(total))));
+                if ui.button(self.tr("setup-cancel")).clicked() {
+                    self.updater.cancel();
+                }
+            }
+            Step::Ready(release, staging) => {
+                // Close now: Android shuts down, the files go in place, NekoPlayer starts again.
+                ui.label(self.tr("update-restarting"));
+                if self.update_staged.is_none() {
+                    self.update_staged = Some((release.version.clone(), staging));
+                    self.close_confirmed = true;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            Step::Failed(error) => {
+                ui.colored_label(Color32::from_rgb(0xff, 0x8a, 0x80), self.i18n.tr_args("update-failed", &[("error", error.into())]));
+            }
         }
     }
 
@@ -1693,6 +1796,10 @@ impl eframe::App for NekoApp {
         self.instance_dirty = true;
         self.save_instance();
         self.engine.stop();
+        // A checked update goes in place now that Android is shut down.
+        if let Some((version, staging)) = self.update_staged.take() {
+            crate::update::install_and_restart(&self.layout, &self.instance_id, &version, &staging);
+        }
     }
 }
 
