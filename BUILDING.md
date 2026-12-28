@@ -218,6 +218,33 @@ which the setup assistant downloads from Microsoft when DirectX is chosen.
 .\dist\NekoPlayer.exe
 ```
 
+## Linux
+
+The same programs, built for Linux (x86-64, KVM). crosvm draws through
+gfxstream into an X11 window inside NekoPlayer's (XWayland on Wayland
+desktops) and plays through PulseAudio; the release workflow's `linux` job
+does exactly this, on Ubuntu 24.04.
+
+Needs: Rust (stable, and rustup for crosvm's pinned 1.99.1), clang, lld, llvm,
+cmake, ninja, pkg-config, python3, protoc, git, and the development files of
+X11 (with Xext, Xi, Xcursor, Xrandr, xkbcommon), libslirp, libcap, libdrm,
+libepoxy, EGL/GLES/GL, Vulkan, Wayland and GBM (the package list is in
+`.github/workflows/release.yml`).
+
+```bash
+cargo build --release
+engine/shadertranslator/build.sh dist     # libshadertranslator.so
+engine/gfxstream/build.sh dist            # libgfxstream_backend.so
+engine/crosvm/build.sh dist               # crosvm, linked against gfxstream
+cp target/release/NekoPlayer dist/
+./dist/NekoPlayer
+```
+
+Nyanslator's bridge and NekoLauncher are built as on Windows (they are Android
+code; `nyanslator/tools/mkstubs.py` needs clang and llvm-ar on PATH).
+At run time NekoPlayer needs `/dev/kvm` and `/dev/vhost-vsock`, and
+`libslirp` and `libpulse` from the system.
+
 ## What is not in this repository, and why
 
 | Part | License owner | How you get it |

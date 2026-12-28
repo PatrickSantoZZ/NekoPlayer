@@ -68,19 +68,32 @@
 
 | What | Why |
 |---|---|
-| Windows 10 or 11, 64-bit | Only platform for now (Linux is planned, see the [roadmap](docs/ROADMAP.md)) |
+| Windows 10 or 11, 64-bit, or Linux (x86-64, new in 0.1.7) | See below for what Linux needs |
 | CPU virtualization on (AMD SVM / Intel VT-x, in the BIOS/UEFI) | Android runs in a virtual machine |
-| **Windows Hypervisor Platform** turned on | See [how to turn it on](BUILDING.md#enable-windows-hypervisor-platform) |
+| Windows: **Windows Hypervisor Platform** turned on | See [how to turn it on](BUILDING.md#enable-windows-hypervisor-platform) |
 | 8 GB RAM or more | Android gets 4 GB by default (you can change it) |
 | About 4 GB free disk space, plus room for your games | Android and its data disk |
 | Internet on the first start | Google's parts are downloaded from Google (and, for DirectX, Microsoft's DXIL validator from Microsoft) |
 
+**Linux** (new and early: tested so far on Arch in WSL; reports from real
+desktops are very welcome):
+
+- KVM: `/dev/kvm` and `/dev/vhost-vsock` usable by you (on most distributions
+  being in the `kvm` group, or nothing at all, is enough).
+- An X11 desktop, or Wayland with XWayland (GNOME, KDE and most others have it):
+  NekoPlayer shows Android through X11.
+- Sound through PulseAudio or PipeWire (`pipewire-pulse`), the network through
+  `libslirp`, both from your distribution; graphics through your OpenGL ES
+  driver (Mesa or NVIDIA's).
+- DirectX and BlueStacks import are Windows-only.
+
 ## Getting started
 
-1. Download the latest zip from [Releases](https://github.com/PatrickSantoZZ/NekoPlayer/releases).
+1. Download the latest zip from [Releases](https://github.com/PatrickSantoZZ/NekoPlayer/releases)
+   (`windows-x64` or `linux-x64`).
 2. Unpack it into an empty folder, for example `D:\NekoPlayer`
-   (not into `C:\Program Files`).
-3. Start `NekoPlayer.exe`.
+   (not into `C:\Program Files`), or `~/NekoPlayer` on Linux.
+3. Start `NekoPlayer.exe` (Linux: `./NekoPlayer`).
 4. Read Google's license in the setup assistant, agree, and click
    **Download**. Android starts by itself when it is done.
 5. Sign in to Google Play and install your games, or move them over from
@@ -92,9 +105,12 @@
   processors. If a game crashes or misbehaves with it, switch to Google's
   translation in the settings (Settings → Performance → ARM translation) and
   please report the game in an issue.
-- **Key mapping is not there yet.** Gamepad and shortcuts come later.
-- **Portrait mode** shows Android upright in the middle of the window, with
-  bars at the sides. A real portrait window is planned.
+- **Key mapping and gamepads:** the control manager (sidebar) places taps
+  and joysticks on the screen for keys and gamepad buttons, a preset per game,
+  shared as JSON files. Without a preset, an Xbox-style controller is
+  Android's gamepad, with rumble.
+- **Portrait mode:** the rotate button turns Android and the window, sharp
+  and portrait-shaped.
 - **Games with strict anti-cheat or Play Integrity checks are not
   supported**, and NekoPlayer does not try to get around those checks.
 

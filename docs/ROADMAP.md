@@ -183,6 +183,12 @@ Android and the window (sharp portrait); sync in the instance manager.
   now that NekoPlayer builds gfxstream itself).
 - **Mirror input to all instances** ("sync", e.g. for rerolls): step 5 of
   multi-instance.
+- **Linux** ✅ 2026-12-28 (in WSL Arch): crosvm on KVM, the picture through
+  gfxstream into an X11 window inside the player's (XWayland on Wayland),
+  sound through PulseAudio/PipeWire, and everything above, several instances
+  and sync too (crosvm patches 0025–0028, gfxstream patch 0003, `build.sh`
+  next to every `build.ps1`, a `linux` job in the release workflow). Open: a
+  test on a real desktop (Intel, CachyOS), native Wayland later.
 
 ## Open on Windows (after 0.1.5)
 
