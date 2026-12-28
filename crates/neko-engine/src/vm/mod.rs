@@ -145,6 +145,11 @@ pub fn crosvm_exe(layout: &Layout) -> PathBuf {
 /// copy in the setup assistant's download (engine/gfxstream/build.ps1).
 const GFXSTREAM: &str = "libgfxstream_backend.dll";
 
+/// NekoPlayer's own build of the ANGLE shader translator gfxstream loads for
+/// the OpenGL and DirectX renderers, next to crosvm.exe like `GFXSTREAM`
+/// (engine/shadertranslator/build.ps1).
+const SHADER_TRANSLATOR: &str = "libshadertranslator.dll";
+
 /// Mesa's OpenGL on Direct3D 12 (GLOn12) for the DirectX renderer: the
 /// files NekoPlayer ships in `engine\directx\` (MIT, see the license there).
 const DIRECTX_FILES: [&str; 2] = ["opengl32.dll", "libgallium_wgl.dll"];
@@ -168,12 +173,19 @@ fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
         (Ok(x), Ok(y)) => x.len() == y.len() && x.modified().ok() == y.modified().ok(),
         _ => false,
     };
-    // NekoPlayer's own gfxstream build too, if it is there (see `GFXSTREAM`).
-    let crosvm_files: Vec<(PathBuf, PathBuf)> = ["crosvm.exe", "r8Brain.dll", "libslirp-0.dll", GFXSTREAM]
-        .into_iter()
-        .filter(|f| src.join(f).is_file())
-        .map(|f| (src.join(f), dir.join(f)))
-        .collect();
+    // NekoPlayer's own gfxstream and shader translator builds too, if they are
+    // there (see `GFXSTREAM`).
+    let crosvm_files: Vec<(PathBuf, PathBuf)> = [
+        "crosvm.exe",
+        "r8Brain.dll",
+        "libslirp-0.dll",
+        GFXSTREAM,
+        SHADER_TRANSLATOR,
+    ]
+    .into_iter()
+    .filter(|f| src.join(f).is_file())
+    .map(|f| (src.join(f), dir.join(f)))
+    .collect();
     let mesa_files = DIRECTX_FILES.map(|f| (mesa.join(f), dir.join(f)));
     let dxil_file = [(dxil, dir.join("dxil.dll"))];
     for (from, to) in crosvm_files.iter().chain(mesa_files.iter()).chain(dxil_file.iter()) {

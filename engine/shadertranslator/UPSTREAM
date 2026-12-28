@@ -1,0 +1,4 @@
+ANGLE shader translator (BSD-3-Clause), Google's fork for the Android Emulator.
+repository=https://android.googlesource.com/platform/external/angle
+branch=emu-main-dev
+commit=901e32aa9923b05c3a2af846f8a28fc79c93d0be
