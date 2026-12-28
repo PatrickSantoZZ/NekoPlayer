@@ -9,4 +9,5 @@ license. See "Name and logo" in README.md.
 Third-party dependencies (Rust crates) keep their own licenses. Third-party
 engine parts (Android Emulator, system images, ARM translation, Google apps)
 are not part of this repository; see BUILDING.md. The release zip contains
-ANGLE and Mesa builds; their license texts are in its `licenses` folder.
+gfxstream, ANGLE and Mesa builds; their license texts are in its `licenses`
+folder.

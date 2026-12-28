@@ -10,10 +10,10 @@
 # Google by NekoPlayer's setup assistant, after accepting Google's license, and
 # so is Microsoft's dxil.dll for the DirectX renderer. Packed are NekoPlayer's
 # own programs, crosvm, Nyanslator's bridge (libnyanslator.so), NekoLauncher's
-# code (libnekolauncher.so; the APK is made and signed on each PC), ANGLE for the
-# Vulkan renderer (built here from Google's source) and Mesa's OpenGL on
-# Direct3D 12 for the DirectX renderer (MIT, from mesa-dist-win), each with
-# its license texts.
+# code (libnekolauncher.so; the APK is made and signed on each PC), gfxstream
+# and the ANGLE shader translator it loads, ANGLE for the Vulkan renderer (all
+# three built here from Google's source) and Mesa's OpenGL on Direct3D 12 for
+# the DirectX renderer (MIT, from mesa-dist-win), each with its license texts.
 name: Release
 
 on:
@@ -52,8 +52,39 @@ jobs:
           name: angle
           path: angle-dist
 
+  # gfxstream (Android's graphics bridge, with NekoPlayer's patches) and the
+  # ANGLE shader translator it loads: only when their folders change (cached).
+  graphics:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cached build
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: graphics-dist
+          key: graphics-${{ hashFiles('engine/gfxstream/**', 'engine/shadertranslator/**') }}
+
+      - name: Build gfxstream and the shader translator
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config --global core.longpaths true
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          .\engine\shadertranslator\build.ps1 -Dist "$env:GITHUB_WORKSPACE\graphics-dist" -WorkDir "C:\shadertranslator"
+          .\engine\gfxstream\build.ps1 -Dist "$env:GITHUB_WORKSPACE\graphics-dist" -WorkDir "C:\gfxstream"
+
+      - name: Keep them
+        uses: actions/upload-artifact@v7
+        with:
+          name: graphics
+          path: graphics-dist
+
   windows:
-    needs: angle
+    needs: [angle, graphics]
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -111,6 +142,12 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: angle
+          path: ${{ runner.temp }}/NekoPlayer
+
+      - name: gfxstream and the shader translator
+        uses: actions/download-artifact@v7
+        with:
+          name: graphics
           path: ${{ runner.temp }}/NekoPlayer
 
       - name: Mesa (OpenGL on Direct3D 12)

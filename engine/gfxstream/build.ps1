@@ -5,8 +5,9 @@
 # runtime built in, so it needs no other DLL than Windows' own.
 #
 # It uses the ANGLE shader translator (libshadertranslator.dll, loaded at run
-# time) to turn Android's GLSL ES shaders into desktop GLSL; its interface
-# header comes from Google's ANGLE fork for the emulator (include\).
+# time, built by engine\shadertranslator\build.ps1) to turn Android's GLSL ES
+# shaders into desktop GLSL; its interface header comes from Google's ANGLE
+# fork for the emulator (include\).
 #
 # Needs: Git, Python 3, LLVM (clang-cl), Ninja and Visual Studio 2022 with
 # "Desktop development with C++" (its CMake is used).
@@ -86,7 +87,13 @@ Step "install"
 $dest = Join-Path $Dist "data\engine\crosvm"
 New-Item -ItemType Directory -Force $dest | Out-Null
 Copy-Item (Join-Path $out "gfxstream_backend.dll") (Join-Path $dest "libgfxstream_backend.dll") -Force
-$licenses = Join-Path $Dist "licenses"
+# gfxstream's license and those of the third-party code built into the DLL
+# (headers with code: GLM, the RenderDoc API, Khronos' OpenGL and Vulkan, libdrm).
+$licenses = Join-Path $Dist "licenses\gfxstream"
+if (Test-Path $licenses) { Remove-Item -Recurse -Force $licenses }
 New-Item -ItemType Directory -Force $licenses | Out-Null
-Copy-Item (Join-Path $src "LICENSE") (Join-Path $licenses "gfxstream.txt") -Force
-Write-Host "gfxstream installed into $dest"
+Copy-Item (Join-Path $src "LICENSE") (Join-Path $licenses "gfxstream.txt")
+foreach ($dir in "glm", "renderdoc", "opengl", "vulkan", "drm") {
+    Copy-Item (Join-Path $src "third_party\$dir\LICENSE") (Join-Path $licenses "$dir.txt")
+}
+Write-Host "gfxstream installed into $dest, licenses in $licenses"

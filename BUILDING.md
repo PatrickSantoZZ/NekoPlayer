@@ -128,7 +128,7 @@ In addition to the requirements above:
 | What | Why |
 |---|---|
 | Visual Studio Build Tools with **Desktop development with C++** | MSVC linker and `lib.exe` / `dumpbin.exe` |
-| To run it: Google's parts from the setup assistant above | crosvm uses Google's gfxstream renderer (`libgfxstream_backend.dll`) from the emulator package, `mke2fs` from the platform tools, and the Android image. Building needs none of them: crosvm links against gfxstream's exported names in `engine\crosvm\gfxstream_backend.def` |
+| To run it: Google's parts from the setup assistant above | crosvm uses `mke2fs` from the platform tools and the Android image; gfxstream (`libgfxstream_backend.dll`) is NekoPlayer's own build (see below), otherwise Google's from the emulator package. Building needs none of them: crosvm links against gfxstream's exported names in `engine\crosvm\gfxstream_backend.def` |
 | about 3 GB free disk space | crosvm's source and build |
 
 ### Build
@@ -156,12 +156,14 @@ Android's kernel log and logcat, the host agent's log and the setup log.
 ### Release builds on GitHub
 
 `.github/workflows/release.yml` builds NekoPlayer, crosvm, Nyanslator's
-bridge (`libnyanslator.so`) and ANGLE on GitHub's Windows machines, adds Mesa's
+bridge (`libnyanslator.so`), gfxstream with its shader translator and ANGLE
+on GitHub's Windows machines, adds Mesa's
 OpenGL on Direct3D 12 (mesa-dist-win) and packs everything into
 `NekoPlayer-<version>-windows-x64.zip` (with the license texts). Pushing a
 version tag (`v0.1.0`, ...) creates a draft release with the zip and the notes
 in `docs/releases/<tag>.md`; "Run workflow" on the Actions page builds the zip
-without a release. ANGLE is rebuilt only when `engine/angle` changes (cached).
+without a release. ANGLE is rebuilt only when `engine/angle` changes, gfxstream
+and the shader translator only when their folders change (cached).
 Google's parts and Microsoft's `dxil.dll` are not in the zip: NekoPlayer's
 setup assistant downloads them, after the user has accepted the license.
 
@@ -177,6 +179,21 @@ It links against stubs of Android's libraries made from
 `nyanslator/sysroot/symbols.txt` (names and versions only, like the NDK's).
 Copy the stripped `libnyanslator.so` into `data\engine\nyanslator\`; NekoPlayer
 builds the rest of Nyanslator's boot files from the installed Android image.
+
+### gfxstream and its shader translator
+
+```powershell
+.\engine\shadertranslator\build.ps1 -Dist D:\NekoPlayer
+.\engine\gfxstream\build.ps1 -Dist D:\NekoPlayer
+```
+
+Google's gfxstream at the commit in `engine/gfxstream/UPSTREAM` with
+NekoPlayer's patches, and the ANGLE shader translator it loads for the OpenGL
+and DirectX renderers, from Google's ANGLE fork for the emulator. Both go next
+to `crosvm.exe`, where Windows finds them before Google's copies from the
+emulator package. Needs Python, LLVM (clang-cl), Ninja and Visual Studio 2022.
+See [engine/gfxstream/README.md](engine/gfxstream/README.md) and
+[engine/shadertranslator/README.md](engine/shadertranslator/README.md).
 
 ### ANGLE (Vulkan renderer)
 
@@ -209,7 +226,8 @@ which the setup assistant downloads from Microsoft when DirectX is chosen.
 | ARM translation (`libndk_translation`, `libhoudini`) | Google / Intel, proprietary | Planned: optional download from the official source, after you agree |
 | Google Play services / GApps | Google, proprietary | Planned: optional; microG as the open alternative |
 | crosvm | Google (BSD-style) | `engine\crosvm\build.ps1` fetches the source; only NekoPlayer's patches are in this repository |
-| gfxstream renderer (`libgfxstream_backend.dll`) | Google (Apache 2.0), part of the Android Emulator | The setup assistant unpacks it from the emulator package |
+| gfxstream renderer (`libgfxstream_backend.dll`) | Google (Apache 2.0) | `engine\gfxstream\build.ps1` fetches the source; only NekoPlayer's patches are in this repository; the release zip has the built DLL and its licenses |
+| ANGLE shader translator (`libshadertranslator.dll`) | Google (BSD-style) and others | `engine\shadertranslator\build.ps1` fetches the source of Google's ANGLE fork for the emulator; the release zip has the built DLL and its licenses |
 | ANGLE (Vulkan renderer) | Google (BSD-style) and others | `engine\angle\build.ps1` fetches the source; the release zip has the built DLLs and their licenses |
 | Mesa, OpenGL on Direct3D 12 (DirectX renderer) | Mesa (MIT) and others | From mesa-dist-win's release; the release zip has the DLLs and their licenses |
 | DXIL validator (`dxil.dll`) | Microsoft, proprietary (redistributable on terms that would bind every user) | The setup assistant downloads it from Microsoft's DirectX Shader Compiler release, after you agree |
