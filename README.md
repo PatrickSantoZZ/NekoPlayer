@@ -27,8 +27,9 @@
 
 - **Its own Android engine.** Android runs in a light virtual machine
   ([crosvm](https://chromium.googlesource.com/crosvm/crosvm) on the Windows
-  Hypervisor Platform) with GPU graphics through Google's gfxstream. No
-  QEMU, no Qt window, no background services.
+  Hypervisor Platform) with GPU graphics through gfxstream, built by
+  NekoPlayer from Google's source. No QEMU, no Qt window, no background
+  services.
 - **Its own ARM translator, Nyanslator.** Most games ship code for ARM phones
   only. Nyanslator translates it to your PC's processor as native code: Azur
   Lane's map 14-4 runs at an almost steady 60 FPS (55.7 on average, BlueStacks
@@ -40,7 +41,7 @@
 - **Android 17 with Google Play**, straight from Google. No root, nothing
   modified.
 - **Setup on the first start.** NekoPlayer shows what it needs from Google and
-  Google's license, then downloads it from Google (about 2.7 GB). Downloads are
+  Google's license, then downloads it from Google (about 2.25 GB). Downloads are
   checked, and a cancelled download picks up where it stopped.
 - **Move over from BlueStacks.** Pick your apps and NekoPlayer copies them
   over, with split APKs, OBB files and game data (`Android/data`).
@@ -64,7 +65,7 @@
 | CPU virtualization on (AMD SVM / Intel VT-x, in the BIOS/UEFI) | Android runs in a virtual machine |
 | **Windows Hypervisor Platform** turned on | See [how to turn it on](BUILDING.md#enable-windows-hypervisor-platform) |
 | 8 GB RAM or more | Android gets 4 GB by default (you can change it) |
-| About 4 GB free disk space, plus room for your games | Android and the graphics parts |
+| About 4 GB free disk space, plus room for your games | Android and its data disk |
 | Internet on the first start | Google's parts are downloaded from Google (and, for DirectX, Microsoft's DXIL validator from Microsoft) |
 
 ## Getting started

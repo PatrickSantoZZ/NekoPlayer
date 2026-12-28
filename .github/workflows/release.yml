@@ -5,8 +5,8 @@
 # the zip is only kept as a build artifact). The release stays a draft until it
 # is published on GitHub.
 #
-# Nothing licensed is packed: Google's parts (graphics from the Android
-# Emulator, platform tools, the Android image) are downloaded by each user from
+# Nothing licensed is packed: Google's parts (platform tools, the Android
+# image) are downloaded by each user from
 # Google by NekoPlayer's setup assistant, after accepting Google's license, and
 # so is Microsoft's dxil.dll for the DirectX renderer. Packed are NekoPlayer's
 # own programs, crosvm, Nyanslator's bridge (libnyanslator.so), NekoLauncher's

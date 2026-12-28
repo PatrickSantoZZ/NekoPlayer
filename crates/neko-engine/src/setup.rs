@@ -2,9 +2,6 @@
 //! but does not ship, straight from Google, once the user has accepted
 //! Google's license:
 //!
-//! - the graphics libraries (gfxstream) from Google's Android Emulator package,
-//!   pinned to the build NekoPlayer's crosvm is tested with; only the few files
-//!   crosvm loads are unpacked (about 90 MB of the 1 GB package);
 //! - the platform tools (`mke2fs` makes Android's data disk);
 //! - the Android image with Google Play;
 //! - for the DirectX renderer only: Microsoft's DXIL validator (`dxil.dll`,
@@ -16,6 +13,10 @@
 //! Each download is checked against the SHA-1 in Google's catalog, unpacked
 //! below `data\engine\sdk` and then deleted. A stopped download continues
 //! where it was. Also makes NekoPlayer's ADB key if there is none yet.
+//!
+//! The graphics (gfxstream and its shader translator) are NekoPlayer's own
+//! builds and ship with it; they used to come from Google's emulator package
+//! (see [`remove_old_graphics`]).
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -33,16 +34,6 @@ use crate::vm::AdbKey;
 const REPOSITORY: &str = "https://dl.google.com/android/repository";
 /// Google's image variant NekoPlayer runs: Google Play, no root.
 const VARIANT: &str = "google_apis_playstore";
-
-/// Google's emulator build whose graphics library NekoPlayer's crosvm is
-/// tested with (the newest stable one moves on and may not fit).
-const GRAPHICS: Pinned = Pinned {
-    revision: "37.3.10",
-    file: "emulator-windows_x64-16970787.zip",
-    sha1: "7599293267e61ce67423f87848ff8219da09258b",
-    size: 456_613_348,
-    license: "android-sdk-license",
-};
 
 struct Pinned {
     revision: &'static str,
@@ -65,9 +56,6 @@ const DXC_RELEASES: &str = "https://github.com/microsoft/DirectXShaderCompiler/r
 /// Where `dxil.dll` ends up, relative to the SDK folder.
 pub const DXIL_DLL: &str = "dxc/x64/dxil.dll";
 
-/// Files of the emulator package crosvm loads (the rest of `lib64` and the
-/// DLLs next to it are unpacked too, see [`keep_graphics_file`]).
-const GRAPHICS_FILES: [&str; 2] = ["lib64/libgfxstream_backend.dll", "lib64/libshadertranslator.dll"];
 /// Files of the Android image the own engine boots from.
 pub const IMAGE_FILES: [&str; 5] = ["kernel-ranchu", "ramdisk.img", "system.img", "vendor.img", "encryptionkey.img"];
 /// Room on the disk per download, as a multiple of its size: the zip plus
@@ -77,8 +65,6 @@ const SPACE_FACTOR: f64 = 2.4;
 /// A part NekoPlayer fetches from Google.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartKind {
-    /// Graphics libraries from the Android Emulator package.
-    Graphics,
     /// Platform tools (`mke2fs` for Android's data disk).
     Tools,
     /// The Android image with Google Play.
@@ -91,9 +77,6 @@ pub enum PartKind {
 pub fn missing(layout: &Layout, spec: &AndroidSpec) -> Vec<PartKind> {
     let sdk = layout.engine().join("sdk");
     let mut parts = Vec::new();
-    if GRAPHICS_FILES.iter().any(|f| !sdk.join("emulator").join(f).exists()) {
-        parts.push(PartKind::Graphics);
-    }
     if !sdk.join("platform-tools").join("mke2fs.exe").exists() {
         parts.push(PartKind::Tools);
     }
@@ -111,7 +94,7 @@ pub fn missing(layout: &Layout, spec: &AndroidSpec) -> Vec<PartKind> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part {
     pub kind: PartKind,
-    /// Google's revision, e.g. "37.3.10" or "8".
+    /// Google's revision, e.g. "37.0.3" or "8".
     pub revision: String,
     /// Download size in bytes.
     pub size: u64,
@@ -165,16 +148,6 @@ fn plan_from(spec: &AndroidSpec, kinds: &[PartKind], repository: &str, images: O
     let mut parts = Vec::new();
     for &kind in kinds {
         let part = match kind {
-            PartKind::Graphics => Part {
-                kind,
-                revision: GRAPHICS.revision.into(),
-                size: GRAPHICS.size,
-                url: format!("{REPOSITORY}/{}", GRAPHICS.file),
-                file: GRAPHICS.file.into(),
-                sha1: GRAPHICS.sha1.into(),
-                license: GRAPHICS.license.into(),
-                dest: "emulator".into(),
-            },
             PartKind::Tools => {
                 let found = find_package(&repository, "platform-tools")
                     .ok_or_else(|| missing_in_catalog("platform-tools"))?;
@@ -330,13 +303,13 @@ impl Progress {
         }
     }
 
-    fn start(&self, phase: Phase, total: u64) {
+    pub(crate) fn start(&self, phase: Phase, total: u64) {
         self.phase.store(phase as u8, Ordering::Relaxed);
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
     }
 
-    fn cancelled(&self) -> io::Result<()> {
+    pub(crate) fn cancelled(&self) -> io::Result<()> {
         match self.cancel.load(Ordering::Relaxed) {
             true => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
             false => Ok(()),
@@ -393,17 +366,23 @@ pub fn ensure_adb_key(layout: &Layout) -> io::Result<()> {
 }
 
 fn download(part: &Part, zip: &Path, progress: &Progress) -> io::Result<()> {
-    progress.start(Phase::Download, part.size);
-    let have = fs::metadata(zip).map_or(0, |m| m.len());
-    if have > part.size {
-        fs::remove_file(zip)?;
-    } else if have == part.size {
+    download_file(&part.url, part.size, zip, &part.file, progress)
+}
+
+/// Downloads `url` (`size` bytes) to `dest` with Windows' curl, continuing a
+/// partial file; reports into `progress` and stops when it is cancelled.
+pub(crate) fn download_file(url: &str, size: u64, dest: &Path, name: &str, progress: &Progress) -> io::Result<()> {
+    progress.start(Phase::Download, size);
+    let have = fs::metadata(dest).map_or(0, |m| m.len());
+    if have > size {
+        fs::remove_file(dest)?;
+    } else if have == size {
         return Ok(());
     }
     let mut child = curl()
         .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--continue-at", "-", "--output"])
-        .arg(zip)
-        .arg(&part.url)
+        .arg(dest)
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -411,7 +390,7 @@ fn download(part: &Part, zip: &Path, progress: &Progress) -> io::Result<()> {
     // curl ends with NekoPlayer, also when NekoPlayer is closed mid-download.
     let _job = EndWithUs::attach(&child);
     let status = loop {
-        progress.done.store(fs::metadata(zip).map_or(0, |m| m.len()), Ordering::Relaxed);
+        progress.done.store(fs::metadata(dest).map_or(0, |m| m.len()), Ordering::Relaxed);
         if let Some(status) = child.try_wait()? {
             break status;
         }
@@ -429,7 +408,7 @@ fn download(part: &Part, zip: &Path, progress: &Progress) -> io::Result<()> {
         }
         let error = error.trim().trim_start_matches("curl: ").to_owned();
         return Err(io::Error::other(match error.is_empty() {
-            true => format!("download of {} failed", part.file),
+            true => format!("download of {name} failed"),
             false => error,
         }));
     }
@@ -471,7 +450,6 @@ fn unpack(part: &Part, zip: &Path, dest: &Path, progress: &Progress) -> io::Resu
         let entry = archive.by_index_raw(index).map_err(io::Error::other)?;
         let Some(rel) = entry.enclosed_name().as_deref().and_then(inside_top_folder) else { continue };
         let unwanted = match part.kind {
-            PartKind::Graphics => !keep_graphics_file(&rel),
             // Only the validator from the compiler package (top folder `bin`).
             PartKind::DirectX => rel != Path::new("x64/dxil.dll"),
             _ => false,
@@ -520,18 +498,14 @@ fn inside_top_folder(path: &Path) -> Option<PathBuf> {
         .filter(|rest| !rest.as_os_str().is_empty())
 }
 
-/// The files of the 1 GB emulator package the own engine needs: the libraries
-/// in `lib64` (gfxstream and what it loads), ANGLE for the Vulkan renderer,
-/// the DLLs next to the emulator (C++ runtime, base libraries) and the
-/// license notes. Not the emulator itself, Qt, QEMU or the software renderers.
-fn keep_graphics_file(rel: &Path) -> bool {
-    let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
-    let is_dll = |name: &str| name.to_ascii_lowercase().ends_with(".dll");
-    match parts.as_slice() {
-        [name] => is_dll(name) || ["LICENSE", "NOTICE.txt", "NOTICE.csv", "source.properties"].contains(name),
-        ["lib64", name] => is_dll(name),
-        ["lib64", "gles_angle", ..] => true,
-        _ => false,
+/// Deletes `sdk\emulator`: the graphics libraries older NekoPlayer versions
+/// unpacked from Google's emulator package (about 90 MB). NekoPlayer ships its
+/// own builds now, and nothing else was ever unpacked there.
+pub fn remove_old_graphics(layout: &Layout) {
+    let dir = layout.engine().join("sdk").join("emulator");
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(dir.with_extension("part"));
     }
 }
 
@@ -586,7 +560,7 @@ impl Drop for EndWithUs {
 }
 
 /// Windows' own curl (part of Windows 10 and 11).
-fn curl() -> Command {
+pub(crate) fn curl() -> Command {
     let system = std::env::var_os("SystemRoot").map(PathBuf::from).map(|r| r.join("System32").join("curl.exe"));
     let mut command = Command::new(system.filter(|p| p.exists()).unwrap_or_else(|| "curl.exe".into()));
     #[cfg(windows)]
@@ -612,7 +586,7 @@ fn fetch_text(url: &str) -> io::Result<String> {
     String::from_utf8(output.stdout).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "catalog is not UTF-8"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -679,20 +653,19 @@ This is the Android Software Development Kit License Agreement</license>
     #[test]
     fn plans_stable_windows_downloads() {
         let spec = AndroidSpec::default();
-        let all = [PartKind::Graphics, PartKind::Tools, PartKind::Android];
+        let all = [PartKind::Tools, PartKind::Android];
         let plan = plan_from(&spec, &all, REPOSITORY_XML, Some(IMAGES_XML)).unwrap();
-        let tools = &plan.parts[1];
+        let tools = &plan.parts[0];
         assert_eq!((tools.revision.as_str(), tools.size, tools.sha1.as_str()), ("37.0.3", 8_188_601, "cc"));
         assert_eq!(tools.url, format!("{REPOSITORY}/platform-tools_r37.0.3-win.zip"));
-        let android = &plan.parts[2];
+        let android = &plan.parts[1];
         assert_eq!(android.revision, "8");
         assert_eq!(android.url, format!("{REPOSITORY}/sys-img/google_apis_playstore/x86_64-37.0_r08.zip"));
         assert_eq!(android.dest, spec.image_rel_dir());
-        assert_eq!(plan.parts[0].file, GRAPHICS.file);
-        // One license, shared by all three.
+        // One license, shared by both.
         assert_eq!(plan.licenses.len(), 1);
         assert!(plan.licenses[0].text.starts_with("Terms and Conditions"));
-        assert_eq!(plan.download_size(), GRAPHICS.size + 8_188_601 + 2_233_472_201);
+        assert_eq!(plan.download_size(), 8_188_601 + 2_233_472_201);
     }
 
     #[test]
@@ -718,27 +691,20 @@ This is the Android Software Development Kit License Agreement</license>
     }
 
     #[test]
-    fn keeps_only_the_graphics_files() {
-        let keep = |p: &str| keep_graphics_file(Path::new(p));
-        assert!(keep("lib64/libgfxstream_backend.dll"));
-        assert!(keep("lib64/gles_angle/libEGL.dll"));
-        assert!(keep("msvcp140.dll") && keep("LICENSE"));
-        assert!(!keep("lib64/qt/lib/Qt6Core.dll"));
-        assert!(!keep("lib64/vulkan/vulkan-1.dll"));
-        assert!(!keep("emulator.exe") && !keep("qemu/windows-x86_64/qemu-system-x86_64.exe"));
-        assert_eq!(inside_top_folder(Path::new("emulator/lib64/a.dll")), Some(PathBuf::from("lib64/a.dll")));
-        assert_eq!(inside_top_folder(Path::new("emulator/")), None);
+    fn unpacks_below_the_top_folder() {
+        assert_eq!(inside_top_folder(Path::new("x86_64/system.img")), Some(PathBuf::from("system.img")));
+        assert_eq!(inside_top_folder(Path::new("x86_64/")), None);
     }
 
     /// Real catalog from Google (needs the internet).
     #[test]
     #[ignore]
     fn plans_from_googles_catalog() {
-        let all = [PartKind::Graphics, PartKind::Tools, PartKind::Android];
+        let all = [PartKind::Tools, PartKind::Android];
         let plan = plan(&AndroidSpec::default(), &all).unwrap();
         for part in &plan.parts {
             println!("{:?} {} {} bytes {}", part.kind, part.revision, part.size, part.url);
         }
-        assert_eq!(plan.parts.len(), 3);
+        assert_eq!(plan.parts.len(), 2);
     }
 }

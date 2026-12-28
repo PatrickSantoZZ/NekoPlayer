@@ -79,7 +79,6 @@ it shows:
 
 | Part | Size | Why |
 |---|---|---|
-| Graphics from Google's Android Emulator 37.3.10 | 457 MB download, 93 MB kept | gfxstream (`libgfxstream_backend.dll`) and what it loads. Pinned to the build crosvm is tested with; Qt, QEMU and the rest of the emulator are not unpacked |
 | Platform tools (newest stable) | 8 MB | `mke2fs` makes Android's data disk |
 | Android 17 with Google Play (newest stable revision) | 2.2 GB download, 2.8 GB unpacked | The Android image. Images without ARM translation (`arm64-v8a`) are refused, because ARM-only games would not run |
 
@@ -128,7 +127,7 @@ In addition to the requirements above:
 | What | Why |
 |---|---|
 | Visual Studio Build Tools with **Desktop development with C++** | MSVC linker and `lib.exe` / `dumpbin.exe` |
-| To run it: Google's parts from the setup assistant above | crosvm uses `mke2fs` from the platform tools and the Android image; gfxstream (`libgfxstream_backend.dll`) is NekoPlayer's own build (see below), otherwise Google's from the emulator package. Building needs none of them: crosvm links against gfxstream's exported names in `engine\crosvm\gfxstream_backend.def` |
+| To run it: Google's parts from the setup assistant above, and gfxstream | crosvm uses `mke2fs` from the platform tools and the Android image, and NekoPlayer's own gfxstream build (`libgfxstream_backend.dll` and the shader translator, see below). Building needs none of them: crosvm links against gfxstream's exported names in `engine\crosvm\gfxstream_backend.def` |
 | about 3 GB free disk space | crosvm's source and build |
 
 ### Build
@@ -190,8 +189,9 @@ builds the rest of Nyanslator's boot files from the installed Android image.
 Google's gfxstream at the commit in `engine/gfxstream/UPSTREAM` with
 NekoPlayer's patches, and the ANGLE shader translator it loads for the OpenGL
 and DirectX renderers, from Google's ANGLE fork for the emulator. Both go next
-to `crosvm.exe`, where Windows finds them before Google's copies from the
-emulator package. Needs Python, LLVM (clang-cl), Ninja and Visual Studio 2022.
+to `crosvm.exe`; NekoPlayer needs both to start Android (until 0.1.5 the
+setup assistant took them from Google's 457 MB emulator package; it now
+deletes that old `data\engine\sdk\emulator` folder). Needs Python, LLVM (clang-cl), Ninja and Visual Studio 2022.
 See [engine/gfxstream/README.md](engine/gfxstream/README.md) and
 [engine/shadertranslator/README.md](engine/shadertranslator/README.md).
 

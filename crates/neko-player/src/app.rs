@@ -1017,7 +1017,6 @@ impl NekoApp {
         let (mut install, mut cancel, mut retry) = (false, false, false);
         let android_version = android_version(&self.instance.android.api);
         let part_name = |kind: PartKind, revision: &str| match kind {
-            PartKind::Graphics => self.i18n.tr_args("setup-part-graphics", &[("revision", revision.to_owned().into())]),
             PartKind::Tools => self.i18n.tr_args("setup-part-tools", &[("revision", revision.to_owned().into())]),
             PartKind::Android => self.i18n.tr_args(
                 "setup-part-android",

@@ -141,8 +141,7 @@ pub fn crosvm_exe(layout: &Layout) -> PathBuf {
 }
 
 /// NekoPlayer's own build of gfxstream (the Android graphics bridge), shipped
-/// next to crosvm.exe, where Windows finds it before the Android Emulator's
-/// copy in the setup assistant's download (engine/gfxstream/build.ps1).
+/// next to crosvm.exe (engine/gfxstream/build.ps1).
 const GFXSTREAM: &str = "libgfxstream_backend.dll";
 
 /// NekoPlayer's own build of the ANGLE shader translator gfxstream loads for
@@ -205,7 +204,7 @@ fn directx_crosvm(layout: &Layout) -> io::Result<Option<PathBuf>> {
 pub fn crosvm_ready(layout: &Layout) -> bool {
     let exe = crosvm_exe(layout);
     let dir = exe.parent().unwrap_or(Path::new("."));
-    [dir.join("r8Brain.dll"), dir.join("libslirp-0.dll"), exe].iter().all(|f| f.exists())
+    ["r8Brain.dll", "libslirp-0.dll", GFXSTREAM, SHADER_TRANSLATOR].iter().all(|f| dir.join(f).exists()) && exe.exists()
 }
 
 pub struct Vm {
@@ -264,7 +263,7 @@ impl Vm {
     /// Prepares the disks of `data\instances\<instance_id>\` and starts Android.
     pub fn start(layout: &Layout, instance_id: &str, spec: &AndroidSpec) -> Result<Self, StartError> {
         let sdk = layout.engine().join("sdk");
-        let emulator = sdk.join("emulator");
+        crate::setup::remove_old_graphics(layout);
         // A missing DLL would not end crosvm but stop it at an invisible error box.
         // Google's parts come from the setup assistant (see `crate::setup`).
         let missing = crate::setup::missing(layout, spec);
@@ -353,39 +352,31 @@ impl Vm {
         let modem_log = layout.logs().join(format!("{instance_id}-modem.log"));
         let modem = Modem::start(&host_guid, verbose.then_some(modem_log.as_path()));
 
-        let path = std::env::join_paths(
-            [emulator.clone(), emulator.join("lib64")]
-                .into_iter()
-                .chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths)),
-        )
-        .map_err(io::Error::other)?;
-
         // Graphics: OpenGL is the graphics driver's own OpenGL. DirectX runs
         // gfxstream's OpenGL path on Mesa's OpenGL on Direct3D 12 (see
         // `directx_crosvm`); ANGLE on Direct3D 11 does not work under gfxstream
         // (its D3D11 backend serves one GPU thread, gfxstream renders from many;
         // see docs/BENCHMARKS.md). Vulkan goes through ANGLE, which turns
         // Android's OpenGL ES into Vulkan.
-        let angle = match spec.renderer {
-            Renderer::OpenGl | Renderer::DirectX => None,
-            Renderer::Vulkan => Some("vulkan"),
-        };
         // ANGLE for the Vulkan renderer: NekoPlayer's own build in engine\angle\
-        // (newer than the one in Google's emulator package), else Google's.
-        // NEKO_ANGLE_DIR picks another build for tests.
-        let own_angle = layout.engine().join("angle");
-        let angle_dir = std::env::var_os("NEKO_ANGLE_DIR").map(PathBuf::from).unwrap_or_else(|| {
-            if own_angle.join("libGLESv2.dll").exists() && own_angle.join("libEGL.dll").exists() {
-                own_angle
-            } else {
-                emulator.join("lib64").join("gles_angle")
+        // (NEKO_ANGLE_DIR picks another build for tests); OpenGL if it is missing.
+        let angle_dir = std::env::var_os("NEKO_ANGLE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| layout.engine().join("angle"));
+        let angle = match spec.renderer {
+            Renderer::Vulkan if ["libGLESv2.dll", "libEGL.dll"].iter().all(|f| angle_dir.join(f).exists()) => {
+                Some("vulkan")
             }
-        });
-        let path = match angle {
-            Some(_) => std::env::join_paths(std::iter::once(angle_dir).chain(std::env::split_paths(&path)))
-            .map_err(io::Error::other)?,
-            None => path,
+            _ => None,
         };
+        // gfxstream loads ANGLE by name: its folder first on the PATH.
+        let path = std::env::join_paths(
+            angle
+                .map(|_| angle_dir.clone())
+                .into_iter()
+                .chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths)),
+        )
+        .map_err(io::Error::other)?;
 
         let called = Instant::now();
         let boot_list_due = readahead::boot_list_due(&dir, &image);
@@ -394,7 +385,7 @@ impl Vm {
         let readahead_mode = readahead::Mode::from_env();
         // The game played last is read ahead after the boot (see `LAST_APP_DELAY`).
         let apps = readahead::AppReadahead::new(&dir, &image, Instant::now());
-        let readahead = readahead::start(readahead_mode, apps.held(), &dir, &image, &programs_to_read(&exe, &emulator, &image));
+        let readahead = readahead::start(readahead_mode, apps.held(), &dir, &image, &programs_to_read(&exe, angle.map(|_| angle_dir.as_path()), &image));
 
         let mut command = Command::new(&exe);
         // crosvm records every disk read of this start (boot and app read-ahead
@@ -843,13 +834,13 @@ fn watch_app_starts(link: AdbdLink, apps: std::sync::Arc<readahead::AppReadahead
 }
 
 /// Files crosvm loads first, read whole before it starts: crosvm and its
-/// libraries, Google's graphics libraries and the kernel.
-fn programs_to_read(exe: &Path, emulator: &Path, image: &Path) -> Vec<PathBuf> {
+/// libraries (gfxstream among them), ANGLE for the Vulkan renderer and the kernel.
+fn programs_to_read(exe: &Path, angle: Option<&Path>, image: &Path) -> Vec<PathBuf> {
     let is_program = |p: &Path| {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"))
     };
     let mut files = vec![exe.to_path_buf()];
-    for dir in [exe.parent().map(Path::to_path_buf), Some(emulator.to_path_buf()), Some(emulator.join("lib64"))].into_iter().flatten() {
+    for dir in [exe.parent(), angle].into_iter().flatten() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         files.extend(entries.flatten().map(|e| e.path()).filter(|p| is_program(p) && p.as_path() != exe));
     }

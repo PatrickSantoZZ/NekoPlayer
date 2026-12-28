@@ -81,12 +81,14 @@ settings and controls are built once, on the engine that stays.
   (built from Google's open source with NekoPlayer's patches) and the open
   libraries it needs, plus their licenses. On the first start a setup
   assistant shows Google's Android SDK license, and only after the user
-  accepts it downloads Google's parts straight from Google (emulator package
-  for the graphics, platform tools, the Android image with Google Play),
+  accepts it downloads Google's parts straight from Google (platform tools,
+  the Android image with Google Play),
   with sizes shown before. Nothing licensed is shipped by NekoPlayer.
   Setup assistant ✅ (2026-12-13): SHA-1 checked, cancel and resume, only
   93 MB of the 1 GB emulator package unpacked, makes NekoPlayer's ADB key.
-- **Android updates:** Google's emulator images get no OTA updates; security
+  Since 0.1.6 the graphics are NekoPlayer's own builds and the emulator
+  package is no longer downloaded (2.25 GB instead of 2.7 GB).
+- **Android updates** (paused, decided 2026-12-28): Google's emulator images get no OTA updates; security
   patches come with new image revisions (Android 17 is at r08, patch level
   2026-08-05). NekoPlayer checks Google's catalog, shows "Android update
   available (size)", downloads the new image and swaps it; the instance's
@@ -157,7 +159,7 @@ settings and controls are built once, on the engine that stays.
   (`wm size`), upright in the middle with bars at the sides ✅. It uses only
   the middle part of the 1280×720 picture, so it is less sharp. A sharp
   portrait window like BlueStacks needs the picture turned on the Windows
-  side, see "Own gfxstream build" in Phase 5.
+  side, see "0.1.7".
 
 Quick start through snapshots is not planned: too much work for what it saves.
 
@@ -192,12 +194,19 @@ instances ("sync", e.g. for rerolls).
 All instances share the processor and the disk; on a hard disk, two instances
 booting at the same time slow each other down.
 
-## Own gfxstream build (after multi-instance, 0.1.6)
+## Own gfxstream build (after multi-instance, 0.1.6) ✅
+
+✅ 2026-12-28: gfxstream (`engine/gfxstream`, with a patch that brought the
+DirectX renderer back to full speed) and its ANGLE shader translator
+(`engine/shadertranslator`) are built from Google's sources and ship in the
+zip; the setup assistant no longer downloads the 456 MB emulator package.
+14-4: OpenGL 54.9, DirectX 55.1, Vulkan 55.3 fps, as with Google's DLL.
+Still open from the list below: the picture turned on the Windows side.
 
 gfxstream (the Android
-graphics bridge, Apache-2.0) currently comes as a finished DLL from a pinned
+graphics bridge, Apache-2.0) came as a finished DLL from a pinned
 build of Google's Android Emulator (37.3.10), and the setup assistant
-downloads the whole 456 MB package for it. Building it ourselves from Google's
+downloaded the whole 456 MB package for it. Building it ourselves from Google's
 open sources and shipping it in the zip, on Windows too, would:
 
 - end the dependence on that pinned package (if Google removes it from its

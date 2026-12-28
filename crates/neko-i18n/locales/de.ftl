@@ -180,7 +180,6 @@ setup-title = Einrichtung
 setup-engine-missing = Dateien von NekoPlayer fehlen (crosvm). Entpacke den Download von NekoPlayer neu.
 setup-loading = Lese Googles Katalog…
 setup-intro = Android kommt direkt von Google. NekoPlayer lädt einmalig:
-setup-part-graphics = Grafik aus Googles Android Emulator { $revision }
 setup-part-tools = Platform-Tools { $revision }
 setup-part-android = Android { $version } mit Google Play (r{ $revision })
 setup-total = Download: { $size }
