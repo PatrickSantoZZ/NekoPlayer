@@ -54,6 +54,28 @@ pub fn watch(link: &AdbdLink) -> mpsc::Receiver<AndroidEvent> {
     receive
 }
 
+/// Writes Android's log (from the boot on, then as it comes) into `path`, on
+/// a connection and thread of its own, until Android ends. The image's own
+/// way, a logcat service writing to a console port, is refused by its
+/// SELinux policy ("Cannot find '/system/bin/logcat': Permission denied").
+pub fn log_to_file(link: &AdbdLink, path: std::path::PathBuf, filter: &'static str) {
+    let link = link.another();
+    let _ = thread::Builder::new().name("neko-android-log".into()).spawn(move || {
+        let Ok(mut adbd) = link.connect_new() else { return };
+        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+        let Ok(reader) = adbd.open_reader(&format!("exec:logcat -v threadtime {filter}")) else { return };
+        let mut reader = std::io::BufReader::new(reader);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(1..)) {
+            use std::io::Write;
+            if file.write_all(&line).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    });
+}
+
 fn parse(line: &str) -> Option<AndroidEvent> {
     let (head, message) = line.split_once("): ")?;
     let tag = head.get(2..)?.split('(').next()?.trim();

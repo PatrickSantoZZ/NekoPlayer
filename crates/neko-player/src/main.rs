@@ -23,6 +23,8 @@ mod kitty;
 mod rumble;
 mod settings;
 mod setup;
+#[cfg(target_os = "linux")]
+mod signals;
 mod single;
 mod store;
 mod sync;
@@ -40,6 +42,9 @@ fn main() -> eframe::Result {
     unsafe {
         std::env::remove_var("WAYLAND_DISPLAY")
     };
+    // Linux: ending NekoPlayer (logout, `kill`, Ctrl+C) shuts Android down first.
+    #[cfg(target_os = "linux")]
+    signals::install();
     let layout = neko_paths::Layout::discover().expect("cannot determine the NekoPlayer folder");
     // `--instance <id>` opens another instance in its own window (see `instances`).
     let instance_id = instances::from_args(std::env::args())

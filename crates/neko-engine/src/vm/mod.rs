@@ -469,6 +469,26 @@ impl Vm {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        // Linux: crosvm ends when the player dies without shutting Android down
+        // (killed, crashed); a normal end and SIGTERM go through `stop` first.
+        // The signal comes when the thread that started crosvm ends: the player
+        // starts it from its main thread, which lives as long as the player.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let player = std::process::id();
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    // The player may have died before the line above.
+                    if libc::getppid() as u32 != player {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let started = Instant::now();
         let child = command.spawn()?;
         apps.set_started(started);
@@ -615,6 +635,10 @@ impl Vm {
         let (Some(link), Some(log)) = (self.adbd.clone(), self.log.parent().map(|d| d.to_path_buf())) else {
             return;
         };
+        // Debug logs: Android's log into `<id>-logcat.log`.
+        if self.verbose {
+            events::log_to_file(&link, self.logcat.clone(), LOGCAT_FILTER);
+        }
         let marker = self.dir.join(DEBLOAT_MARKER);
         // On the very first start Android takes the language (and with it the
         // keyboard layout, e.g. QWERTZ for German) from Windows, like other players
@@ -1311,10 +1335,9 @@ fn arguments(
         "--serial".into(),
         "type=sink,hardware=virtio-console,num=1".into(),
         "--serial".into(),
-        match logs {
-            Some((_, logcat)) => format!("type=file,path={},hardware=virtio-console,num=2", p(logcat)),
-            None => "type=sink,hardware=virtio-console,num=2".into(),
-        },
+        // Android's log port: the image's logcat service may not write to it (its
+        // SELinux policy), so NekoPlayer fetches the log itself (`events::log_to_file`).
+        "type=sink,hardware=virtio-console,num=2".into(),
         // The modem's port (see `modem`).
         "--serial".into(),
         "hardware=virtio-console,num=3,multiport".into(),

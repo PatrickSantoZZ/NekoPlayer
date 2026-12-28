@@ -261,6 +261,8 @@ pub struct NekoApp {
 impl NekoApp {
     pub fn new(cc: &eframe::CreationContext<'_>, layout: Layout, instance_id: String, storage_error: Option<io::Error>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
+        #[cfg(target_os = "linux")]
+        crate::signals::wake_on_request(cc.egui_ctx.clone());
         // An app, not a document: labels are not selectable, and so they never
         // take the press that should move the window by its title bar.
         cc.egui_ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
@@ -1687,6 +1689,14 @@ impl NekoApp {
     /// Every way of closing (X, Alt+F4, taskbar) asks first; Esc or a click
     /// beside the dialog keeps NekoPlayer open.
     fn close_dialog(&mut self, ctx: &egui::Context) {
+        // Linux: the system asked NekoPlayer to end (see `signals`): close as
+        // through the X, without asking.
+        #[cfg(target_os = "linux")]
+        if crate::signals::requested() && !self.close_confirmed {
+            self.close_confirmed = true;
+            self.close_confirm_open = false;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             // Closed from the taskbar while minimized: the question must be seen.
