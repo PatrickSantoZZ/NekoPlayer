@@ -50,17 +50,21 @@ settings and controls are built once, on the engine that stays.
 ## Phase 2 – Tuning and gaming features
 
 - Graphics renderer: OpenGL · DirectX · Vulkan
-- ASTC textures: off · software · hardware
-- CPU cores, RAM, FPS limit, VSync, resolution, DPI
+- CPU cores, RAM, resolution, DPI, refresh rate (the FPS limit) ✅
+- ASTC textures (off · software · hardware) and an audio buffer setting: only
+  once a game or a user needs them (decided 2026-12-29). Today gfxstream
+  unpacks ASTC textures itself, and the own engine keeps 80 ms of audio in the
+  Windows buffer, which rides out short hiccups of Android's audio.
 - Android version: **Android 17 only** (decided 2026-12-27). Nyanslator's
   bridge links against Android 17's libraries and its boot disk follows
   Android 17's layout, every further version would multiply the testing, and
   older versions were not faster. The instance keeps its API level as a
   setting, so an older version can still be added if a popular game provably
   runs only there.
-- Audio buffer: low · normal · high (the own engine keeps 80 ms of audio in
-  the Windows buffer today, which rides out short hiccups of Android's audio)
-- Key mapping, gamepad, shortcuts (none set by default): next, see "0.1.7"
+- Key mapping and gamepad ✅ (0.1.7). Shortcuts for the player's own actions:
+  paused (the settings page is there, nothing can be set yet).
+- Device profile (the phone model Android reports): its settings page is
+  hidden for now; gacha games do not need it.
 - Several instances: see "Multi-instance" below
 - **Storage** ✅ (2026-12-13): `/data` is a sparse disk that reserves nothing:
   new instances get a 512 GB limit but take only what Android stores (a fresh
@@ -124,9 +128,7 @@ settings and controls are built once, on the engine that stays.
     When it is finished before the game starts, the start takes 20 s instead
     of 48 s, but on a hard disk it only runs fast while Android itself reads
     nothing: next to Android's own reads it crawls (2–4 MB/s), however it is
-    split or timed (see benchmarks). Open idea: read the game's first part into
-    Windows' cache before Android starts, and let crosvm copy it into its own
-    cache before Android's first write empties Windows' cache.
+    split or timed (see benchmarks).
   - Priority ✅ (0.1.3): Android runs above normal, also on the graphics card,
     and Windows no longer throttles it while another game is in front.
 
@@ -140,7 +142,7 @@ settings and controls are built once, on the engine that stays.
 - One image: Google Play, no root (decided 2026-12-12).
 - Import from BlueStacks (☰ menu): APK with split APKs, OBB and Android/data,
   straight from BlueStacks into the instance, nothing stored in between ✅
-- Custom themes; pure dark by default.
+- Pure dark; custom themes are not planned (decided 2026-12-29).
 
 ## Phase 4 – Own backend
 
@@ -161,13 +163,12 @@ settings and controls are built once, on the engine that stays.
 - Portrait apps: for now Android shows them upright in the middle of the
   landscape screen ✅. The rotate button switches all of Android to portrait
   (`wm size`), upright in the middle with bars at the sides ✅. It uses only
-  the middle part of the 1280×720 picture, so it is less sharp. A sharp
-  portrait window like BlueStacks needs the picture turned on the Windows
-  side, see "0.1.7".
+  the middle part of the 1280×720 picture, so it is less sharp. Since 0.1.7
+  the window shows the picture turned instead: sharp and portrait-shaped.
 
 Quick start through snapshots is not planned: too much work for what it saves.
 
-## 0.1.7 (next)
+## 0.1.7 ✅ (released 2026-12-28)
 
 ✅ 2026-12-28, all three built and tested (crosvm patches 0021–0024, gfxstream
 patch 0002): presets of freely placed buttons and joysticks in the control
@@ -187,8 +188,8 @@ Android and the window (sharp portrait); sync in the instance manager.
   gfxstream into an X11 window inside the player's (XWayland on Wayland),
   sound through PulseAudio/PipeWire, and everything above, several instances
   and sync too (crosvm patches 0025–0028, gfxstream patch 0003, `build.sh`
-  next to every `build.ps1`, a `linux` job in the release workflow). Open: a
-  test on a real desktop (Intel, CachyOS), native Wayland later.
+  next to every `build.ps1`, a `linux` job in the release workflow). Runs on
+  a real desktop too: CachyOS with an Intel 7th gen CPU (2026-12-29).
 
 ## Open on Windows (after 0.1.5)
 
@@ -198,12 +199,13 @@ Android and the window (sharp portrait); sync in the instance manager.
 - "Failed to complete startup" reports after every boot ✅ (0.1.6): the game
   played last is read ahead in the background now, only while Android does not
   read from the disk itself.
-- Nyanslator on Intel processors (only tested on AMD so far).
+- Nyanslator on Intel processors ✅ (2026-12-29: runs on an Intel 7th gen CPU,
+  under Linux).
 
 ## Multi-instance ✅ (0.1.6)
 
 ✅ 2026-12-27: steps 1 to 4 below (the name is changed in an instance's
-settings). Open: step 5, mirroring input.
+settings). Step 5, mirroring input ("sync"), came in 0.1.7.
 
 Several Androids at the same time, each in its own window, for players who
 keep many games open (BlueStacks has this too). The engine is already built
@@ -231,7 +233,7 @@ DirectX renderer back to full speed) and its ANGLE shader translator
 (`engine/shadertranslator`) are built from Google's sources and ship in the
 zip; the setup assistant no longer downloads the 456 MB emulator package.
 14-4: OpenGL 54.9, DirectX 55.1, Vulkan 55.3 fps, as with Google's DLL.
-Still open from the list below: the picture turned on the Windows side.
+The picture turned on the Windows side followed in 0.1.7 (gfxstream patch 0002).
 
 gfxstream (the Android
 graphics bridge, Apache-2.0) came as a finished DLL from a pinned
@@ -255,30 +257,12 @@ the render thread is far from its limit.
 
 Shipped for Windows first; Phase 5 then uses the same build on Linux.
 
-## Phase 5 – Linux (CachyOS and other distributions)
+## Phase 5 – Linux ✅ (0.1.7)
 
-The core already fits Linux: crosvm is a Linux program at heart (KVM, X11 and
-Wayland windows), Nyanslator runs inside Android and does not care about the
-host, gfxstream comes in Google's Linux emulator package too, and the player's
-interface (egui) is cross-platform. What is Windows-only today:
-
-- NekoPlayer's crosvm patches: display, audio, vsock, battery, disk cache,
-  mouse (Linux needs counterparts only where crosvm lacks them, e.g. audio
-  through PipeWire, mouse wheel and Back button).
-- The player's Windows parts: embedding the Android window, priority and
-  booster, clipboard, the pipes of the ADB switch, the disk read-ahead and
-  held handles built around Windows' file cache.
-- The setup assistant: Google's Linux packages instead of the Windows zips;
-  `mke2fs` comes with the system.
-- The DirectX renderer (Windows only); OpenGL and Vulkan go to Mesa or the
-  graphics driver directly.
-
-Steps: 1. crosvm boots NekoPlayer's Android on KVM, with Nyanslator's disk and
-gfxstream, in crosvm's own window (developed in WSL2 with KVM, then tested on
-real CachyOS with an Intel CPU) · 2. the player on Linux: embedded window,
-audio, clipboard, ADB switch · 3. setup assistant with Google's Linux
-packages, with NekoPlayer's own gfxstream build · 4. Linux build in the release
-workflow, packaged (e.g. AppImage).
+✅ 2026-12-28: released in 0.1.7, see "0.1.7" above; runs on CachyOS with an
+Intel 7th gen CPU. Linux gets the same features as Windows except DirectX and
+the BlueStacks import. Native Wayland (instead of XWayland) is not planned for
+now: every Wayland desktop runs NekoPlayer through XWayland.
 
 macOS is a bigger step: crosvm does not run there, so the engine would need
 Apple's Hypervisor or Virtualization framework. On Apple Silicon Android's

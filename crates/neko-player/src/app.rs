@@ -136,6 +136,8 @@ enum SettingsPage {
     Performance,
     Display,
     Graphics,
+    /// The phone model Android reports; hidden for now (not in `ALL`).
+    #[allow(dead_code)]
     Device,
     Shortcuts,
     Preferences,
@@ -144,11 +146,11 @@ enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 8] = [
+    /// The pages shown in the settings (the device profile is hidden for now).
+    const ALL: [SettingsPage; 7] = [
         SettingsPage::Performance,
         SettingsPage::Display,
         SettingsPage::Graphics,
-        SettingsPage::Device,
         SettingsPage::Shortcuts,
         SettingsPage::Preferences,
         SettingsPage::Advanced,
